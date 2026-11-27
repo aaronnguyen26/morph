@@ -24,7 +24,10 @@ public struct YTMProfileSwitcherView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 6)
             
-            accountsSection
+            ScrollView(.vertical, showsIndicators: true) {
+                accountsSection
+            }
+            .frame(maxHeight: 180)
             
             Divider()
                 .background(Color.white.opacity(0.12))
@@ -34,6 +37,7 @@ public struct YTMProfileSwitcherView: View {
             actionsSection
         }
         .frame(width: 310)
+        .fixedSize(horizontal: true, vertical: false)
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .fill(Color(hex: "#16121e").opacity(0.85))
@@ -55,6 +59,14 @@ public struct YTMProfileSwitcherView: View {
                 .shadow(color: Color.black.opacity(0.50), radius: 24, x: 0, y: 12)
         )
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .onTapGesture { }
+        .onAppear {
+            if (media.isSignedIn || media.engine.isSignedIn) && (media.activeProfile == nil || media.activeProfile?.avatarURL == nil || media.userEmail == nil || media.userEmail?.contains("@") == false) {
+                Task { @MainActor in
+                    _ = await media.engine.fetchAccountInfo()
+                }
+            }
+        }
     }
     
     // MARK: - Header
@@ -91,17 +103,28 @@ public struct YTMProfileSwitcherView: View {
     
     // MARK: - Accounts Section
     private var accountsSection: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        let isUserSignedIn = media.isSignedIn || media.engine.isSignedIn
+        let displayProfiles: [YTMProfile] = {
+            if !media.profiles.isEmpty { return media.profiles }
+            if let existing = media.activeProfile { return [existing] }
+            if isUserSignedIn {
+                let email = media.userEmail ?? media.engine.userEmail ?? ""
+                let name = (email.contains("@") ? (email.components(separatedBy: "@").first ?? "YouTube Music") : (!email.isEmpty ? email : "YouTube Music"))
+                return [YTMProfile(email: email.contains("@") ? email : "", displayName: name, avatarURL: nil, isDefault: true, accountTier: media.accountTier)]
+            }
+            return []
+        }()
+        return VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(media.profiles.isEmpty ? "GOOGLE ACCOUNT" : "CONNECTED ACCOUNT")
+                Text(displayProfiles.isEmpty ? "GOOGLE ACCOUNT" : "CONNECTED ACCOUNT")
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
                     .foregroundColor(Color.white.opacity(0.48))
                     .tracking(0.6)
                 
                 Spacer()
                 
-                if !media.profiles.isEmpty {
-                    Text("1")
+                if !displayProfiles.isEmpty {
+                    Text("\(displayProfiles.count)")
                         .font(.system(size: 10, weight: .bold, design: .rounded))
                         .foregroundColor(Color.white.opacity(0.60))
                         .padding(.horizontal, 6)
@@ -112,7 +135,7 @@ public struct YTMProfileSwitcherView: View {
             .padding(.horizontal, 16)
             .padding(.bottom, 2)
             
-            if media.profiles.isEmpty {
+            if displayProfiles.isEmpty {
                 VStack(spacing: 8) {
                     Text("No Google Account Connected")
                         .font(.system(size: 12, weight: .medium, design: .rounded))
@@ -140,7 +163,7 @@ public struct YTMProfileSwitcherView: View {
                 .padding(.vertical, 12)
             } else {
                 VStack(spacing: 3) {
-                    ForEach(media.profiles) { p in
+                    ForEach(displayProfiles) { p in
                         accountRow(p)
                     }
                 }
@@ -150,7 +173,7 @@ public struct YTMProfileSwitcherView: View {
     }
     
     private func accountRow(_ p: YTMProfile) -> some View {
-        let isCurrent = (p.id == media.activeProfile?.id)
+        let isCurrent = (p.id == media.activeProfile?.id) || media.profiles.isEmpty
         let isHovered = (hoveredProfileId == p.id)
         
         return Button(action: {
@@ -188,10 +211,12 @@ public struct YTMProfileSwitcherView: View {
                         }
                     }
                     
-                    Text(p.email)
-                        .font(.system(size: 10.5, weight: .regular))
-                        .foregroundColor(Color.white.opacity(isCurrent ? 0.78 : 0.52))
-                        .lineLimit(1)
+                    if !p.email.isEmpty && p.email != p.displayName {
+                        Text(p.email)
+                            .font(.system(size: 10.5, weight: .regular))
+                            .foregroundColor(Color.white.opacity(isCurrent ? 0.78 : 0.52))
+                            .lineLimit(1)
+                    }
                 }
                 
                 Spacer()
@@ -199,8 +224,7 @@ public struct YTMProfileSwitcherView: View {
                 if isCurrent {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 14, weight: .bold))
-                        .foregroundColor(Color.green)
-                        .shadow(color: Color.green.opacity(0.4), radius: 4)
+                        .foregroundColor(Color.white.opacity(0.85))
                 }
             }
             .padding(.horizontal, 10)
@@ -231,34 +255,35 @@ public struct YTMProfileSwitcherView: View {
     // MARK: - Actions
     private var actionsSection: some View {
         VStack(spacing: 3) {
-            Button(action: {
-                MorphHaptics.levelChange()
-                media.addNewProfile()
-                onDismiss()
-            }) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.2.circlepath")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(Color.white.opacity(0.85))
-                    
-                    Text("Switch Google Account...")
-                        .font(.system(size: 12, weight: .medium, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.90))
-                    
-                    Spacer()
+            let isUserSignedIn = media.isSignedIn || media.engine.isSignedIn || (media.activeProfile != nil && media.activeProfile?.email.isEmpty == false)
+            if isUserSignedIn {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    media.addNewProfile()
+                    onDismiss()
+                }) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(Color.white.opacity(0.85))
+                        
+                        Text("Switch Google Account...")
+                            .font(.system(size: 12, weight: .medium, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.90))
+                        
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 7)
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(hoveredAction == "add" ? Color.white.opacity(0.08) : Color.clear)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(hoveredAction == "add" ? Color.white.opacity(0.08) : Color.clear)
-                )
-            }
-            .buttonStyle(.plain)
-            .onHover { hoveredAction = $0 ? "add" : nil }
-            
-            let canSignOut = media.isSignedIn || media.activeProfile != nil || media.userEmail != nil || media.engine.isSignedIn
-            if canSignOut {
+                .buttonStyle(.plain)
+                .onHover { hoveredAction = $0 ? "add" : nil }
+                
                 Button(action: {
                     MorphHaptics.levelChange()
                     media.signOut()
@@ -285,6 +310,7 @@ public struct YTMProfileSwitcherView: View {
                                     .stroke(Color(hex: "#ff4d6d").opacity(0.25), lineWidth: 0.8)
                             )
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
                 .onHover { hoveredAction = $0 ? "signout" : nil }

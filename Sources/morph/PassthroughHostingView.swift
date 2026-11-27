@@ -21,6 +21,14 @@ public final class PassthroughHostingView<Content: View>: NSHostingView<Content>
         return true
     }
     
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+    
+    public override var needsPanelToBecomeKey: Bool {
+        return true
+    }
+    
     @MainActor required public init(rootView: Content) {
         super.init(rootView: rootView)
         registerForDraggedTypes([.fileURL, .URL, .string])

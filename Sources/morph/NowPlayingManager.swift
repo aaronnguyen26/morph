@@ -54,25 +54,37 @@ public final class NowPlayingManager: NSObject, ObservableObject {
         
         // 1. Play / Pause / Toggle
         commandCenter.togglePlayPauseCommand.isEnabled = true
-        commandCenter.togglePlayPauseCommand.addTarget { _ in
-            Task { @MainActor in
-                ShortcutManager.shared.performTogglePlayPause(fromRemoteCommand: true)
+        commandCenter.togglePlayPauseCommand.addTarget { [weak manager] _ in
+            Task { @MainActor [weak manager] in
+                if ShortcutManager.shared.model != nil {
+                    ShortcutManager.shared.performTogglePlayPause(fromRemoteCommand: true)
+                } else {
+                    manager?.media?.togglePlayPause()
+                }
             }
             return .success
         }
         
         commandCenter.playCommand.isEnabled = true
-        commandCenter.playCommand.addTarget { _ in
-            Task { @MainActor in
-                ShortcutManager.shared.performPlayMusic(fromRemoteCommand: true)
+        commandCenter.playCommand.addTarget { [weak manager] _ in
+            Task { @MainActor [weak manager] in
+                if ShortcutManager.shared.model != nil {
+                    ShortcutManager.shared.performPlayMusic(fromRemoteCommand: true)
+                } else {
+                    manager?.media?.play()
+                }
             }
             return .success
         }
         
         commandCenter.pauseCommand.isEnabled = true
-        commandCenter.pauseCommand.addTarget { _ in
-            Task { @MainActor in
-                ShortcutManager.shared.performPauseMusic(fromRemoteCommand: true)
+        commandCenter.pauseCommand.addTarget { [weak manager] _ in
+            Task { @MainActor [weak manager] in
+                if ShortcutManager.shared.model != nil {
+                    ShortcutManager.shared.performPauseMusic(fromRemoteCommand: true)
+                } else {
+                    manager?.media?.pause()
+                }
             }
             return .success
         }
@@ -80,7 +92,9 @@ public final class NowPlayingManager: NSObject, ObservableObject {
         commandCenter.stopCommand.isEnabled = true
         commandCenter.stopCommand.addTarget { [weak manager] _ in
             Task { @MainActor [weak manager] in
-                ShortcutManager.shared.performPauseMusic(fromRemoteCommand: true)
+                if ShortcutManager.shared.model != nil {
+                    ShortcutManager.shared.performPauseMusic(fromRemoteCommand: true)
+                }
                 manager?.media?.stop()
             }
             return .success
@@ -88,18 +102,26 @@ public final class NowPlayingManager: NSObject, ObservableObject {
         
         // 2. Next Track (F9 / Skip)
         commandCenter.nextTrackCommand.isEnabled = true
-        commandCenter.nextTrackCommand.addTarget { _ in
-            Task { @MainActor in
-                ShortcutManager.shared.nextTrack()
+        commandCenter.nextTrackCommand.addTarget { [weak manager] _ in
+            Task { @MainActor [weak manager] in
+                if ShortcutManager.shared.model != nil {
+                    ShortcutManager.shared.performNextTrack(fromRemoteCommand: true)
+                } else {
+                    manager?.media?.nextTrack()
+                }
             }
             return .success
         }
         
         // 3. Previous Track (F7 / Rewind / Restart)
         commandCenter.previousTrackCommand.isEnabled = true
-        commandCenter.previousTrackCommand.addTarget { _ in
-            Task { @MainActor in
-                ShortcutManager.shared.prevTrack()
+        commandCenter.previousTrackCommand.addTarget { [weak manager] _ in
+            Task { @MainActor [weak manager] in
+                if ShortcutManager.shared.model != nil {
+                    ShortcutManager.shared.performPrevTrack(fromRemoteCommand: true)
+                } else {
+                    manager?.media?.previousTrack()
+                }
             }
             return .success
         }
@@ -111,8 +133,13 @@ public final class NowPlayingManager: NSObject, ObservableObject {
                 return .commandFailed
             }
             let positionTime = posEvent.positionTime
+            guard positionTime.isFinite else { return .commandFailed }
+            let clampedPosition = max(0, positionTime)
             Task { @MainActor [weak manager] in
-                manager?.media?.seek(toSeconds: positionTime)
+                guard let manager = manager, let media = manager.media else { return }
+                media.seek(toSeconds: clampedPosition)
+                manager.lastPublishedElapsedTime = clampedPosition
+                manager.scheduleNowPlayingUpdate()
             }
             return .success
         }
@@ -143,6 +170,7 @@ public final class NowPlayingManager: NSObject, ObservableObject {
     private var failedArtworkURLs: Set<String> = []
     private var artworkLoadTask: Task<Void, Never>?
     private var isNowPlayingUpdateScheduled: Bool = false
+    private var lastPublishedElapsedTime: Double = -1
     
     // MARK: - Now Playing Info Center Synchronization
     private func scheduleNowPlayingUpdate() {
@@ -171,10 +199,31 @@ public final class NowPlayingManager: NSObject, ObservableObject {
         }
         .store(in: &cancellables)
         
-        media.$currentTime
-            .throttle(for: .seconds(1), scheduler: DispatchQueue.main, latest: true)
+        media.$userIntentionallyPaused
+            .removeDuplicates()
             .sink { [weak self] _ in
                 self?.scheduleNowPlayingUpdate()
+            }
+            .store(in: &cancellables)
+        
+        // Immediate sync for seek jumps and 0.0 resets (including while paused)
+        media.$currentTime
+            .sink { [weak self] newTime in
+                guard let self = self else { return }
+                let jumped = abs(newTime - self.lastPublishedElapsedTime) > 1.5 || (newTime == 0 && self.lastPublishedElapsedTime != 0)
+                if jumped {
+                    self.lastPublishedElapsedTime = newTime
+                    self.scheduleNowPlayingUpdate()
+                }
+            }
+            .store(in: &cancellables)
+        
+        media.$currentTime
+            .throttle(for: .seconds(1), scheduler: DispatchQueue.main, latest: true)
+            .sink { [weak self] newTime in
+                guard let self = self else { return }
+                self.lastPublishedElapsedTime = newTime
+                self.scheduleNowPlayingUpdate()
             }
             .store(in: &cancellables)
             
@@ -243,8 +292,12 @@ public final class NowPlayingManager: NSObject, ObservableObject {
         var info: [String: Any] = [:]
         info[MPMediaItemPropertyTitle] = effectiveTitle
         info[MPMediaItemPropertyArtist] = media.artistName.isEmpty ? "Morph Music" : media.artistName
-        info[MPMediaItemPropertyPlaybackDuration] = media.duration > 0 ? media.duration : 180.0
-        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = media.currentTime
+        let effectiveDuration = media.duration > 0 ? media.duration : 180.0
+        let rawElapsed = media.currentTime.isFinite ? max(0, media.currentTime) : 0
+        let effectiveElapsed = media.duration > 0 ? min(effectiveDuration, rawElapsed) : rawElapsed
+        lastPublishedElapsedTime = effectiveElapsed
+        info[MPMediaItemPropertyPlaybackDuration] = effectiveDuration
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = effectiveElapsed
         info[MPNowPlayingInfoPropertyPlaybackRate] = isPlaying ? 1.0 : 0.0
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
         

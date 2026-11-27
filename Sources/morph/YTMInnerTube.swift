@@ -167,7 +167,7 @@ public enum YTMParser {
     }
     
     // MARK: Byline cleanup
-    private static let typeWords: Set<String> = ["song", "video", "single", "ep", "album", "artist", "playlist", "podcast", "episode", "profile"]
+    private static let typeWords: Set<String> = ["song", "video", "single", "ep", "album", "artist", "playlist", "podcast", "episode", "profile", "bài hát", "ca khúc", "tập"]
     
     static func isDuration(_ s: String) -> Bool {
         s.range(of: #"^\d{1,2}(:\d{2}){1,2}$"#, options: .regularExpression) != nil
@@ -198,6 +198,8 @@ public enum YTMParser {
            let v = firstString(in: overlay, key: "videoId"), !v.isEmpty { return v }
         if let r = runs(flexText(item, 0)).first,
            let v = dict(dict(r["navigationEndpoint"])?["watchEndpoint"])?["videoId"] as? String, !v.isEmpty { return v }
+        if let r = runs(item["title"]).first,
+           let v = dict(dict(r["navigationEndpoint"])?["watchEndpoint"])?["videoId"] as? String, !v.isEmpty { return v }
         if let v = dict(dict(item["navigationEndpoint"])?["watchEndpoint"])?["videoId"] as? String, !v.isEmpty { return v }
         if let v = dict(dict(item["playNavigationEndpoint"])?["watchEndpoint"])?["videoId"] as? String, !v.isEmpty { return v }
         if let v = dict(dict(item["onTap"])?["watchEndpoint"])?["videoId"] as? String, !v.isEmpty { return v }
@@ -211,7 +213,7 @@ public enum YTMParser {
             ?? firstString(in: item, key: "musicVideoType")
     }
     
-    /// Parses one `musicResponsiveListItemRenderer` into a playable track.
+    /// Parses one `musicResponsiveListItemRenderer` or `musicMultiRowListItemRenderer` into a playable track.
     static func track(from item: [String: Any], index: Int) -> YTMPlaylistItem? {
         let vid = videoId(of: item)
         var title = text(flexText(item, 0)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -233,13 +235,49 @@ public enum YTMParser {
             if artist.isEmpty { artist = seg }
         }
         if artist.isEmpty {
-            artist = text(item["subtitle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let secondTitle = text(item["secondTitle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !secondTitle.isEmpty {
+                for seg in segments(secondTitle) {
+                    if isDuration(seg) { if duration.isEmpty { duration = seg }; continue }
+                    if typeWords.contains(seg.lowercased()) { continue }
+                    if isPlayCount(seg) { continue }
+                    if artist.isEmpty { artist = seg }
+                }
+            }
+        }
+        if artist.isEmpty || duration.isEmpty {
+            let subtitleText = text(item["subtitle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !subtitleText.isEmpty {
+                for seg in segments(subtitleText) {
+                    if isDuration(seg) {
+                        if duration.isEmpty { duration = seg }
+                        continue
+                    }
+                    if seg.range(of: #"(?i)^\d+\s*(min|mins|hr|hrs|sec|secs)$"#, options: .regularExpression) != nil {
+                        if duration.isEmpty { duration = seg }
+                        continue
+                    }
+                    if typeWords.contains(seg.lowercased()) { continue }
+                    if isPlayCount(seg) { continue }
+                    if artist.isEmpty { artist = seg }
+                }
+            }
         }
         
         let fixed = array(item["fixedColumns"])
         if let first = fixed.first,
            let t = dict(first["musicResponsiveListItemFixedColumnRenderer"])?["text"] {
             let d = text(t)
+            if !d.isEmpty { duration = d }
+        }
+        if duration.isEmpty {
+            for candidate in [item["durationText"], item["lengthText"]] {
+                let d = text(candidate).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !d.isEmpty { duration = d; break }
+            }
+        }
+        if duration.isEmpty, let prog = dict(item["playbackProgress"])?["musicPlaybackProgressRenderer"] as? [String: Any] {
+            let d = text(prog["playbackDurationText"] ?? prog["durationText"]).trimmingCharacters(in: .whitespacesAndNewlines)
             if !d.isEmpty { duration = d }
         }
         
@@ -272,7 +310,7 @@ public enum YTMParser {
         return token
     }
     
-    // MARK: Tracks (playlist / album / artist / continuation pages)
+    // MARK: Tracks (playlist / album / artist / continuation / episodes pages)
     public static func parseTrackPage(_ doc: [String: Any], startIndex: Int = 0) -> YTMTrackPage {
         var shelves: [[String: Any]] = collect(doc, key: "musicPlaylistShelfRenderer")
         shelves += collect(doc, key: "musicPlaylistShelfContinuation")
@@ -281,9 +319,9 @@ public enum YTMParser {
         
         var usedFallbackShelf = false
         if shelves.isEmpty {
-            // Albums / artists: first music shelf that actually contains playable items.
+            // Albums / artists / MPAD / Episodes for Later: first music shelf that contains playable items.
             for shelf in collect(doc, key: "musicShelfRenderer") {
-                let items = collect(shelf, key: "musicResponsiveListItemRenderer")
+                let items = collect(shelf, key: "musicResponsiveListItemRenderer") + collect(shelf, key: "musicMultiRowListItemRenderer")
                 if items.contains(where: { videoId(of: $0) != nil }) {
                     shelves = [shelf]
                     usedFallbackShelf = true
@@ -295,7 +333,8 @@ public enum YTMParser {
         var page = YTMTrackPage()
         var idx = startIndex
         for shelf in shelves {
-            for item in collect(shelf, key: "musicResponsiveListItemRenderer") {
+            let shelfItems = collect(shelf, key: "musicResponsiveListItemRenderer") + collect(shelf, key: "musicMultiRowListItemRenderer")
+            for item in shelfItems {
                 if let t = track(from: item, index: idx) {
                     page.tracks.append(t)
                     idx += 1
@@ -303,25 +342,32 @@ public enum YTMParser {
             }
             if page.continuation == nil { page.continuation = continuation(in: shelf) }
             if usedFallbackShelf, page.moreBrowseId == nil {
+                let headerMoreEndpoint = dict(dict(dict(dict(shelf["header"])?["musicShelfBasicHeaderRenderer"])?["moreContentButton"])?["buttonRenderer"])?["navigationEndpoint"]
                 page.moreBrowseId = (dict(dict(shelf["bottomEndpoint"])?["browseEndpoint"])?["browseId"] as? String)
                     ?? (dict(dict(runs(shelf["title"]).first?["navigationEndpoint"])?["browseEndpoint"])?["browseId"] as? String)
+                    ?? (dict(dict(headerMoreEndpoint)?["browseEndpoint"])?["browseId"] as? String)
             }
         }
         
-        // Direct fallback: if no tracks parsed from shelves, scan all items in document
+        // Direct fallback: if no tracks parsed from shelves, scan all responsive and multi-row items in document
         if page.tracks.isEmpty {
-            for item in collect(doc, key: "musicResponsiveListItemRenderer") {
+            let fallbackItems = collect(doc, key: "musicResponsiveListItemRenderer") + collect(doc, key: "musicMultiRowListItemRenderer")
+            for item in fallbackItems {
                 if let t = track(from: item, index: idx) {
                     page.tracks.append(t)
                     idx += 1
                 }
             }
+            if page.continuation == nil, !page.tracks.isEmpty {
+                page.continuation = continuation(in: doc)
+            }
         }
         
-        // First-page playlist responses keep the continuation on the enclosing sectionListRenderer.
-        if page.continuation == nil, !usedFallbackShelf, !shelves.isEmpty {
+        // First-page playlist / MPAD / single-shelf responses keep the continuation on the enclosing sectionListRenderer.
+        let allowSectionContinuation = !usedFallbackShelf || (shelves.count == 1 && collect(doc, key: "musicCarouselShelfRenderer").isEmpty)
+        if page.continuation == nil, allowSectionContinuation, !shelves.isEmpty {
             for section in collect(doc, key: "sectionListRenderer") {
-                if let c = continuation(in: section["continuations"]) {
+                if let c = continuation(in: section["continuations"]) ?? continuation(in: collect(section, key: "continuationItemRenderer")) {
                     page.continuation = c
                     break
                 }
@@ -356,10 +402,12 @@ public enum YTMParser {
             let cleanBid = trimmedBid.hasPrefix("VL") ? String(trimmedBid.dropFirst(2)) : trimmedBid
             guard !cleanBid.hasPrefix("RD") && !cleanBid.hasPrefix("MPRE") && !cleanBid.hasPrefix("OLAK") else { return }
             let lowerSub = subtitle.lowercased()
-            if lowerSub.contains("podcast") || lowerSub.contains("episode") || lowerSub.contains("show") { return }
             let lowerTitle = cleanTitle.lowercased()
-            if lowerTitle.contains("podcast") || lowerTitle.contains("episode") { return }
-            let isUserPlaylist = trimmedBid.hasPrefix("PL") || trimmedBid.hasPrefix("VLPL") || trimmedBid.hasPrefix("VL") || trimmedBid.hasPrefix("FL") || trimmedBid == "LM" || trimmedBid == "VLLM" || trimmedBid == "LL" || trimmedBid == "WL" || trimmedBid == "VLLL" || trimmedBid == "VLWL"
+            let isEpisodesForLater = lowerTitle == "episodes for later" || lowerTitle == "tập để xem sau"
+            if !isEpisodesForLater && (lowerSub.contains("podcast") || (lowerSub.contains("episode") && !lowerSub.contains("auto playlist")) || lowerSub.contains("show")) { return }
+            if !isEpisodesForLater && (lowerTitle.contains("podcast") || lowerTitle.contains("episode")) { return }
+            guard !YTMUserOfflineStore.isVideoPlaylist(title: cleanTitle, subtitle: subtitle) else { return }
+            let isUserPlaylist = trimmedBid.hasPrefix("PL") || trimmedBid.hasPrefix("VLPL") || trimmedBid.hasPrefix("VL") || trimmedBid.hasPrefix("FL") || trimmedBid == "LM" || trimmedBid == "VLLM" || trimmedBid == "LL" || trimmedBid == "WL" || trimmedBid == "VLLL" || trimmedBid == "VLWL" || trimmedBid == "SE" || trimmedBid == "VLSE"
             guard isUserPlaylist else { return }
             
             let cleanBrowseId: String
@@ -403,7 +451,17 @@ public enum YTMParser {
             let effectiveTitle = title.isEmpty ? text(item["title"]) : title
             add(browseId: bid, title: effectiveTitle, subtitle: text(flexText(item, 1)), thumb: thumbnail(item["thumbnail"]) ?? thumbnail(item["thumbnails"]))
         }
-        return (out, continuation(in: doc))
+        var listToken: String? = nil
+        for key in ["gridRenderer", "musicShelfRenderer", "musicPlaylistShelfRenderer", "sectionListRenderer"] {
+            for container in collect(doc, key: key) {
+                if let c = continuation(in: container["continuations"]) ?? continuation(in: collect(container, key: "continuationItemRenderer")) {
+                    listToken = c
+                    break
+                }
+            }
+            if listToken != nil { break }
+        }
+        return (out, listToken ?? continuation(in: doc))
     }
     
     // MARK: Catalog search
@@ -412,6 +470,13 @@ public enum YTMParser {
         if p.contains("ARTIST") || p == "MUSIC_PAGE_TYPE_USER_CHANNEL" { return .artist }
         if p.contains("ALBUM") { return .album }
         if p.contains("PLAYLIST") { return .playlist }
+        return nil
+    }
+    
+    static func inferredKind(forBrowseId browseId: String) -> YTMSearchKind? {
+        if browseId.hasPrefix("UC") { return .artist }
+        if browseId.hasPrefix("MPREb") || browseId.hasPrefix("MPRE") || browseId.hasPrefix("OLAK") { return .album }
+        if browseId.hasPrefix("VL") || browseId.hasPrefix("PL") { return .playlist }
         return nil
     }
     
@@ -431,16 +496,17 @@ public enum YTMParser {
         let bylineSegments = segments(rawByline)
         let subtitle = cleanedSubtitle(rawByline)
         let thumb = thumbnail(item["thumbnail"])
+        let leadingType = bylineSegments.first?.lowercased() ?? ""
+        if leadingType == "episode" || leadingType == "podcast" { return nil }
         
         if let nav = dict(item["navigationEndpoint"]) ?? dict(item["onTap"]),
-           let k = kind(forPageType: pageType(of: nav)),
-           let bid = dict(nav["browseEndpoint"])?["browseId"] as? String {
+           let bid = dict(nav["browseEndpoint"])?["browseId"] as? String,
+           let k = kind(forPageType: pageType(of: nav)) ?? inferredKind(forBrowseId: bid) {
             return YTMSearchResult(id: "\(k.rawValue):\(bid)", kind: k, title: title, subtitle: subtitle, thumbnailURL: thumb, browseId: bid)
         }
         
         let mvt = musicVideoType(of: item) ?? ""
-        let leadingType = bylineSegments.first?.lowercased() ?? ""
-        if mvt.contains("PODCAST") || leadingType == "episode" || leadingType == "podcast" { return nil }
+        if mvt.contains("PODCAST") { return nil }
         guard let vid = videoId(of: item) else { return nil }
         let isSong = mvt.isEmpty ? (leadingType != "video") : mvt.contains("ATV")
         // Songs show "Artist • Album • 3:45"; keep artist + album and drop durations / play counts.
@@ -460,7 +526,7 @@ public enum YTMParser {
         let thumb = thumbnail(card["thumbnail"])
         let nav = dict(runs(titleNode).first?["navigationEndpoint"]) ?? dict(card["onTap"])
         if let nav = nav, let bid = dict(nav["browseEndpoint"])?["browseId"] as? String {
-            let k = kind(forPageType: pageType(of: nav)) ?? .playlist
+            let k = kind(forPageType: pageType(of: nav)) ?? inferredKind(forBrowseId: bid) ?? .playlist
             return YTMSearchResult(id: "\(k.rawValue):\(bid)", kind: k, title: title, subtitle: subtitle, thumbnailURL: thumb, browseId: bid)
         }
         let cardOverlay = card["thumbnailOverlay"] ?? card["overlay"]
@@ -569,15 +635,18 @@ public enum YTMParser {
     }
     
     /// Parses the YouTube Music Home feed (`FEmusic_home`) and extracts the algorithmic Quick Picks shelf.
+    /// Prioritizes authenticated personalized user shelves: "Listen again" ("Nghe lại") and "Song mixes" ("Danh sách bài hát kết hợp").
     public static func parseQuickPicks(_ doc: [String: Any]) -> [YTMPlaylistItem] {
         var candidateShelves: [[String: Any]] = []
         candidateShelves += collect(doc, key: "musicCarouselShelfRenderer")
         candidateShelves += collect(doc, key: "musicShelfRenderer")
         
-        let priorityKeywords = [
-            "quick pick", "lựa chọn nhanh", "listen again", "start radio", "mixed for you",
-            "mixed for", "forgotten favorite", "recommend", "picks",
-            "similar to", "deep cuts", "from your library"
+        let listenAgainKeywords = [
+            "listen again", "nghe lại", "song mixes", "danh sách bài hát", "danh sách bài hát kết hợp"
+        ]
+        let recommendationKeywords = [
+            "start radio", "mixed for you", "mixed for", "dành cho bạn", "forgotten favorite",
+            "favorites", "recommend", "picks", "similar to", "deep cuts", "from your library"
         ]
         
         func extractTracks(from shelf: [String: Any]) -> [YTMPlaylistItem] {
@@ -600,7 +669,7 @@ public enum YTMParser {
             return tracks
         }
         
-        // 1. Check specifically for explicit Quick Picks shelf first (highest priority)
+        // 1. Explicit Quick Picks shelf (highest priority when explicitly labeled)
         for shelf in candidateShelves {
             let headerText = shelfHeaderText(shelf)
             if headerText.contains("quick pick") || headerText.contains("lựa chọn nhanh") {
@@ -611,10 +680,21 @@ public enum YTMParser {
             }
         }
         
-        // 2. Check other priority keywords if explicit quick picks shelf was not named as such
+        // 2. Personalized "Listen again" / "Song mixes" shelf (from signed-in user feed)
         for shelf in candidateShelves {
             let headerText = shelfHeaderText(shelf)
-            if priorityKeywords.contains(where: { headerText.contains($0) }) {
+            if listenAgainKeywords.contains(where: { headerText.contains($0) }) {
+                let tracks = extractTracks(from: shelf)
+                if !tracks.isEmpty {
+                    return YTMPlaylistItem.deduplicate(tracks)
+                }
+            }
+        }
+        
+        // 3. Other algorithmic recommendation shelves
+        for shelf in candidateShelves {
+            let headerText = shelfHeaderText(shelf)
+            if recommendationKeywords.contains(where: { headerText.contains($0) }) {
                 let tracks = extractTracks(from: shelf)
                 if !tracks.isEmpty {
                     return YTMPlaylistItem.deduplicate(tracks)
@@ -633,6 +713,100 @@ public enum YTMParser {
         return []
     }
     
+    // MARK: Account Menu & User Profile Parsing
+    /// Parses YouTube Music InnerTube `account/account_menu` response to extract the signed-in
+    /// Google account's email, display name, avatar URL, and subscription tier.
+    public static func parseAccountMenu(_ doc: [String: Any]) -> (email: String, displayName: String, avatarURL: String?, tier: YTMAccountTier)? {
+        // 1. Try activeAccountHeaderRenderer
+        let headers = collect(doc, key: "activeAccountHeaderRenderer")
+        for header in headers {
+            var email = text(header["email"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if email.isEmpty {
+                let channelHandle = text(header["channelHandle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if channelHandle.contains("@") {
+                    email = channelHandle
+                }
+            }
+            let name = text(header["accountName"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let channelHandle = text(header["channelHandle"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            var thumb = thumbnail(header["avatar"]) ?? thumbnail(header["accountPhoto"]) ?? thumbnail(header["thumbnail"])
+            if let t = thumb, t.hasPrefix("//") { thumb = "https:\(t)" }
+            
+            // Check tier
+            var tier: YTMAccountTier = .unknown
+            if let isSub = header["isSubscriptionUser"] as? Bool, isSub {
+                tier = .premium
+            }
+            let manageTitle = text(header["manageAccountTitle"]).lowercased()
+            if manageTitle.contains("premium") {
+                tier = .premium
+            }
+            
+            // Scan document for membership indicators
+            if tier == .unknown {
+                let docStr = String(describing: doc).lowercased()
+                if docStr.contains("youtube music premium") || docStr.contains("music premium member") || docStr.contains("thành viên premium") {
+                    tier = .premium
+                } else if docStr.contains("get music premium") || docStr.contains("mua music premium") {
+                    tier = .basic
+                }
+            }
+            
+            if !email.isEmpty && email.contains("@") {
+                let effectiveName = !name.isEmpty ? name : (email.components(separatedBy: "@").first ?? "Google User")
+                return (email: email, displayName: effectiveName, avatarURL: thumb, tier: tier)
+            }
+            if !name.isEmpty || thumb != nil {
+                let fallbackIdentifier = !channelHandle.isEmpty ? channelHandle : (!name.isEmpty ? name : "YouTube Music")
+                let effectiveName = !name.isEmpty ? name : fallbackIdentifier
+                return (email: fallbackIdentifier, displayName: effectiveName, avatarURL: thumb, tier: tier)
+            }
+        }
+        
+        // 2. Fallback: Search all text runs and values for an email address
+        var foundEmail: String?
+        var foundName: String?
+        var foundAvatar: String?
+        
+        walk(doc) { d in
+            if foundEmail == nil {
+                for (k, v) in d {
+                    if let s = v as? String, s.contains("@"), s.contains(".") {
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.range(of: #"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"#, options: .regularExpression) != nil {
+                            foundEmail = trimmed
+                            if k.lowercased().contains("name") {
+                                foundName = trimmed
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if foundEmail == nil, let runsList = d["runs"] as? [[String: Any]] {
+                for r in runsList {
+                    if let s = r["text"] as? String, s.contains("@"), s.contains(".") {
+                        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if trimmed.range(of: #"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$"#, options: .regularExpression) != nil {
+                            foundEmail = trimmed
+                            break
+                        }
+                    }
+                }
+            }
+            if foundAvatar == nil, let thumbs = d["thumbnails"] as? [[String: Any]], let url = thumbs.last?["url"] as? String, url.contains("googleusercontent.com") {
+                foundAvatar = url
+            }
+        }
+        
+        if let email = foundEmail, !email.isEmpty {
+            let name = foundName ?? (email.components(separatedBy: "@").first ?? "Google User")
+            return (email: email, displayName: name, avatarURL: foundAvatar, tier: .unknown)
+        }
+        
+        return nil
+    }
+
     /// Curated algorithmic starting picks for instant offline playback & guest experience.
     public static var defaultQuickPicks: [YTMPlaylistItem] {
         return [

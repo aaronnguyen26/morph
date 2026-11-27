@@ -553,6 +553,7 @@ public struct SavedFormCopyRecord: Identifiable, Equatable, Sendable, Codable {
     public var formTitle: String
     public var savedAt: Date
     public var answers: [String: String]
+    public var orderedQuestions: [String]?
     public var sourceURL: String?
     public var sourceAppName: String
     
@@ -562,6 +563,7 @@ public struct SavedFormCopyRecord: Identifiable, Equatable, Sendable, Codable {
         formTitle: String,
         savedAt: Date = Date(),
         answers: [String: String] = [:],
+        orderedQuestions: [String]? = nil,
         sourceURL: String? = nil,
         sourceAppName: String = "Web Browser"
     ) {
@@ -570,14 +572,50 @@ public struct SavedFormCopyRecord: Identifiable, Equatable, Sendable, Codable {
         self.formTitle = formTitle
         self.savedAt = savedAt
         self.answers = answers
+        self.orderedQuestions = orderedQuestions
         self.sourceURL = sourceURL
         self.sourceAppName = sourceAppName
     }
     
+    /// Returns question/answer pairs in the original form order when available,
+    /// falling back to alphabetical order for legacy records.
+    public var orderedAnswerPairs: [(question: String, answer: String)] {
+        if let ordered = orderedQuestions, !ordered.isEmpty {
+            var seen = Set<String>()
+            var result: [(question: String, answer: String)] = []
+            for q in ordered where !seen.contains(q) {
+                seen.insert(q)
+                result.append((question: q, answer: answers[q] ?? ""))
+            }
+            for q in answers.keys.sorted() where !seen.contains(q) {
+                result.append((question: q, answer: answers[q] ?? ""))
+            }
+            return result
+        }
+        return answers.sorted(by: { $0.key < $1.key }).map { (question: $0.key, answer: $0.value) }
+    }
+    
     public var previewSummary: String {
-        let nonEmpty = answers.filter { !$0.value.isEmpty && $0.value != "—" }
+        let nonEmpty = orderedAnswerPairs.filter { !$0.answer.isEmpty && $0.answer != "—" }
         if nonEmpty.isEmpty { return "Empty" }
-        return nonEmpty.prefix(2).map { "\($0.value)" }.joined(separator: " · ")
+        return nonEmpty.prefix(2).map { $0.answer }.joined(separator: " · ")
+    }
+    
+    public func matchingSnippet(for query: String) -> String? {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return nil }
+        let words = q.lowercased().components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        guard !words.isEmpty else { return nil }
+        for pair in orderedAnswerPairs {
+            let combined = "\(pair.question) \(pair.answer)".lowercased()
+            if words.allSatisfy({ combined.contains($0) }) ||
+                pair.question.localizedCaseInsensitiveContains(q) ||
+                pair.answer.localizedCaseInsensitiveContains(q) {
+                let ans = pair.answer.isEmpty ? "—" : pair.answer
+                return "\(pair.question): \(ans)"
+            }
+        }
+        return nil
     }
     
     public var formattedClipboardText: String {
@@ -588,8 +626,8 @@ public struct SavedFormCopyRecord: Identifiable, Equatable, Sendable, Codable {
         formatter.timeStyle = .short
         lines.append("Saved \(formatter.string(from: savedAt))")
         lines.append("---")
-        for (q, a) in answers.sorted(by: { $0.key < $1.key }) {
-            lines.append("\(q): \(a)")
+        for pair in orderedAnswerPairs {
+            lines.append("\(pair.question): \(pair.answer)")
         }
         return lines.joined(separator: "\n")
     }
@@ -713,11 +751,11 @@ public final class PersonalizedBrowserDetector: @unchecked Sendable {
             return .polar
         } else if b.contains("safari") || n.contains("safari") {
             return .safari
-        } else if b.contains("chrome") || b.contains("chromium") || b.contains("brave") || b.contains("edge") || b.contains("arc") || b.contains("opera") || b.contains("vivaldi") || b.contains("comet") || b.contains("sigmaos") || b.contains("wavebox") || n.contains("chrome") || n.contains("chromium") || n.contains("brave") || n.contains("edge") || n.contains("arc") || n.contains("opera") || n.contains("vivaldi") || n.contains("comet") || n.contains("sigmaos") {
+        } else if b.contains("chrome") || b.contains("chromium") || b.contains("brave") || b.contains("edge") || b.contains("arc") || b.contains("opera") || b.contains("vivaldi") || b.contains("comet") || b.contains("sigmaos") || b.contains("wavebox") || b.contains("dia") || b.contains("helium") || b.contains("sidekick") || b.contains("whale") || b.contains("yandex") || b.contains("coccoc") || n.contains("chrome") || n.contains("chromium") || n.contains("brave") || n.contains("edge") || n.contains("arc") || n.contains("opera") || n.contains("vivaldi") || n.contains("comet") || n.contains("sigmaos") || n.contains("dia") || n.contains("helium") || n.contains("sidekick") || n.contains("whale") {
             return .chromium
-        } else if b.contains("firefox") || b.contains("zen") || b.contains("mozilla") || b.contains("floorp") || b.contains("waterfox") || b.contains("librewolf") || b.contains("tor") || n.contains("firefox") || n.contains("zen") || n.contains("floorp") || n.contains("waterfox") || n.contains("librewolf") || n.contains("tor") {
+        } else if b.contains("firefox") || b.contains("zen") || b.contains("mozilla") || b.contains("floorp") || b.contains("waterfox") || b.contains("librewolf") || b.contains("tor") || b.contains("mullvad") || n.contains("firefox") || n.contains("zen") || n.contains("floorp") || n.contains("waterfox") || n.contains("librewolf") || n.contains("tor") || n.contains("mullvad") {
             return .gecko
-        } else if b.contains("orion") || b.contains("kagi") || b.contains("duckduckgo") || b.contains("webkit") || n.contains("orion") || n.contains("duckduckgo") {
+        } else if b.contains("orion") || b.contains("kagi") || b.contains("duckduckgo") || b.contains("webkit") || b.contains("epiphany") || b.contains("min") || n.contains("orion") || n.contains("duckduckgo") {
             return .webkit
         } else {
             return .unknown
@@ -1465,12 +1503,23 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
             }
         }
         
-        // Form response endings with strict boundary
+        // Form response & generic web form endings/paths on non-blacklisted domains
         if path.hasSuffix("/viewform") || path.contains("/viewform?") ||
            path.hasSuffix("/formresponse") || path.contains("/formresponse?") ||
            path.hasSuffix("/closedform") || path.contains("/closedform?") ||
            path.hasSuffix("/preview") || path.contains("/preview?") ||
-           path.hasSuffix("/job-application") || path.contains("/job-application/") {
+           path.hasSuffix("/job-application") || path.contains("/job-application/") ||
+           path.contains("/forms/") || path.contains("/form/") ||
+           path.contains("/survey/") || path.contains("/questionnaire") ||
+           path.contains("/intake") || path.contains("/registration") ||
+           path.contains("/feedback-form") || path.contains("/contact-form") ||
+           path.contains("/application-form") || path.contains("/waitlist") ||
+           path.contains("/rsvp") ||
+           path.hasSuffix("/form") || path.hasSuffix("/forms") ||
+           path.hasSuffix("/survey") || path.hasSuffix("/register") ||
+           path.hasSuffix("/rsvp") || path.hasSuffix("/waitlist") ||
+           path.hasSuffix("/apply") || path.hasSuffix("/application") ||
+           path.hasSuffix("/feedback") || path.hasSuffix("/contact-us") {
             return true
         }
         
@@ -1648,8 +1697,9 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         let keywords = [
             "chrome", "chromium", "safari", "polar", "comet", "brave", "edge", "arc",
             "firefox", "opera", "vivaldi", "orion", "zen", "browser",
-            "duckduckgo", "floorp", "waterfox", "librewolf", "tor",
-            "sigmaos", "wavebox", "webkit"
+            "duckduckgo", "floorp", "waterfox", "librewolf", "tor", "mullvad",
+            "sigmaos", "wavebox", "webkit", "dia", "helium", "sidekick", "whale",
+            "yandex", "coccoc", "kagi", "epiphany"
         ]
         return keywords.contains { bundle.contains($0) || name.contains($0) }
     }
@@ -1662,8 +1712,9 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         let keywords = [
             "chrome", "chromium", "safari", "polar", "comet", "brave", "edge", "arc",
             "firefox", "opera", "vivaldi", "orion", "zen", "browser",
-            "duckduckgo", "floorp", "waterfox", "librewolf", "tor",
-            "sigmaos", "wavebox", "webkit"
+            "duckduckgo", "floorp", "waterfox", "librewolf", "tor", "mullvad",
+            "sigmaos", "wavebox", "webkit", "dia", "helium", "sidekick", "whale",
+            "yandex", "coccoc", "kagi", "epiphany"
         ]
         return keywords.contains { n.contains($0) }
     }
@@ -1896,12 +1947,29 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
                         trimmed.contains("docs.google.com") ||
                         trimmed.contains("forms.google.com") ||
                         trimmed.contains("forms.gle") ||
+                        trimmed.contains("forms.office.com") ||
                         trimmed.contains("typeform.com") ||
                         trimmed.contains("tally.so") ||
                         trimmed.contains("jotform.com") ||
+                        trimmed.contains("qualtrics.com") ||
+                        trimmed.contains("fillout.com") ||
+                        trimmed.contains("airtable.com") ||
+                        trimmed.contains("surveymonkey.com") ||
+                        trimmed.contains("greenhouse.io") ||
+                        trimmed.contains("lever.co") ||
+                        trimmed.contains("ashbyhq.com") ||
+                        trimmed.contains("workday") ||
                         trimmed.contains(".com/") || trimmed.contains(".org/") ||
                         trimmed.contains(".net/") || trimmed.contains(".io/") ||
-                        trimmed.contains(".so/") || trimmed.contains(".edu/")
+                        trimmed.contains(".so/") || trimmed.contains(".edu/") ||
+                        trimmed.contains(".co/") || trimmed.contains(".app/") ||
+                        trimmed.contains(".dev/") || trimmed.contains(".ai/") ||
+                        trimmed.contains(".me/") || trimmed.contains(".us/") ||
+                        trimmed.contains(".uk/") || trimmed.contains(".ca/") ||
+                        trimmed.contains(".au/") || trimmed.contains(".de/") ||
+                        trimmed.contains(".fr/") || trimmed.contains(".nl/") ||
+                        trimmed.contains(".gg/") || trimmed.contains(".xyz/") ||
+                        trimmed.contains(".cc/")
                     )
                     if (isAddressDesc || looksLikeURL) && !trimmed.isEmpty {
                         return trimmed
@@ -2171,13 +2239,26 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         let appElem = AXUIElementCreateApplication(polar.processIdentifier)
         _ = AXIsProcessTrusted()
         
-        // 1. First and foremost, inspect the FOCUSED and MAIN AX window of Polar
+        // 1. First and foremost, inspect the FOCUSED and MAIN content AX window of Polar
+        // (ignoring 44pt toolbar/tabbar overlay windows)
+        func isContentWindow(_ win: AXUIElement) -> Bool {
+            var sizeRef: CFTypeRef?
+            var size = CGSize.zero
+            if AXUIElementCopyAttributeValue(win, kAXSizeAttribute as CFString, &sizeRef) == .success,
+               let s = sizeRef {
+                AXValueGetValue(s as! AXValue, .cgSize, &size)
+                return size.height > 120 && size.width > 200
+            }
+            return true
+        }
+        
         var targetWin: AXUIElement? = nil
         var frontTitle = ""
         
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appElem, kAXFocusedWindowAttribute as CFString, &focusedRef) == .success,
-           let fWin = focusedRef as! AXUIElement? {
+           let fWin = focusedRef as! AXUIElement?,
+           isContentWindow(fWin) {
             targetWin = fWin
             var tRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(fWin, kAXTitleAttribute as CFString, &tRef) == .success,
@@ -2190,7 +2271,8 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         if targetWin == nil {
             var mainRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElem, kAXMainWindowAttribute as CFString, &mainRef) == .success,
-               let mWin = mainRef as! AXUIElement? {
+               let mWin = mainRef as! AXUIElement?,
+               isContentWindow(mWin) {
                 targetWin = mWin
                 var tRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(mWin, kAXTitleAttribute as CFString, &tRef) == .success,
@@ -2201,12 +2283,12 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
             }
         }
         
-        // 2. Only fall back to kAXWindowsAttribute if neither focused nor main window was reported
+        // 2. Only fall back to kAXWindowsAttribute if neither focused nor main content window was reported
         if targetWin == nil {
             var winsRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute as CFString, &winsRef) == .success,
                let wins = winsRef as? [AXUIElement],
-               let firstWin = wins.first {
+               let firstWin = wins.first(where: { isContentWindow($0) }) ?? wins.first {
                 targetWin = firstWin
                 var tRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(firstWin, kAXTitleAttribute as CFString, &tRef) == .success,
@@ -2509,44 +2591,44 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         var url = ""
         var rawTitle = ""
         
-        let script = """
-        tell application "Safari"
-            if (count of windows) > 0 then
-                try
-                    set tabURL to (URL of current tab of front window)
-                    set tabTitle to (name of current tab of front window)
-                    return tabURL & " ||| " & tabTitle
-                end try
-            end if
-            if (count of documents) > 0 then
-                try
-                    return (URL of front document) & " ||| " & (name of front document)
-                end try
-            end if
-            return ""
-        end tell
-        """
-        if let output = Self.executeSimpleAppleScript(script), !output.isEmpty {
-            let parts = output.components(separatedBy: " ||| ")
-            url = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            rawTitle = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        // 1. Fast native AXUIElement inspection first (~1ms)
+        let appElem = AXUIElementCreateApplication(safariApp.processIdentifier)
+        let safariWin = Self.getBrowserWindowElement(appElem: appElem)
+        if let win = safariWin {
+            url = Self.findAddressBarOrWebAreaURL(in: win) ?? ""
+            var tRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &tRef) == .success,
+               let t = tRef as? String {
+                rawTitle = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         
-        // Native AXUIElement fallback if AppleScript was empty or failed (e.g. permission prompt)
-        var safariWin: AXUIElement? = nil
-        let appElem = AXUIElementCreateApplication(safariApp.processIdentifier)
-        safariWin = Self.getBrowserWindowElement(appElem: appElem)
+        // 2. AppleScript fallback only if AXUIElement could not read both URL and title
         if url.isEmpty || rawTitle.isEmpty {
-            if let win = safariWin {
+            let script = """
+            tell application "Safari"
+                if (count of windows) > 0 then
+                    try
+                        set tabURL to (URL of current tab of front window)
+                        set tabTitle to (name of current tab of front window)
+                        return tabURL & " ||| " & tabTitle
+                    end try
+                end if
+                if (count of documents) > 0 then
+                    try
+                        return (URL of front document) & " ||| " & (name of front document)
+                    end try
+                end if
+                return ""
+            end tell
+            """
+            if let output = Self.executeSimpleAppleScript(script), !output.isEmpty {
+                let parts = output.components(separatedBy: " ||| ")
                 if url.isEmpty {
-                    url = Self.findAddressBarOrWebAreaURL(in: win) ?? ""
+                    url = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 }
                 if rawTitle.isEmpty {
-                    var tRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &tRef) == .success,
-                       let t = tRef as? String {
-                        rawTitle = t.trimmingCharacters(in: .whitespacesAndNewlines)
-                    }
+                    rawTitle = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
                 }
             }
         }
@@ -2610,27 +2692,30 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
             }
         }
         
-        let bID = bundleID ?? runningApp.bundleIdentifier ?? ""
-        let appTarget = !bID.isEmpty ? "application id \"\(bID)\"" : "application \"\(appName)\""
-        let script = """
-        tell \(appTarget)
-            if (count of windows) > 0 then
-                try
-                    set tabURL to (URL of active tab of front window)
-                    set tabTitle to (title of active tab of front window)
-                    return tabURL & " ||| " & tabTitle
-                end try
-            end if
-            return ""
-        end tell
-        """
-        let output = Self.executeSimpleAppleScript(script)
         var scriptURL = ""
         var scriptTitle = ""
-        if let out = output, !out.isEmpty {
-            let parts = out.components(separatedBy: " ||| ")
-            scriptURL = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            scriptTitle = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        // Skip slow AppleScript subprocess when native AXUIElement already provided both URL and title
+        if (axURL ?? "").isEmpty || (axTitle ?? "").isEmpty {
+            let bID = bundleID ?? runningApp.bundleIdentifier ?? ""
+            let appTarget = !bID.isEmpty ? "application id \"\(bID)\"" : "application \"\(appName)\""
+            let script = """
+            tell \(appTarget)
+                if (count of windows) > 0 then
+                    try
+                        set tabURL to (URL of active tab of front window)
+                        set tabTitle to (title of active tab of front window)
+                        return tabURL & " ||| " & tabTitle
+                    end try
+                end if
+                return ""
+            end tell
+            """
+            let output = Self.executeSimpleAppleScript(script)
+            if let out = output, !out.isEmpty {
+                let parts = out.components(separatedBy: " ||| ")
+                scriptURL = parts.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                scriptTitle = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+            }
         }
         
         let url = !scriptURL.isEmpty ? scriptURL : (axURL ?? "")
@@ -2719,6 +2804,11 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
                             screenName: sName
                         )
                     }
+                    
+                    let hasActiveContent = (!cleaned.isEmpty && cleaned.lowercased() != appName.lowercased()) || !axURL.isEmpty
+                    if hasActiveContent {
+                        return nil
+                    }
                 }
             }
         }
@@ -2782,9 +2872,18 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         let url = parts.first?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? ""
         let rawTitle = parts.count > 1 ? parts[1].trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) : ""
         
+        if !url.isEmpty && FormExclusionRegistry.isBlacklistedURL(url) {
+            return nil
+        }
+        
         let cleaned = Self.cleanTitle(rawTitle)
         let isDetectedByURL = !url.isEmpty && Self.isFormURL(url)
         let isDetectedByTitle = (!rawTitle.isEmpty && Self.isFormTitle(rawTitle)) || (!cleaned.isEmpty && Self.isFormTitle(cleaned))
+        
+        let hasActiveContent = (!cleaned.isEmpty && cleaned.lowercased() != appName.lowercased()) || !url.isEmpty
+        if hasActiveContent && !isDetectedByURL && !isDetectedByTitle {
+            return nil
+        }
         
         if isDetectedByURL || isDetectedByTitle {
             let finalTitle: String
@@ -2839,6 +2938,11 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
                             screenIndex: sIdx,
                             screenName: sName
                         )
+                    }
+                    
+                    let hasActiveContent = (!cleaned.isEmpty && cleaned.lowercased() != appName.lowercased()) || !axURL.isEmpty
+                    if hasActiveContent {
+                        return nil
                     }
                 }
             }
@@ -2895,9 +2999,17 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         let rawTitle = titleRef as? String ?? ""
         
         let url = Self.findAddressBarOrWebAreaURL(in: win)
+        if let u = url, !u.isEmpty, FormExclusionRegistry.isBlacklistedURL(u) {
+            return nil
+        }
         let cleaned = Self.cleanTitle(rawTitle)
         let isDetectedByURL = url != nil && Self.isFormURL(url!)
         let isDetectedByTitle = (!rawTitle.isEmpty && Self.isFormTitle(rawTitle)) || (!cleaned.isEmpty && Self.isFormTitle(cleaned))
+        
+        let hasActiveContent = (!cleaned.isEmpty && cleaned.lowercased() != appName.lowercased()) || !(url ?? "").isEmpty
+        if hasActiveContent && !isDetectedByURL && !isDetectedByTitle {
+            return nil
+        }
         
         if isDetectedByURL || isDetectedByTitle {
             let finalTitle: String
@@ -5728,7 +5840,15 @@ public final class FormInputAutoTracker: @unchecked Sendable {
         
         // Form inputs must reside within web document content (AXWebArea).
         // If no AXWebArea exists, never scan native window chrome (tabs, search bars, toolbars).
-        guard let startElem = findWebAreaElement(in: win) else {
+        var startElemOpt = findWebAreaElement(in: win)
+        if startElemOpt == nil {
+            var pid: pid_t = 0
+            AXUIElementGetPid(appElem, &pid)
+            if pid > 0, let app = NSRunningApplication(processIdentifier: pid) {
+                startElemOpt = ensureWebAccessibilityEnabledIfNeeded(for: app, appElem: appElem, window: win)
+            }
+        }
+        guard let startElem = startElemOpt else {
             return nil
         }
         
@@ -6348,7 +6468,7 @@ public final class FormInputAutoTracker: @unchecked Sendable {
     
     private static func isChromiumBundleID(_ bundleID: String) -> Bool {
         let b = bundleID.lowercased()
-        return b.contains("chrome") || b.contains("brave") || b.contains("edge") || b.contains("arc") || b.contains("vivaldi") || b.contains("opera") || b.contains("chromium") || b.contains("comet") || b.contains("sigmaos") || b.contains("wavebox")
+        return b.contains("chrome") || b.contains("brave") || b.contains("edge") || b.contains("arc") || b.contains("vivaldi") || b.contains("opera") || b.contains("chromium") || b.contains("comet") || b.contains("sigmaos") || b.contains("wavebox") || b.contains("dia") || b.contains("helium") || b.contains("sidekick") || b.contains("whale") || b.contains("yandex") || b.contains("coccoc")
     }
     
     /// Builds the AppleScript that runs `domExtractionScript` in the matching form tab (or active tab) of a scriptable browser.
@@ -7373,7 +7493,7 @@ public final class FormInputAutoTracker: @unchecked Sendable {
         pb.writeObjects([newItem])
     }
     
-    private static func postSyntheticKey(keyCode: CGKeyCode, flags: CGEventFlags = []) {
+    public static func postSyntheticKey(keyCode: CGKeyCode, flags: CGEventFlags = []) {
         let src = CGEventSource(stateID: .combinedSessionState)
         if let kd = CGEvent(keyboardEventSource: src, virtualKey: keyCode, keyDown: true) {
             kd.flags = flags
@@ -7798,12 +7918,28 @@ public final class FormInputAutoTracker: @unchecked Sendable {
         return parseDOMExtractionItems(output).map { ($0.label, $0.value) }
     }
     
+    private static let jsBackoffLock = NSLock()
+    nonisolated(unsafe) private static var jsDisabledBackoffUntil: [String: Date] = [:]
+
     /// Reads every question, its format, options, and its current answer from the active or target form tab.
     public static func extractItemsSnapshotViaAppleScript(bundleID: String, targetURL: String? = nil) -> [ExtractedInputItem]? {
+        let key = bundleID.lowercased()
+        jsBackoffLock.lock()
+        if let until = jsDisabledBackoffUntil[key], Date() < until {
+            jsBackoffLock.unlock()
+            return nil
+        }
+        jsBackoffLock.unlock()
+        
         guard let scriptSource = buildDOMExtractionAppleScript(bundleID: bundleID, targetURL: targetURL),
               let output = executeAppleScript(scriptSource),
-              !output.isEmpty,
-              !output.hasPrefix("__JS_ERROR__:") else { return nil }
+              !output.isEmpty else { return nil }
+        if output.hasPrefix("__JS_ERROR__:") {
+            jsBackoffLock.lock()
+            jsDisabledBackoffUntil[key] = Date().addingTimeInterval(30.0)
+            jsBackoffLock.unlock()
+            return nil
+        }
         return parseDOMExtractionItems(output)
     }
     
@@ -8154,7 +8290,9 @@ private final class BrowserAXObserverBox: @unchecked Sendable {
             kAXTitleChangedNotification as CFString,
             kAXFocusedWindowChangedNotification as CFString,
             kAXMainWindowChangedNotification as CFString,
-            kAXFocusedUIElementChangedNotification as CFString
+            kAXFocusedUIElementChangedNotification as CFString,
+            kAXValueChangedNotification as CFString,
+            kAXSelectedChildrenChangedNotification as CFString
         ]
         
         var added: [CFString] = []
@@ -8390,6 +8528,7 @@ public final class ApplicationFormModel: ObservableObject {
         
         receiptsCancellable = SupabaseService.shared.$formReceipts
             .dropFirst()
+            .debounce(for: .milliseconds(400), scheduler: DispatchQueue.main)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
                     self?.rebuildAdaptiveProfile()
@@ -8406,6 +8545,7 @@ public final class ApplicationFormModel: ObservableObject {
     }
     
     public func saveSavedFormCopies() {
+        invalidateResolvedInputCache()
         if let data = try? JSONEncoder().encode(savedFormCopies) {
             UserDefaults.standard.set(data, forKey: Self.savedFormCopiesStorageKey)
         }
@@ -8415,7 +8555,6 @@ public final class ApplicationFormModel: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: Self.profileAnswersStorageKey),
            let dict = try? JSONDecoder().decode([String: String].self, from: data) {
             let isLegacyDummySeed =
-                dict["Full Name"] == "John Chen" &&
                 dict["Email Address"] == "jchen.debate@tabroom.org" &&
                 dict["Institutional Conflicts"] == "St. Marks School of Texas" &&
                 dict.count <= 6
@@ -8426,6 +8565,7 @@ public final class ApplicationFormModel: ObservableObject {
     }
     
     public func saveProfileAnswers() {
+        invalidateResolvedInputCache()
         if let data = try? JSONEncoder().encode(profileAnswers) {
             UserDefaults.standard.set(data, forKey: Self.profileAnswersStorageKey)
         }
@@ -8512,9 +8652,13 @@ public final class ApplicationFormModel: ObservableObject {
     public func saveFormSnapshot(flashLabel: Bool = false) -> SavedFormCopyRecord? {
         guard let session = activeSession else { return nil }
         var ans: [String: String] = [:]
+        var ordered: [String] = []
         for f in session.fields where f.isActionableQuestion {
-            let resolved = f.value.isEmpty ? (profileAnswers[f.label] ?? "") : f.value
+            let resolved = (f.value.isEmpty && !manuallyEditedFieldIDs.contains(f.id)) ? (profileAnswers[f.label] ?? "") : f.value
             ans[f.label] = resolved
+            if !ordered.contains(f.label) {
+                ordered.append(f.label)
+            }
             if !resolved.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 let concept = Self.semanticConceptKey(for: f.label).key
                 let clearedKeys = profileAnswers.keys.filter { k in
@@ -8536,6 +8680,7 @@ public final class ApplicationFormModel: ObservableObject {
             formTitle: session.formTitle.isEmpty ? "Google Form" : session.formTitle,
             savedAt: Date(),
             answers: ans,
+            orderedQuestions: ordered,
             sourceURL: session.sourceURL,
             sourceAppName: session.sourceAppName
         )
@@ -8572,6 +8717,54 @@ public final class ApplicationFormModel: ObservableObject {
             showToast("Saved form copy to Memory!")
         }
         return rec
+    }
+    
+    /// Searches saved form copies by form title, question text, answer text, source URL, or app name.
+    /// Supports multi-word queries and ranks title matches above question/answer matches.
+    public func searchSavedFormCopies(query: String) -> [SavedFormCopyRecord] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return savedFormCopies }
+        let lowerQ = q.lowercased()
+        let words = lowerQ.components(separatedBy: .whitespacesAndNewlines).filter { !$0.isEmpty }
+        guard !words.isEmpty else { return savedFormCopies }
+        
+        var scored: [(record: SavedFormCopyRecord, score: Double)] = []
+        for copy in savedFormCopies {
+            let titleLower = copy.formTitle.lowercased()
+            let urlLower = (copy.sourceURL ?? "").lowercased()
+            let appLower = copy.sourceAppName.lowercased()
+            let qaJoined = copy.orderedAnswerPairs.map { "\($0.question) \($0.answer)" }.joined(separator: " ").lowercased()
+            
+            var totalScore = 0.0
+            var allWordsMatch = true
+            for word in words {
+                let inTitle = titleLower.contains(word)
+                let inQA = qaJoined.contains(word)
+                let inMeta = urlLower.contains(word) || appLower.contains(word)
+                if !inTitle && !inQA && !inMeta {
+                    allWordsMatch = false
+                    break
+                }
+                if inTitle { totalScore += 3.0 }
+                if inQA { totalScore += 1.5 }
+                if inMeta { totalScore += 0.5 }
+            }
+            
+            // Also boost exact phrase matches
+            if allWordsMatch {
+                if titleLower.contains(lowerQ) { totalScore += 2.0 }
+                if copy.orderedAnswerPairs.contains(where: { $0.question.lowercased().contains(lowerQ) || $0.answer.lowercased().contains(lowerQ) }) {
+                    totalScore += 1.5
+                }
+                scored.append((copy, totalScore))
+            }
+        }
+        
+        scored.sort {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.record.savedAt > $1.record.savedAt
+        }
+        return scored.map { $0.record }
     }
     
     private static func answersOverlapCleanly(_ a: [String: String], _ b: [String: String]) -> Bool {
@@ -8875,6 +9068,7 @@ public final class ApplicationFormModel: ObservableObject {
     }
     
     public func rebuildAdaptiveProfile() {
+        invalidateResolvedInputCache()
         struct ConceptAcc {
             var canonicalKey: String
             var displayLabel: String
@@ -8902,42 +9096,26 @@ public final class ApplicationFormModel: ObservableObject {
             seenDocFingerprints.insert(docFingerprint(title: copy.formTitle, url: copy.sourceURL, answersCount: pairs.count))
         }
         
-        for receipt in SupabaseService.shared.formReceipts {
-            if savedFormCopies.contains(where: { $0.id == receipt.id || $0.sessionId == receipt.id }) { continue }
-            let pairs = receipt.fields.filter { $0.isActionableQuestion }.map { ($0.label, $0.value) }
-            let fp = docFingerprint(title: receipt.formTitle, url: receipt.sourceURL, answersCount: pairs.count)
-            let isDupByCopy = savedFormCopies.contains { copy in
-                let sameTitle = copy.formTitle.caseInsensitiveCompare(receipt.formTitle) == .orderedSame
-                let sameURL = copy.sourceURL != nil && receipt.sourceURL != nil &&
-                    DefaultApplicationFormDetector.extractFormIdentifier(from: copy.sourceURL!) == DefaultApplicationFormDetector.extractFormIdentifier(from: receipt.sourceURL!)
-                return (sameTitle || sameURL) && abs(copy.savedAt.timeIntervalSince(receipt.createdAt)) < 120.0
-            }
-            if isDupByCopy || (pairs.count > 0 && seenDocFingerprints.contains(fp) && receipt.submittedAt == nil) {
-                continue
-            }
-            seenDocFingerprints.insert(fp)
-            docs.append((id: receipt.id, title: receipt.formTitle, url: receipt.sourceURL, date: receipt.submittedAt ?? receipt.createdAt, pairs: pairs))
-        }
-        
-        for hist in historySessions {
-            if savedFormCopies.contains(where: { $0.id == hist.id.uuidString || $0.sessionId == hist.id.uuidString }) { continue }
-            let pairs = hist.fields.filter { $0.isActionableQuestion }.map { ($0.label, $0.value) }
-            guard !pairs.isEmpty else { continue }
-            let isDup = docs.contains { doc in
-                doc.id == hist.id.uuidString ||
-                (doc.title.caseInsensitiveCompare(hist.formTitle) == .orderedSame && abs(doc.date.timeIntervalSince(hist.completedAt ?? hist.startedAt)) < 120.0)
-            }
-            if isDup { continue }
-            docs.append((id: hist.id.uuidString, title: hist.formTitle, url: hist.sourceURL, date: hist.completedAt ?? hist.startedAt, pairs: pairs))
-        }
-        
         var clusters: [String: ConceptAcc] = [:]
         var clusterOrder: [String] = []
         
+        var normCache: [String: String] = [:]
+        var toksCache: [String: Set<String>] = [:]
+        
+        func cachedNorm(_ s: String) -> String {
+            if let hit = normCache[s] { return hit }
+            let val = Self.normalizeFieldLabel(Self.cleanQuestionTitle(s))
+            normCache[s] = val
+            return val
+        }
+        
         func topicTokens(_ s: String) -> Set<String> {
-            let norm = Self.normalizeFieldLabel(Self.cleanQuestionTitle(s))
-            return Set(norm.components(separatedBy: CharacterSet.alphanumerics.inverted)
+            if let hit = toksCache[s] { return hit }
+            let norm = cachedNorm(s)
+            let toks = Set(norm.components(separatedBy: CharacterSet.alphanumerics.inverted)
                 .filter { $0.count >= 2 && !Self.labelStopWords.contains($0) })
+            toksCache[s] = toks
+            return toks
         }
         
         func matchingClusterKey(for label: String, conceptKey: String) -> String {
@@ -8945,22 +9123,25 @@ public final class ApplicationFormModel: ObservableObject {
                 return conceptKey
             }
             if conceptKey.hasPrefix("topic:") {
-                let targetNorm = Self.normalizeFieldLabel(Self.cleanQuestionTitle(label))
+                let targetNorm = cachedNorm(label)
                 let targetToks = topicTokens(label)
                 for key in clusterOrder where key.hasPrefix("topic:") {
                     guard let existing = clusters[key] else { continue }
                     let existingLabels = [existing.displayLabel] + Array(existing.aliasCounts.keys)
                     for exLbl in existingLabels {
-                        if Self.hasQualifierConflict(exLbl, label) { continue }
-                        let exNorm = Self.normalizeFieldLabel(Self.cleanQuestionTitle(exLbl))
+                        let exNorm = cachedNorm(exLbl)
                         if !exNorm.isEmpty && exNorm == targetNorm {
-                            return key
+                            if !Self.hasQualifierConflict(exLbl, label) {
+                                return key
+                            }
+                            continue
                         }
                         let exToks = topicTokens(exLbl)
+                        guard !targetToks.isDisjoint(with: exToks) else { continue }
                         let unionCount = targetToks.union(exToks).count
                         if unionCount > 0 {
                             let jaccard = Double(targetToks.intersection(exToks).count) / Double(unionCount)
-                            if jaccard >= 0.75 {
+                            if jaccard >= 0.75 && !Self.hasQualifierConflict(exLbl, label) {
                                 return key
                             }
                         }
@@ -9130,7 +9311,36 @@ public final class ApplicationFormModel: ObservableObject {
         return resolveSavedInput(forQuestionLabel: field.label)
     }
     
+    private var resolvedInputCacheFingerprint: (Int, Int, Int, Int, Int, Int) = (-1, -1, -1, -1, -1, -1)
+    private var resolvedInputCache: [String: String?] = [:]
+    
+    public func invalidateResolvedInputCache() {
+        resolvedInputCache.removeAll()
+        resolvedInputCacheFingerprint = (-1, -1, -1, -1, -1, -1)
+    }
+
     public func resolveSavedInput(forQuestionLabel label: String) -> String? {
+        let currentFP = (
+            profileAnswers.count,
+            savedFormCopies.count,
+            adaptiveProfileEntries.count,
+            SupabaseService.shared.formReceipts.count,
+            historySessions.count,
+            SupabaseService.shared.memoryItems.count
+        )
+        if currentFP == resolvedInputCacheFingerprint, let cached = resolvedInputCache[label] {
+            return cached
+        }
+        if currentFP != resolvedInputCacheFingerprint {
+            resolvedInputCache.removeAll(keepingCapacity: true)
+            resolvedInputCacheFingerprint = currentFP
+        }
+        let computed = computeResolvedSavedInput(forQuestionLabel: label)
+        resolvedInputCache[label] = computed
+        return computed
+    }
+    
+    private func computeResolvedSavedInput(forQuestionLabel label: String) -> String? {
         let cleanLabel = Self.cleanQuestionTitle(label)
         guard !cleanLabel.isEmpty else { return nil }
         let targetConcept = Self.semanticConceptKey(for: cleanLabel).key
@@ -9176,44 +9386,6 @@ public final class ApplicationFormModel: ObservableObject {
             for (k, v) in copy.answers where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if matchQuestionTitles(k, cleanLabel) {
                     return v
-                }
-            }
-        }
-        
-        // 4. Check Supabase Form Receipts (newest first)
-        for receipt in SupabaseService.shared.formReceipts {
-            for f in receipt.fields where !f.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if matchQuestionTitles(f.label, cleanLabel) {
-                    return f.value
-                }
-            }
-        }
-        
-        // 5. Check History Sessions (newest first)
-        for session in historySessions {
-            for f in session.fields where !f.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if matchQuestionTitles(f.label, cleanLabel) {
-                    return f.value
-                }
-            }
-        }
-        
-        // 6. Check Supabase Memory Items
-        for item in SupabaseService.shared.memoryItems where item.kind == "form" {
-            if let metaData = item.metaJSON.data(using: .utf8),
-               let dict = try? JSONDecoder().decode([String: String].self, from: metaData) {
-                if let exact = dict[cleanLabel], !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    return exact
-                }
-                for (k, v) in dict where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    if matchQuestionTitles(k, cleanLabel) {
-                        return v
-                    }
-                }
-            }
-            if !item.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if matchQuestionTitles(item.title, cleanLabel) {
-                    return item.body
                 }
             }
         }
@@ -9362,6 +9534,16 @@ public final class ApplicationFormModel: ObservableObject {
             }
         }
         
+        // Layer 2.5: Google Form Prefill URL navigation for headless/non-scriptable browsers (e.g. Polar)
+        // or browsers without AppleScript JS / AXWebArea access. Navigates ONLY to viewform?usp=pp_url&... (never submits).
+        if let rawURL = targetURL,
+           let prefill = Self.buildGoogleFormPrefillURL(baseURL: rawURL, fields: schemaFields, answers: answers),
+           AXIsProcessTrusted(),
+           Self.navigateBrowserActiveTabToURL(prefill.url, targetApp: app) {
+            lastInjectionError = nil
+            return BrowserInjectionResult(injectedCount: prefill.filledLabels.count, injectedLabels: prefill.filledLabels, errorMessage: nil)
+        }
+        
         // Layer 3: Single focused field clipboard paste fallback
         var blockedHeadlessFocusMismatchLabel: String? = nil
         if answers.count == 1,
@@ -9417,6 +9599,88 @@ public final class ApplicationFormModel: ObservableObject {
         return BrowserInjectionResult(injectedCount: 0, injectedLabels: [], errorMessage: lastInjectionError)
     }
     
+    public static func buildGoogleFormPrefillURL(
+        baseURL: String,
+        fields: [FormInputField],
+        answers: [String: String]
+    ) -> (url: String, filledLabels: Set<String>)? {
+        var normalizedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalizedBase.isEmpty else { return nil }
+        if !normalizedBase.lowercased().hasPrefix("http://") && !normalizedBase.lowercased().hasPrefix("https://") {
+            normalizedBase = "https://" + normalizedBase
+        }
+        guard normalizedBase.lowercased().contains("docs.google.com/forms/") else { return nil }
+        if normalizedBase.contains("/formResponse") {
+            normalizedBase = normalizedBase.replacingOccurrences(of: "/formResponse", with: "/viewform")
+        }
+        guard var components = URLComponents(string: normalizedBase) else { return nil }
+        components.fragment = nil
+
+        var queryItems = (components.queryItems ?? []).filter { item in
+            !item.name.hasPrefix("entry.") && item.name != "usp"
+        }
+        queryItems.append(URLQueryItem(name: "usp", value: "pp_url"))
+
+        var normalizedAnswerMap: [String: String] = [:]
+        for (k, v) in answers {
+            let trimmed = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            normalizedAnswerMap[Self.normalizeFieldLabel(k)] = trimmed
+        }
+
+        var filledLabels = Set<String>()
+        for field in fields {
+            guard let entryKey = field.entryKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  entryKey.hasPrefix("entry.") else {
+                continue
+            }
+            let normFieldLabel = Self.normalizeFieldLabel(field.label)
+            let requestedVal = answers[field.label]?.trimmingCharacters(in: .whitespacesAndNewlines)
+                ?? normalizedAnswerMap[normFieldLabel]
+
+            let effectiveVal: String?
+            if let req = requestedVal, !req.isEmpty {
+                effectiveVal = req
+                filledLabels.insert(field.label)
+            } else {
+                let existing = field.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                effectiveVal = existing.isEmpty ? nil : existing
+            }
+
+            guard let valToAppend = effectiveVal else { continue }
+            if field.questionType == "checkboxes" && !field.options.isEmpty {
+                let matchedOptions = field.options.filter { opt in
+                    valToAppend.localizedCaseInsensitiveContains(opt)
+                }
+                if !matchedOptions.isEmpty {
+                    for opt in matchedOptions {
+                        queryItems.append(URLQueryItem(name: entryKey, value: opt))
+                    }
+                    continue
+                }
+            }
+            queryItems.append(URLQueryItem(name: entryKey, value: valToAppend))
+        }
+
+        guard !filledLabels.isEmpty else { return nil }
+        components.queryItems = queryItems
+        guard let finalURL = components.string else { return nil }
+        return (finalURL, filledLabels)
+    }
+
+    @MainActor
+    public static func navigateBrowserActiveTabToURL(_ urlString: String, targetApp: NSRunningApplication) -> Bool {
+        guard FormInputAutoTracker.activateBrowser(targetApp) else { return false }
+        // Focus browser address bar via Cmd+L (keyCode 37)
+        FormInputAutoTracker.postSyntheticKey(keyCode: 37, flags: .maskCommand)
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        FormInputAutoTracker.simulatePasteText(urlString, targetApp: nil, selectAllFirst: true)
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.06))
+        // Press Return (keyCode 36) to load the prefilled viewform URL in the active tab
+        FormInputAutoTracker.postSyntheticKey(keyCode: 36, flags: [])
+        return true
+    }
+
     @discardableResult
     public func injectAnswersIntoBrowser(answers: [String: String]) -> Int {
         return injectAnswersWithReport(answers: answers).injectedCount
@@ -9754,8 +10018,8 @@ public final class ApplicationFormModel: ObservableObject {
             }
         }
         
-        // 4. Periodic 2.0s backup monitor (off-main-actor) complementing event-driven AXObserver
-        pollTimer = Timer.publish(every: 2.0, on: .main, in: .common)
+        // 4. Periodic 0.6s backup monitor (off-main-actor) complementing event-driven AXObserver
+        pollTimer = Timer.publish(every: 0.6, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.refreshBrowserAXObserverIfNeeded()
@@ -9934,13 +10198,13 @@ public final class ApplicationFormModel: ObservableObject {
                 }
             }
             
-            self.isFormDetected = true
-            self.detectedFormTitle = title
-            self.detectedAppName = app
-            self.detectedURL = normalizedURL
-            self.detectedBrowserFamily = family
-            self.detectedScreenIndex = result.screenIndex
-            self.detectedScreenName = result.screenName
+            if !self.isFormDetected { self.isFormDetected = true }
+            if self.detectedFormTitle != title { self.detectedFormTitle = title }
+            if self.detectedAppName != app { self.detectedAppName = app }
+            if self.detectedURL != normalizedURL { self.detectedURL = normalizedURL }
+            if self.detectedBrowserFamily != family { self.detectedBrowserFamily = family }
+            if self.detectedScreenIndex != result.screenIndex { self.detectedScreenIndex = result.screenIndex }
+            if self.detectedScreenName != result.screenName { self.detectedScreenName = result.screenName }
             
             // Multi-Form Awareness & Resumption:
             // 1. If we have a suspended session (user switched away and came back), check if it's the SAME form

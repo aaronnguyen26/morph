@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 public struct MediaView: View {
     @ObservedObject var media: MediaControllerModel
@@ -11,10 +12,13 @@ public struct MediaView: View {
     @State private var isHoveringTimeline: Bool = false
     @State private var isHoveringVolume: Bool = false
     @State private var isScrubbingVolume: Bool = false
+    @State private var volumeDragValue: Double? = nil
+    @State private var lastVolumeDispatchTime: Date = .distantPast
     @State private var isSearching: Bool = false
     @State private var searchQuery: String = ""
+    @FocusState private var leftDeckSearchFocused: Bool
     @FocusState private var playlistSearchFocused: Bool
-    @FocusState private var songSearchFocused: Bool
+    @FocusState private var playlistSongsSearchFocused: Bool
     
     public init(media: MediaControllerModel, model: NotchModel? = nil, calendar: CalendarModel? = nil, theme: MorphTheme? = nil) {
         self.media = media
@@ -23,27 +27,250 @@ public struct MediaView: View {
         self.theme = theme ?? .shared
     }
     
+    private var effectiveDuration: Double {
+        if media.duration > 0 { return media.duration }
+        if media.engine.trackData.duration > 0 { return media.engine.trackData.duration }
+        return 0
+    }
+    
     private var effectiveProgress: Double {
-        isScrubbing ? scrubFraction : media.progress
+        if isScrubbing { return scrubFraction }
+        guard effectiveDuration > 0 else { return 0 }
+        return max(0, min(1, media.currentTime / effectiveDuration))
     }
     
     private var effectiveCurrentTime: String {
-        isScrubbing ? media.formatTime(scrubFraction * media.duration) : media.formattedCurrentTime
+        isScrubbing ? media.formatTime(scrubFraction * effectiveDuration) : media.formattedCurrentTime
+    }
+    
+    private var premiumAccentColor: Color {
+        theme.isDark ? Color(hex: "#FFD700") : Color(red: 0.62, green: 0.43, blue: 0.0)
+    }
+    
+    private var premiumBadgeBackground: Color {
+        theme.isDark ? Color(hex: "#FFD700").opacity(0.18) : Color(red: 0.85, green: 0.62, blue: 0.0).opacity(0.16)
+    }
+    
+    private func activatePanelFocus() {
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        ShortcutManager.shared.ensurePanelKey()
     }
     
     public var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            nowPlayingDeck
-                .frame(width: 262)
+        ZStack(alignment: .topTrailing) {
+            HStack(alignment: .top, spacing: 10) {
+                nowPlayingDeck
+                    .frame(width: 262)
+                
+                playlistBrowserDeck
+                    .frame(maxWidth: .infinity)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             
-            playlistBrowserDeck
-                .frame(maxWidth: .infinity)
+            if media.isProfileSwitcherOpen {
+                Color.black.opacity(0.01)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            media.isProfileSwitcherOpen = false
+                        }
+                    }
+                    .zIndex(998)
+                
+                YTMProfileSwitcherView(media: media) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        media.isProfileSwitcherOpen = false
+                    }
+                }
+                .scaleEffect(0.75, anchor: .topTrailing)
+                .padding(.top, 28)
+                .padding(.trailing, 14)
+                .transition(.asymmetric(
+                    insertion: .scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity),
+                    removal: .scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity)
+                ))
+                .zIndex(999)
+            }
+            
+            if media.isInlineSignInActive {
+                classicInlineSignInOverlay
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                    .zIndex(1000)
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { media.isVisualizerActive = true }
-        .onDisappear { media.isVisualizerActive = false }
+        .onDisappear {
+            media.isVisualizerActive = false
+            if isScrubbing {
+                isScrubbing = false
+                media.isUserScrubbing = false
+            }
+            isScrubbingVolume = false
+            volumeDragValue = nil
+        }
+    }
+    
+    // MARK: - Classic Mode Inline Sign-In Overlay
+    private var classicInlineSignInOverlay: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 6) {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    if media.engine.effectiveAuthWebView.canGoBack {
+                        media.engine.effectiveAuthWebView.goBack()
+                    } else {
+                        dismissInlineSignIn()
+                    }
+                }) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 20, height: 20)
+                        .background(theme.cardBackgroundElevated)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .help("Back")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    media.engine.effectiveAuthWebView.reload()
+                }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 20, height: 20)
+                        .background(theme.cardBackground)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .help("Reload")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    media.openInBrowser()
+                }) {
+                    Image(systemName: "safari")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 20, height: 20)
+                        .background(theme.cardBackground)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .help("Open in Safari / Default Browser")
+                
+                Spacer()
+                
+                HStack(spacing: 4) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(Color(hex: "#10b981"))
+                    Text("Sign in with Google")
+                        .font(.system(size: 9, weight: .semibold, design: .rounded))
+                        .foregroundColor(theme.textPrimary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(theme.cardBackgroundElevated)
+                .clipShape(Capsule())
+                .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                
+                Spacer()
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    dismissInlineSignIn()
+                    media.engine.showPlayerWindow()
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "macwindow")
+                            .font(.system(size: 8, weight: .semibold))
+                        Text("Window")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(theme.cardBackgroundElevated)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .help("Open YouTube Music Window")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    dismissInlineSignIn()
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(theme.textPrimary)
+                        .frame(width: 20, height: 20)
+                        .background(theme.cardBackgroundElevated)
+                        .clipShape(Circle())
+                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .help("Cancel")
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+            
+            ZStack {
+                MorphYTMInlineWebViewRepresentable(webView: media.engine.effectiveAuthWebView)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(theme.hairlineBorder, lineWidth: 0.8)
+                            .allowsHitTesting(false)
+                    )
+                
+                if media.engine.isAuthSuccessShowing {
+                    MorphAuthSuccessView(engine: media.engine) {
+                        dismissInlineSignIn()
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(theme.liquidGlassCard)
+                .background(.ultraThinMaterial)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(theme.liquidGlassSpecularBorder, lineWidth: 1)
+        )
+        .onAppear {
+            activatePanelFocus()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                MorphController.shared?.panel?.makeFirstResponder(media.engine.effectiveAuthWebView)
+            }
+        }
+    }
+    
+    private func dismissInlineSignIn() {
+        withAnimation(MorphUniversalAnimation.stateExpansion) {
+            media.isInlineSignInActive = false
+        }
+        media.isWaitingForBrowserSignIn = false
+        media.engine.isWaitingForSignInCompletion = false
     }
     
     // MARK: - Left Deck (Now Playing Engine)
@@ -348,14 +575,19 @@ public struct MediaView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 8.5, weight: .medium, design: .rounded))
                 .foregroundColor(theme.textPrimary)
-                .focused($songSearchFocused)
-                .onAppear { songSearchFocused = true }
+                .focused($leftDeckSearchFocused)
+                .onAppear {
+                    activatePanelFocus()
+                    leftDeckSearchFocused = true
+                }
                 .onChange(of: searchQuery) { _, newValue in
                     let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let isDirectLink = MediaControllerModel.extractYouTubeVideoId(from: trimmed) != nil
+                        || MediaControllerModel.extractYouTubePlaylistId(from: trimmed) != nil
                     media.playlistSearchQuery = newValue
                     if trimmed.isEmpty {
                         media.clearCatalogSearch()
-                    } else if !media.isOffline && media.rightDeckSection != .search {
+                    } else if !isDirectLink && !media.isOffline && media.rightDeckSection != .search {
                         media.selectRightDeckSection(.search)
                     }
                 }
@@ -396,6 +628,11 @@ public struct MediaView: View {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .stroke(theme.hairlineBorder, lineWidth: 0.5)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .onTapGesture {
+            activatePanelFocus()
+            leftDeckSearchFocused = true
+        }
     }
     
     private func submitLeftDeckSearch() {
@@ -406,6 +643,9 @@ public struct MediaView: View {
             return
         }
         media.playlistSearchQuery = trimmed
+        if media.handleSmartSearchInput(trimmed) {
+            return
+        }
         media.selectRightDeckSection(.search)
         media.runCatalogSearch(trimmed, allowSingleCharacter: true)
     }
@@ -444,25 +684,31 @@ public struct MediaView: View {
                     } else if media.isSignedIn {
                         Image(systemName: media.accountTier == .premium ? "crown.fill" : "antenna.radiowaves.left.and.right")
                             .font(.system(size: 6.5))
-                            .foregroundColor(media.accountTier == .premium ? Color(hex: "#FFD700") : theme.textTertiary)
+                            .foregroundColor(media.accountTier == .premium ? premiumAccentColor : theme.textTertiary)
                         
-                        Text(media.accountTier == .premium ? "YouTube Music Premium" : "YouTube Music Free")
+                        Text(media.accountTier == .premium ? "YouTube Music Premium" : (media.accountTier == .basic ? "YouTube Music Free" : "YouTube Music"))
                             .font(.system(size: 7, weight: .medium, design: .rounded))
                             .foregroundColor(theme.textTertiary)
                         
-                        Text(media.accountTier.badgeTitle)
-                            .font(.system(size: 6, weight: .bold, design: .rounded))
-                            .foregroundColor(media.accountTier == .premium ? Color(hex: "#FFD700") : Color.white.opacity(0.65))
-                            .padding(.horizontal, 3.5)
-                            .padding(.vertical, 0.8)
-                            .background(
-                                Capsule()
-                                    .fill(media.accountTier == .premium ? Color(hex: "#FFD700").opacity(0.18) : Color.white.opacity(0.08))
-                            )
+                        if media.accountTier != .unknown {
+                            Text(media.accountTier.badgeTitle)
+                                .font(.system(size: 6, weight: .bold, design: .rounded))
+                                .foregroundColor(media.accountTier == .premium ? premiumAccentColor : theme.badgeText)
+                                .padding(.horizontal, 3.5)
+                                .padding(.vertical, 0.8)
+                                .background(
+                                    Capsule()
+                                        .fill(media.accountTier == .premium ? premiumBadgeBackground : theme.badgeBackground)
+                                        .overlay(
+                                            Capsule()
+                                                .stroke(theme.hairlineBorder, lineWidth: 0.5)
+                                        )
+                                )
+                        }
                     } else if media.isBrowserConnected {
                         Image(systemName: media.accountTier == .premium ? "crown.fill" : "globe")
                             .font(.system(size: 6.5))
-                            .foregroundColor(media.accountTier == .premium ? Color(hex: "#FFD700") : theme.textTertiary)
+                            .foregroundColor(media.accountTier == .premium ? premiumAccentColor : theme.textTertiary)
                         
                         Text(media.accountTier == .premium ? "YouTube Music Premium" : "Browser Synced")
                             .font(.system(size: 7, weight: .medium, design: .rounded))
@@ -470,12 +716,16 @@ public struct MediaView: View {
                         
                         Text(media.accountTier == .premium ? "PRO" : "SYNC")
                             .font(.system(size: 6, weight: .bold, design: .rounded))
-                            .foregroundColor(media.accountTier == .premium ? Color(hex: "#FFD700") : Color.white.opacity(0.65))
+                            .foregroundColor(media.accountTier == .premium ? premiumAccentColor : theme.badgeText)
                             .padding(.horizontal, 3.5)
                             .padding(.vertical, 0.8)
                             .background(
                                 Capsule()
-                                    .fill(media.accountTier == .premium ? Color(hex: "#FFD700").opacity(0.18) : Color.white.opacity(0.08))
+                                    .fill(media.accountTier == .premium ? premiumBadgeBackground : theme.badgeBackground)
+                                    .overlay(
+                                        Capsule()
+                                            .stroke(theme.hairlineBorder, lineWidth: 0.5)
+                                    )
                             )
                     } else {
                         Button(action: {
@@ -484,10 +734,24 @@ public struct MediaView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "crown")
                                     .font(.system(size: 6.5))
-                                    .foregroundColor(Color(hex: "#FFD700"))
+                                    .foregroundColor(premiumAccentColor)
                                 Text("Sign in for YouTube Premium")
                                     .font(.system(size: 7, weight: .semibold, design: .rounded))
-                                    .foregroundColor(Color(hex: "#FFD700"))
+                                    .foregroundColor(premiumAccentColor)
+                                
+                                Text("GUEST")
+                                    .font(.system(size: 6, weight: .bold, design: .rounded))
+                                    .foregroundColor(theme.badgeText)
+                                    .padding(.horizontal, 3.5)
+                                    .padding(.vertical, 0.8)
+                                    .background(
+                                        Capsule()
+                                            .fill(theme.badgeBackground)
+                                            .overlay(
+                                                Capsule()
+                                                    .stroke(theme.hairlineBorder, lineWidth: 0.5)
+                                            )
+                                    )
                             }
                         }
                         .buttonStyle(.plain)
@@ -541,11 +805,14 @@ public struct MediaView: View {
             Button(action: {
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                     isSearching.toggle()
-                    songSearchFocused = isSearching
-                    if isSearching && !media.isOffline {
-                        if media.rightDeckSection != .search && media.selectedPlaylist == nil {
+                    if isSearching {
+                        activatePanelFocus()
+                        leftDeckSearchFocused = true
+                        if !media.isOffline && media.rightDeckSection != .search && media.selectedPlaylist == nil {
                             media.selectRightDeckSection(.search)
                         }
+                    } else {
+                        leftDeckSearchFocused = false
                     }
                 }
             }) {
@@ -555,6 +822,7 @@ public struct MediaView: View {
                     .frame(width: 17, height: 17)
                     .background(isSearching ? theme.cardBackgroundElevated : theme.cardBackground)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(isSearching ? "Close Search (Esc)" : "Search YouTube Music Songs (/)")
@@ -570,6 +838,7 @@ public struct MediaView: View {
                     .frame(width: 17, height: 17)
                     .background(media.isLiked ? theme.cardBackgroundElevated : theme.cardBackground)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(media.isLiked ? "Liked (Click to unlike, + or ⌘L)" : "Like Track (+ or ⌘L)")
@@ -585,6 +854,7 @@ public struct MediaView: View {
                     .frame(width: 17, height: 17)
                     .background(media.isDisliked ? theme.cardBackgroundElevated : theme.cardBackground)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(media.isDisliked ? "Disliked (Click to remove, -)" : "Dislike Track (-)")
@@ -594,7 +864,7 @@ public struct MediaView: View {
             if media.isSignedIn {
                 HStack(spacing: 3) {
                     Button(action: {
-                        media.openPlayerWindow()
+                        media.engine.showPlayerWindow()
                     }) {
                         HStack(spacing: 2) {
                             Image(systemName: "checkmark.circle.fill")
@@ -607,6 +877,7 @@ public struct MediaView: View {
                         .padding(.vertical, 1.5)
                         .background(theme.cardBackgroundElevated)
                         .clipShape(Capsule())
+                        .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
                     .help("Open YouTube Music Engine Window")
@@ -627,6 +898,7 @@ public struct MediaView: View {
                         .padding(.vertical, 1.5)
                         .background(theme.cardBackgroundSubtle)
                         .clipShape(Capsule())
+                        .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
                     .help("Sign out of YouTube Music account")
@@ -641,7 +913,8 @@ public struct MediaView: View {
         let barHeight: CGFloat = activeBar ? 5 : 3
         return VStack(spacing: 2) {
             GeometryReader { geo in
-                let fillWidth = max(0, min(geo.size.width, geo.size.width * CGFloat(effectiveProgress)))
+                let safeWidth = max(0, geo.size.width)
+                let fillWidth = max(0, min(safeWidth, safeWidth * CGFloat(effectiveProgress)))
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(theme.dialTrack)
@@ -655,7 +928,7 @@ public struct MediaView: View {
                         Circle()
                             .fill(theme.focusAccent)
                             .frame(width: 7, height: 7)
-                            .offset(x: max(0, min(geo.size.width - 7, fillWidth - 3.5)))
+                            .offset(x: max(0, min(max(0, safeWidth - 7), fillWidth - 3.5)))
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -668,17 +941,32 @@ public struct MediaView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            guard geo.size.width > 0 else { return }
                             if !isScrubbing {
                                 isScrubbing = true
+                                media.isUserScrubbing = true
                                 MorphHaptics.alignment()
                             }
                             let fraction = max(0, min(1, Double(value.location.x / geo.size.width)))
                             scrubFraction = fraction
                         }
                         .onEnded { value in
-                            let fraction = max(0, min(1, Double(value.location.x / geo.size.width)))
-                            media.seek(to: fraction)
+                            let fraction: Double
+                            if geo.size.width > 0 {
+                                fraction = max(0, min(1, Double(value.location.x / geo.size.width)))
+                            } else {
+                                fraction = scrubFraction
+                            }
+                            scrubFraction = fraction
+                            let dur = effectiveDuration
+                            if dur > 0 {
+                                let target = fraction * dur
+                                media.seek(toSeconds: target)
+                            } else {
+                                media.seek(to: fraction)
+                            }
                             isScrubbing = false
+                            media.isUserScrubbing = false
                             MorphHaptics.alignment()
                         }
                 )
@@ -749,6 +1037,7 @@ public struct MediaView: View {
                 .frame(width: 19, height: 19)
                 .background(media.isShuffle ? theme.cardBackgroundElevated : theme.cardBackground)
                 .clipShape(Circle())
+                .overlay(Circle().stroke(media.isShuffle ? theme.activeBorder : theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(media.isShuffle ? "Random Next On / Shuffle (S)" : "Random Next Off / Shuffle (S)")
@@ -764,6 +1053,7 @@ public struct MediaView: View {
                     .frame(width: 21, height: 21)
                     .background(theme.cardBackgroundElevated)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help("Previous Track (F7, ⇧P, ⌘[, ⌘←)")
@@ -771,9 +1061,15 @@ public struct MediaView: View {
             .accessibilityHint("Shortcut: F7, Shift+P, Command+[, or Command+Left Arrow. Returns to the previous track.")
             
             Button(action: {
-                media.togglePlay()
+                let trimmedTitle = media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                let hasEmptyTrack = trimmedTitle.isEmpty || trimmedTitle == "YouTube Music" || trimmedTitle == "YouTube Music Connected"
+                if hasEmptyTrack && !media.isEffectivelyPlaying {
+                    media.play()
+                } else {
+                    media.togglePlay()
+                }
             }) {
-                Image(systemName: media.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: media.isEffectivelyPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 10.5, weight: .bold))
                     .foregroundColor(theme.activePillText)
                     .frame(width: 28, height: 28)
@@ -782,8 +1078,8 @@ public struct MediaView: View {
                     .shadow(color: theme.isDark ? Color.white.opacity(0.25) : Color.black.opacity(0.15), radius: 3, x: 0, y: 1)
             }
             .buttonStyle(.plain)
-            .help(media.isPlaying ? "Pause Music (F8, Space, K, ⌘⏎)" : "Play Music (F8, Space, K, ⌘⏎)")
-            .accessibilityLabel(media.isPlaying ? "Pause Music" : "Play Music")
+            .help(media.isEffectivelyPlaying ? "Pause Music (F8, Space, K, ⌘⏎)" : "Play Music (F8, Space, K, ⌘⏎)")
+            .accessibilityLabel(media.isEffectivelyPlaying ? "Pause Music" : "Play Music")
             .accessibilityHint("Shortcut: F8, Space, K, or Command+Return. Toggles music playback.")
             
             Button(action: {
@@ -795,6 +1091,7 @@ public struct MediaView: View {
                     .frame(width: 21, height: 21)
                     .background(theme.cardBackgroundElevated)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(media.isShuffle ? "Random Next Track (F9, ⇧N, ⌘], ⌘→)" : "Next Track (F9, ⇧N, ⌘], ⌘→)")
@@ -821,6 +1118,7 @@ public struct MediaView: View {
                 .frame(width: 19, height: 19)
                 .background(media.repeatMode != .off ? theme.cardBackgroundElevated : theme.cardBackground)
                 .clipShape(Circle())
+                .overlay(Circle().stroke(media.repeatMode != .off ? theme.activeBorder : theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help("Loop: \(media.repeatMode.hudTitle) (R, ⌘⇧R - Click to cycle, right-click to choose)")
@@ -847,6 +1145,7 @@ public struct MediaView: View {
                     .frame(width: 19, height: 19)
                     .background(theme.cardBackground)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help("Stop Playback")
@@ -860,21 +1159,23 @@ public struct MediaView: View {
     private var volumeControlRow: some View {
         let activeVolumeBar = isHoveringVolume || isScrubbingVolume
         let barHeight: CGFloat = activeVolumeBar ? 5 : 3
-        let effectiveVolume = media.isMuted ? 0 : media.volume
+        let isAdActive = media.isAdPlaying || media.engine.trackData.isAdPlaying
+        let effectiveVolume = volumeDragValue ?? (media.isMuted ? 0 : media.volume)
         return HStack(spacing: 6) {
             Button(action: {
                 media.toggleMute()
             }) {
-                Image(systemName: media.isMuted ? "speaker.slash.fill" : (media.volume > 0.5 ? "speaker.wave.2.fill" : "speaker.wave.1.fill"))
+                Image(systemName: media.isMuted ? "speaker.slash.fill" : (effectiveVolume > 0.5 ? "speaker.wave.2.fill" : "speaker.wave.1.fill"))
                     .font(.system(size: 9))
                     .foregroundColor(media.isMuted ? theme.textTertiary : theme.textSecondary)
                     .frame(width: 16, height: 16)
             }
             .buttonStyle(.plain)
-            .help(media.isMuted ? "Unmute (⌘U)" : "Mute (⌘U)")
+            .help(isAdActive ? "Ad audio automatically muted (\(media.isMuted ? "Unmute" : "Mute") track)" : (media.isMuted ? "Unmute (⌘U)" : "Mute (⌘U)"))
             
             GeometryReader { geo in
-                let fillWidth = max(0, min(geo.size.width, geo.size.width * CGFloat(effectiveVolume)))
+                let safeWidth = max(0, geo.size.width)
+                let fillWidth = max(0, min(safeWidth, safeWidth * CGFloat(effectiveVolume)))
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(theme.dialTrack)
@@ -888,7 +1189,7 @@ public struct MediaView: View {
                         Circle()
                             .fill(media.isMuted ? theme.textTertiary : theme.focusAccent)
                             .frame(width: 7, height: 7)
-                            .offset(x: max(0, min(geo.size.width - 7, fillWidth - 3.5)))
+                            .offset(x: max(0, min(max(0, safeWidth - 7), fillWidth - 3.5)))
                     }
                 }
                 .frame(maxHeight: .infinity)
@@ -901,17 +1202,31 @@ public struct MediaView: View {
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
+                            guard geo.size.width > 0 else { return }
                             if !isScrubbingVolume {
                                 isScrubbingVolume = true
                                 MorphHaptics.alignment()
                             }
                             let fraction = max(0, min(1, Double(value.location.x / geo.size.width)))
-                            media.setVolume(fraction)
+                            volumeDragValue = fraction
+                            let now = Date()
+                            if !isAdActive && now.timeIntervalSince(lastVolumeDispatchTime) >= 0.05 {
+                                lastVolumeDispatchTime = now
+                                media.setVolume(fraction)
+                            }
                         }
                         .onEnded { value in
-                            let fraction = max(0, min(1, Double(value.location.x / geo.size.width)))
-                            media.setVolume(fraction)
+                            let fraction: Double
+                            if geo.size.width > 0 {
+                                fraction = max(0, min(1, Double(value.location.x / geo.size.width)))
+                            } else {
+                                fraction = volumeDragValue ?? media.volume
+                            }
+                            volumeDragValue = nil
                             isScrubbingVolume = false
+                            if !isAdActive {
+                                media.setVolume(fraction)
+                            }
                             MorphHaptics.alignment()
                         }
                 )
@@ -1099,15 +1414,10 @@ public struct MediaView: View {
                 )
             } else {
                 HStack(spacing: 5) {
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 4.5, height: 4.5)
-                        Text("Active: \(media.activeProfile?.displayName.isEmpty == false ? media.activeProfile!.displayName : (media.userEmail ?? "Connected"))")
-                            .font(.system(size: 7.5, weight: .medium, design: .rounded))
-                            .foregroundColor(theme.textSecondary)
-                            .lineLimit(1)
-                    }
+                    Text("Active: \(media.activeProfile?.displayName.isEmpty == false ? media.activeProfile!.displayName : (media.userEmail ?? "Connected"))")
+                        .font(.system(size: 7.5, weight: .medium, design: .rounded))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
                     
                     Spacer(minLength: 2)
                     Button(action: {
@@ -1595,6 +1905,8 @@ public struct MediaView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                playlistsSortFilterBar
+                
                 ScrollView(.vertical, showsIndicators: true) {
                     LazyVStack(spacing: 4) {
                         // Quick Entry: Algorithmic Quick Picks recommendations
@@ -1637,6 +1949,10 @@ public struct MediaView: View {
                     .padding(.vertical, 3)
                     .background(isSelected ? theme.cardBackgroundElevated : theme.cardBackground)
                     .clipShape(Capsule())
+                    .overlay(
+                        Capsule()
+                            .stroke(isSelected ? theme.activeBorder : theme.hairlineBorder, lineWidth: 0.5)
+                    )
                 }
                 .buttonStyle(.plain)
             }
@@ -1700,7 +2016,11 @@ public struct MediaView: View {
             Button(action: {
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                     media.isSearchingPlaylists.toggle()
-                    if !media.isSearchingPlaylists {
+                    if media.isSearchingPlaylists {
+                        activatePanelFocus()
+                        playlistSearchFocused = true
+                    } else {
+                        playlistSearchFocused = false
                         media.playlistSearchQuery = ""
                     }
                 }
@@ -1711,6 +2031,7 @@ public struct MediaView: View {
                     .frame(width: 18, height: 18)
                     .background(media.isSearchingPlaylists ? theme.cardBackgroundElevated : theme.cardBackground)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(media.isSearchingPlaylists ? "Close Search" : "Search Playlists")
@@ -1728,10 +2049,16 @@ public struct MediaView: View {
                 .font(.system(size: 9.5, weight: .medium, design: .rounded))
                 .foregroundColor(theme.textPrimary)
                 .focused($playlistSearchFocused)
-                .onAppear { playlistSearchFocused = true }
+                .onAppear {
+                    if !leftDeckSearchFocused {
+                        activatePanelFocus()
+                        playlistSearchFocused = true
+                    }
+                }
                 .onSubmit {
                     let q = media.playlistSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !q.isEmpty {
+                    guard !q.isEmpty else { return }
+                    if !media.handleSmartSearchInput(q) {
                         media.runCatalogSearch(q, allowSingleCharacter: true)
                     }
                 }
@@ -1757,6 +2084,11 @@ public struct MediaView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .stroke(theme.hairlineBorder, lineWidth: 0.5)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .onTapGesture {
+            activatePanelFocus()
+            playlistSearchFocused = true
+        }
     }
     
     // MARK: - YouTube Music style search results (library matches + Songs / Artists / Albums / Playlists)
@@ -2078,11 +2410,12 @@ public struct MediaView: View {
     
     // MARK: - Step 2: Songs in Chosen Playlist
     private func playlistDetailDeck(playlist: YTMPlaylist) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let isQueueView = (media.rightDeckSection == .queue || playlist.id == "pl_queue")
+        return VStack(alignment: .leading, spacing: 6) {
             playlistDetailHeaderRow(playlist: playlist)
             
             if media.isSearchingSongs {
-                songsSearchBar
+                songsSearchBar(isQueueView: isQueueView, playlist: playlist)
             }
             
             let songs = media.filteredSongs(for: playlist)
@@ -2091,7 +2424,11 @@ public struct MediaView: View {
                     ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
                         Button(action: {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                media.playSongInSelectedPlaylist(song)
+                                if isQueueView {
+                                    media.playQueueTrack(song)
+                                } else {
+                                    media.playSongInSelectedPlaylist(song)
+                                }
                             }
                         }) {
                             HStack {
@@ -2139,7 +2476,7 @@ public struct MediaView: View {
                 } else {
                     LazyVStack(spacing: 3) {
                         ForEach(Array(songs.enumerated()), id: \.element.id) { index, song in
-                            songItemRow(index: index, song: song, in: songs)
+                            songItemRow(index: index, song: song, in: songs, isQueueView: isQueueView)
                         }
                         
                         if media.isLoadingTracks {
@@ -2286,11 +2623,12 @@ public struct MediaView: View {
     }
     
     private func playlistDetailHeaderRow(playlist: YTMPlaylist) -> some View {
-        HStack(spacing: 5) {
+        let isQueueView = (media.rightDeckSection == .queue || playlist.id == "pl_queue")
+        return HStack(spacing: 5) {
             // Back Button
             Button(action: {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                    if media.rightDeckSection == .queue || playlist.id == "pl_queue" {
+                    if isQueueView {
                         media.backFromQueue()
                     } else {
                         media.backToPlaylists()
@@ -2300,7 +2638,7 @@ public struct MediaView: View {
                 HStack(spacing: 2) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 8, weight: .bold))
-                    Text(media.rightDeckSection == .queue || playlist.id == "pl_queue" ? "Back" : "Playlists")
+                    Text(isQueueView ? "Back" : "Playlists")
                         .font(.system(size: 8.5, weight: .semibold))
                 }
                 .foregroundColor(theme.textPrimary)
@@ -2308,9 +2646,10 @@ public struct MediaView: View {
                 .padding(.vertical, 2.5)
                 .background(theme.cardBackgroundElevated)
                 .clipShape(Capsule())
+                .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
-            .help(media.rightDeckSection == .queue || playlist.id == "pl_queue" ? "Back to Previous View" : "Back to Playlist Selection")
+            .help(isQueueView ? "Back to Previous View" : "Back to Playlist Selection")
             
             Text(playlist.title)
                 .font(.system(size: 9, weight: .heavy, design: .rounded))
@@ -2329,9 +2668,38 @@ public struct MediaView: View {
             
             Spacer()
             
+            if isQueueView && !playlist.tracks.isEmpty {
+                Button(action: {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
+                        media.clearQueue()
+                    }
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 7))
+                        Text("Clear")
+                            .font(.system(size: 8, weight: .semibold))
+                    }
+                    .foregroundColor(theme.textSecondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2.5)
+                    .background(theme.cardBackgroundElevated)
+                    .clipShape(Capsule())
+                    .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
+                }
+                .buttonStyle(.plain)
+                .help("Clear Live Queue")
+            }
+            
             // Play All Button
             Button(action: {
-                media.playEntireSelectedPlaylist()
+                if isQueueView {
+                    if let first = playlist.tracks.first {
+                        media.playQueueTrack(first)
+                    }
+                } else {
+                    media.playEntireSelectedPlaylist()
+                }
             }) {
                 HStack(spacing: 3) {
                     Image(systemName: "play.fill")
@@ -2346,13 +2714,17 @@ public struct MediaView: View {
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help("Play All in Playlist")
+            .help(isQueueView ? "Play Queue" : "Play All in Playlist")
             
             // Search button for songs
             Button(action: {
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                     media.isSearchingSongs.toggle()
-                    if !media.isSearchingSongs {
+                    if media.isSearchingSongs {
+                        activatePanelFocus()
+                        playlistSongsSearchFocused = true
+                    } else {
+                        playlistSongsSearchFocused = false
                         media.songSearchQuery = ""
                     }
                 }
@@ -2363,27 +2735,35 @@ public struct MediaView: View {
                     .frame(width: 18, height: 18)
                     .background(media.isSearchingSongs ? theme.cardBackgroundElevated : theme.cardBackground)
                     .clipShape(Circle())
+                    .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
             }
             .buttonStyle(.plain)
             .help(media.isSearchingSongs ? "Close Search" : "Search Songs in Playlist")
         }
     }
     
-    private var songsSearchBar: some View {
+    private func songsSearchBar(isQueueView: Bool, playlist: YTMPlaylist) -> some View {
         HStack(spacing: 5) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: 8.5))
                 .foregroundColor(theme.textSecondary)
             
-            TextField("Search in this playlist...", text: $media.songSearchQuery)
+            TextField(isQueueView ? "Search in queue..." : "Search in this playlist...", text: $media.songSearchQuery)
                 .textFieldStyle(.plain)
                 .font(.system(size: 9.5, weight: .medium, design: .rounded))
                 .foregroundColor(theme.textPrimary)
-                .focused($songSearchFocused)
-                .onAppear { songSearchFocused = true }
+                .focused($playlistSongsSearchFocused)
+                .onAppear {
+                    activatePanelFocus()
+                    playlistSongsSearchFocused = true
+                }
                 .onSubmit {
-                    if let pl = media.selectedPlaylist, let first = media.filteredSongs(for: pl).first {
-                        media.playSongInSelectedPlaylist(first)
+                    if let first = media.filteredSongs(for: playlist).first {
+                        if isQueueView {
+                            media.playQueueTrack(first)
+                        } else {
+                            media.playSongInSelectedPlaylist(first)
+                        }
                     }
                 }
             
@@ -2404,14 +2784,23 @@ public struct MediaView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .stroke(theme.hairlineBorder, lineWidth: 0.5)
         )
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .onTapGesture {
+            activatePanelFocus()
+            playlistSongsSearchFocused = true
+        }
     }
     
-    private func songItemRow(index: Int, song: YTMPlaylistItem, in songs: [YTMPlaylistItem]) -> some View {
+    private func songItemRow(index: Int, song: YTMPlaylistItem, in songs: [YTMPlaylistItem], isQueueView: Bool = false) -> some View {
         let isCurrentSong = media.isSongCurrent(song, in: songs)
         let isPausedSong = media.isSongPausedCurrent(song, in: songs)
         return Button(action: {
             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                media.playSongInSelectedPlaylist(song)
+                if isQueueView {
+                    media.playQueueTrack(song)
+                } else {
+                    media.playSongInSelectedPlaylist(song)
+                }
             }
         }) {
             HStack(spacing: 7) {
@@ -2498,7 +2887,11 @@ public struct MediaView: View {
         .contextMenu {
             Button(action: {
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
-                    media.playSongInSelectedPlaylist(song)
+                    if isQueueView {
+                        media.playQueueTrack(song)
+                    } else {
+                        media.playSongInSelectedPlaylist(song)
+                    }
                 }
             }) {
                 Label("Play Now", systemImage: "play.fill")
@@ -2526,7 +2919,6 @@ public struct MediaView: View {
 public struct MediaProfileSwitcherMenu: View {
     @ObservedObject var media: MediaControllerModel
     @ObservedObject var theme: MorphTheme
-    @State private var isShowingSwitcher: Bool = false
     
     public init(media: MediaControllerModel, theme: MorphTheme) {
         self.media = media
@@ -2536,7 +2928,9 @@ public struct MediaProfileSwitcherMenu: View {
     public var body: some View {
         Button(action: {
             MorphHaptics.levelChange()
-            isShowingSwitcher.toggle()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                media.isProfileSwitcherOpen.toggle()
+            }
         }) {
             // Natural circular avatar without any harsh border
             MorphAvatarView(
@@ -2547,16 +2941,11 @@ public struct MediaProfileSwitcherMenu: View {
             )
             .clipShape(Circle())
             .shadow(color: Color.black.opacity(0.35), radius: 2.5, y: 1)
+            .frame(width: 30, height: 30)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .frame(width: 30, height: 30)
-        .contentShape(Circle())
         .help(media.activeProfile?.email.isEmpty == false ? "YouTube Music: \(media.activeProfile!.displayName) (\(media.activeProfile!.email))" : "YouTube Music Profile")
-        .popover(isPresented: $isShowingSwitcher, arrowEdge: .bottom) {
-            YTMProfileSwitcherView(media: media) {
-                isShowingSwitcher = false
-            }
-        }
     }
 }
 
@@ -2571,39 +2960,42 @@ public struct MediaPlaylistsProfileMenu: View {
     
     public var body: some View {
         Menu {
-            Section("Switch Profile Library") {
-                ForEach(media.profiles) { p in
+            if media.profiles.isEmpty {
+                Section("Google Account") {
                     Button(action: {
-                        media.switchProfile(to: p)
+                        media.openSignIn()
                     }) {
-                        HStack {
-                            Text(p.displayName.isEmpty ? p.email : "\(p.displayName) (\(p.email))")
-                            if p.id == media.activeProfile?.id {
-                                Image(systemName: "checkmark")
+                        Label("Sign In with Google...", systemImage: "person.crop.circle.badge.plus")
+                    }
+                }
+            } else {
+                Section("Connected Account") {
+                    ForEach(media.profiles) { p in
+                        Button(action: {
+                            media.switchProfile(to: p)
+                        }) {
+                            HStack {
+                                Text(p.displayName.isEmpty ? p.email : "\(p.displayName) (\(p.email))")
+                                if p.id == media.activeProfile?.id {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
                 }
-            }
-            
-            let detected = YTMProfileManager.shared.detectAvailableBrowserProfiles()
-            if !detected.isEmpty {
-                Section("Import from Chrome") {
-                    ForEach(detected, id: \.email) { item in
-                        Button(action: {
-                            media.importBrowserProfile(email: item.email, displayName: item.name)
-                        }) {
-                            Label("Import \(item.name) (\(item.email))", systemImage: "arrow.down.circle")
-                        }
+                
+                Section {
+                    Button(action: {
+                        media.openSignIn()
+                    }) {
+                        Label("Switch Google Account...", systemImage: "arrow.triangle.2.circlepath")
                     }
-                }
-            }
-            
-            Section {
-                Button(action: {
-                    media.addNewProfile()
-                }) {
-                    Label("Add New Profile...", systemImage: "person.crop.circle.badge.plus")
+                    
+                    Button(action: {
+                        media.signOut()
+                    }) {
+                        Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
                 }
             }
         } label: {

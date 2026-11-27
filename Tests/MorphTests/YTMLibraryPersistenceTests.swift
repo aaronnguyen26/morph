@@ -202,6 +202,7 @@ final class YTMLibraryPersistenceTests: XCTestCase {
     
     func testNotchModelLibrarySectionShowcasesAndStoresPlaylists() {
         let store = YTMUserOfflineStore.shared
+        store.clear()
         let savedPlaylists = [
             YTMPlaylist(
                 id: "PL_deep_house",

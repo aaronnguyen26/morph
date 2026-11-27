@@ -61,30 +61,10 @@ public enum YouTubeMusicProfileMenuPresenter {
             menu.addItem(item)
         }
         
-        let detected = YTMProfileManager.shared.detectAvailableBrowserProfiles()
-        let unimported = detected.filter { det in
-            !media.profiles.contains(where: { $0.email.lowercased() == det.email.lowercased() })
-        }
-        if !unimported.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-            let importHeader = ClosureMenuItem(title: "Import from Chrome", isEnabled: false)
-            menu.addItem(importHeader)
-            
-            for item in unimported {
-                let menuItem = ClosureMenuItem(title: "Import \(item.name) (\(item.email))") {
-                    media.importBrowserProfile(email: item.email, displayName: item.name)
-                }
-                if let path = item.avatarLocalPath, let img = NSImage(contentsOfFile: path) {
-                    menuItem.image = img.circularThumbnail(size: 16)
-                }
-                menu.addItem(menuItem)
-            }
-        }
-        
         menu.addItem(NSMenuItem.separator())
         
-        let addItem = ClosureMenuItem(title: "Add YouTube Music Profile...") {
-            media.addNewProfile()
+        let addItem = ClosureMenuItem(title: media.profiles.isEmpty ? "Sign In with Google..." : "Switch Google Account...") {
+            media.openSignIn()
         }
         menu.addItem(addItem)
         

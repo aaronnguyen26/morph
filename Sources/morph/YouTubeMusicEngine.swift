@@ -381,6 +381,167 @@ public struct YTMTrackData: Codable, Equatable {
     }
 }
 
+// MARK: - Specialized Interactive Authentication WKWebView
+public final class MorphAuthWebView: WKWebView {
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+    
+    public override var needsPanelToBecomeKey: Bool {
+        return true
+    }
+    
+    public override var acceptsFirstResponder: Bool {
+        return true
+    }
+    
+    public override func becomeFirstResponder() -> Bool {
+        return super.becomeFirstResponder()
+    }
+    
+    public override func mouseDown(with event: NSEvent) {
+        NSApp.activate(ignoringOtherApps: true)
+        if let window = self.window, !window.isKeyWindow {
+            window.makeKeyAndOrderFront(nil)
+        }
+        self.window?.makeFirstResponder(self)
+        super.mouseDown(with: event)
+    }
+    
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit ?? self
+    }
+}
+
+// MARK: - Isolated Authentication Navigation Delegate
+final class YTMAuthNavigationDelegate: NSObject, WKNavigationDelegate, WKUIDelegate {
+    private weak var engine: YouTubeMusicEngine?
+    
+    init(engine: YouTubeMusicEngine) {
+        self.engine = engine
+        super.init()
+    }
+    
+    @MainActor
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(.allow)
+    }
+    
+    @MainActor
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard let engine = engine else { return }
+        
+        if let url = webView.url?.absoluteString, url.contains("music.youtube.com") && !url.contains("accounts.google.com") {
+            var urlHintEmail: String?
+            if let query = webView.url?.query {
+                for p in query.components(separatedBy: "&") {
+                    let parts = p.components(separatedBy: "=")
+                    if parts.count == 2 {
+                        let k = parts[0].lowercased()
+                        let v = parts[1].removingPercentEncoding ?? parts[1]
+                        if (k == "authuser" || k == "email" || k == "login_hint") && v.contains("@") {
+                            urlHintEmail = v
+                            break
+                        }
+                    }
+                }
+            }
+            let fetchScript = """
+            (async function() {
+                try {
+                    var cfg = (window.ytcfg && typeof window.ytcfg.get === 'function') ? window.ytcfg : null;
+                    var key = cfg ? cfg.get('INNERTUBE_API_KEY') : null;
+                    var ctx = cfg ? cfg.get('INNERTUBE_CONTEXT') : null;
+                    var accUrl = '/youtubei/v1/account/account_menu?prettyPrint=false' + (key ? ('&key=' + key) : '');
+                    var hdrs = {
+                        'Content-Type': 'application/json',
+                        'X-Origin': 'https://music.youtube.com',
+                        'X-Goog-AuthUser': '0',
+                        'X-Youtube-Client-Name': String((cfg && cfg.get('INNERTUBE_CONTEXT_CLIENT_NAME')) || 67),
+                        'X-Youtube-Client-Version': String((cfg && cfg.get('INNERTUBE_CONTEXT_CLIENT_VERSION')) || '1.20250310.01.00')
+                    };
+                    if (typeof swiftAuth === 'string' && swiftAuth.length > 0) {
+                        hdrs['Authorization'] = swiftAuth;
+                    } else if (window.crypto && window.crypto.subtle) {
+                        var ts = Math.floor(Date.now() / 1000);
+                        var schemes = [
+                            ['SAPISID', 'SAPISIDHASH'],
+                            ['__Secure-1PAPISID', 'SAPISID1PHASH'],
+                            ['__Secure-3PAPISID', 'SAPISID3PHASH']
+                        ];
+                        var tokens = [];
+                        for (var si = 0; si < schemes.length; si++) {
+                            var re = new RegExp('(?:^|;\\\\s*)' + schemes[si][0] + '=([^;]+)');
+                            var cm = (document.cookie || '').match(re);
+                            if (cm) {
+                                var dig = await window.crypto.subtle.digest('SHA-1', new TextEncoder().encode(ts + ' ' + cm[1] + ' https://music.youtube.com'));
+                                var hex = Array.from(new Uint8Array(dig)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+                                tokens.push(schemes[si][1] + ' ' + ts + '_' + hex);
+                            }
+                        }
+                        if (tokens.length > 0) hdrs['Authorization'] = tokens.join(' ');
+                    }
+                    var res = await fetch(accUrl, {
+                        method: 'POST',
+                        headers: hdrs,
+                        body: JSON.stringify({ context: ctx || { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00' } } }),
+                        credentials: 'include'
+                    });
+                    if (res.ok) { return await res.text(); }
+                } catch(e) {}
+                return '';
+            })();
+            """
+            Task { @MainActor in
+                let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+                let swiftAuthHeader = YouTubeMusicEngine.buildSAPISIDAuthorizationHeader(from: cookies) ?? ""
+                let authNames: Set<String> = ["SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID", "SID", "__Secure-3PSID"]
+                let now = Date()
+                let hasValidCookie = cookies.contains { cookie in
+                    let domain = cookie.domain.lowercased()
+                    guard domain.contains("youtube.com") || domain.contains("google.com") else { return false }
+                    guard authNames.contains(cookie.name), !cookie.value.isEmpty else { return false }
+                    if let expires = cookie.expiresDate, expires < now { return false }
+                    return true
+                }
+                var parsedEmail: String? = urlHintEmail
+                var parsedName: String?
+                var parsedAvatar: String?
+                var parsedTier: YTMAccountTier = .unknown
+                var parsedMenuAccount = false
+                if let res = try? await webView.callAsyncJavaScript(fetchScript, arguments: ["swiftAuth": swiftAuthHeader], in: nil, contentWorld: .page),
+                   let jsonStr = res as? String, !jsonStr.isEmpty,
+                   let data = jsonStr.data(using: .utf8),
+                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let accountInfo = YTMParser.parseAccountMenu(dict) {
+                    parsedMenuAccount = true
+                    if !accountInfo.email.isEmpty { parsedEmail = accountInfo.email }
+                    parsedName = accountInfo.displayName
+                    parsedAvatar = accountInfo.avatarURL
+                    parsedTier = accountInfo.tier
+                }
+                if parsedMenuAccount || hasValidCookie {
+                    engine.handleAuthCompletionFromSignIn(detectedEmail: parsedEmail, displayName: parsedName, avatarURL: parsedAvatar, tier: parsedTier)
+                }
+            }
+        } else {
+            if let window = webView.window {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+                window.makeFirstResponder(webView)
+            }
+        }
+    }
+    
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil {
+            webView.load(navigationAction.request)
+        }
+        return nil
+    }
+}
+
 @MainActor
 public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
     public static let shared = YouTubeMusicEngine()
@@ -450,7 +611,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         super.init()
         self.quickPicks = YTMParser.defaultQuickPicks
         self.activeProfile = YTMProfileManager.shared.activeProfile
-        if let initialEmail = self.activeProfile?.email, !initialEmail.isEmpty {
+        if let initialEmail = self.activeProfile?.email, initialEmail.contains("@") {
             self.userEmail = initialEmail
         }
         if let initialTier = self.activeProfile?.accountTier, initialTier != .unknown {
@@ -610,18 +771,109 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         }
     }
     
+    // MARK: - Isolated Authentication WebKit Engine (Zero-Tampering & Security-Approved)
+    public private(set) var authWebView: WKWebView?
+    private var authNavigationDelegate: YTMAuthNavigationDelegate?
+    
+    public var effectiveAuthWebView: WKWebView {
+        return authWebView ?? ensureAuthWebView()
+    }
+    
+    @discardableResult
+    public func ensureAuthWebView() -> WKWebView {
+        if let existing = self.authWebView {
+            return existing
+        }
+        let config = WKWebViewConfiguration()
+        // Shared persistent cookie storage with main webView
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        let prefs = WKPreferences()
+        prefs.javaScriptCanOpenWindowsAutomatically = true
+        config.preferences = prefs
+        // Strictly empty userContentController: no script message handlers, no stealth scripts, no adblockers
+        // This ensures `typeof window.webkit` is undefined and prototypes are completely untouched
+        config.userContentController = WKUserContentController()
+        
+        let wv = MorphAuthWebView(frame: NSRect(x: 0, y: 0, width: 480, height: 600), configuration: config)
+        // Authentic Desktop Safari User Agent without WebKit or embedded webview flags
+        wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Safari/605.1.15"
+        let delegate = YTMAuthNavigationDelegate(engine: self)
+        self.authNavigationDelegate = delegate
+        wv.navigationDelegate = delegate
+        wv.uiDelegate = delegate
+        self.authWebView = wv
+        return wv
+    }
+    
+    @MainActor
+    public func handleAuthCompletionFromSignIn(detectedEmail: String? = nil, displayName: String? = nil, avatarURL: String? = nil, tier: YTMAccountTier = .unknown) {
+        self.isWaitingForSignInCompletion = false
+        self.isAuthSuccessShowing = true
+        self.isSignedIn = true
+        
+        if let email = detectedEmail, !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.userEmail = cleanEmail
+            YTMProfileManager.shared.handleDetectedEmail(
+                cleanEmail,
+                avatarURL: avatarURL,
+                displayName: displayName,
+                accountTier: tier
+            )
+            self.activeProfile = YTMProfileManager.shared.activeProfile
+            if tier != .unknown {
+                self.accountTier = tier
+            }
+        }
+        
+        // 1. Immediately reload home on main webView using the newly committed cookies from WKWebsiteDataStore.default()
+        self.loadHome(for: self.activeProfile)
+        
+        // 2. Fetch account info if not already detected, then fetch real user playlists and quick picks
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            if self.userEmail == nil || self.userEmail?.isEmpty == true {
+                _ = await self.fetchAccountInfo()
+            }
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            self.fetchRealUserPlaylists()
+            self.fetchQuickPicks()
+        }
+        
+        // 3. Trigger haptics
+        MorphHaptics.levelChange()
+        
+        // 4. Cleanly dismiss inline sign-in after user sees the success state
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+            guard let self = self else { return }
+            self.isAuthSuccessShowing = false
+            NotificationCenter.default.post(name: Notification.Name("MorphYTMAuthDidComplete"), object: nil)
+        }
+    }
+    
     public func loadGoogleSignInInline(for email: String? = nil) {
         self.isWaitingForSignInCompletion = true
         self.isAuthSuccessShowing = false
         guard !MorphEnvironment.isTestingEnvironment else { return }
-        var signInURLString = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"
-        if let targetEmail = email ?? self.activeProfile?.email, !targetEmail.isEmpty {
-            let encoded = targetEmail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? targetEmail
+        let wv = ensureAuthWebView()
+        
+        var signInURLString = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F&prompt=login"
+        if let explicitEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitEmail.isEmpty,
+           explicitEmail.contains("@") {
+            let encoded = explicitEmail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? explicitEmail
             signInURLString += "&Email=\(encoded)"
         }
-        if let url = URL(string: signInURLString) {
-            let request = URLRequest(url: url)
-            self.webView.load(request)
+        guard let url = URL(string: signInURLString) else { return }
+        
+        // Purge accounts.google.com cookies before loading to prevent automated account bypass
+        let store = wv.configuration.websiteDataStore.httpCookieStore
+        Task { @MainActor in
+            let cookies = await store.allCookies()
+            for cookie in cookies where cookie.domain.contains("accounts.google.com") {
+                await store.deleteCookie(cookie)
+            }
+            wv.load(URLRequest(url: url))
         }
     }
     
@@ -630,19 +882,27 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func goBack() {
-        if webView.canGoBack {
+        if let auth = authWebView, auth.canGoBack {
+            auth.goBack()
+        } else if webView.canGoBack {
             webView.goBack()
         }
     }
     
     public func goForward() {
-        if webView.canGoForward {
+        if let auth = authWebView, auth.canGoForward {
+            auth.goForward()
+        } else if webView.canGoForward {
             webView.goForward()
         }
     }
     
     public func reload() {
-        webView.reload()
+        if let auth = authWebView {
+            auth.reload()
+        } else {
+            webView.reload()
+        }
     }
     
     public func clearCookiesAndCache() {
@@ -651,39 +911,38 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     public func signOut() {
         self.isSignedIn = false
+        self.isWaitingForSignInCompletion = false
+        self.isAuthSuccessShowing = false
         self.userEmail = nil
+        self.activeProfile = nil
+        self.accountTier = .unknown
+        self.isAdPlaying = false
+        self.adSuppressedCount = 0
         self.userPlaylists = []
-        self.trackData.isSignedIn = false
-        self.trackData.userEmail = nil
+        self.quickPicks = YTMParser.defaultQuickPicks
+        self.trackData = YTMTrackData()
         self.lastLibrarySync = nil
         self.lastQuickPicksSync = nil
+        self.libraryError = nil
+        self.quickPicksError = nil
+        self.authWebView?.load(URLRequest(url: URL(string: "about:blank")!))
+        self.authWebView = nil
+        self.authNavigationDelegate = nil
+        YTMProfileManager.shared.clearAllProfiles()
         
         guard !MorphEnvironment.isTestingEnvironment else {
             return
         }
         
-        let dataStore = WKWebsiteDataStore.default()
-        let types = WKWebsiteDataStore.allWebsiteDataTypes()
-        let dateFrom = Date(timeIntervalSince1970: 0)
-        dataStore.removeData(ofTypes: types, modifiedSince: dateFrom) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                self.loadHome()
-            }
-        }
-        
-        dataStore.httpCookieStore.getAllCookies { cookies in
-            for cookie in cookies {
-                if cookie.domain.contains("youtube.com") || cookie.domain.contains("google.com") {
-                    dataStore.httpCookieStore.delete(cookie)
-                }
-            }
-        }
-        
-        // Clear local storage and cookies via script
+        // Clear local storage, cookies, and JS observer caches before wiping dataStore
         let script = """
         (function() {
             try {
+                window._morphAccountMenuJson = null;
+                window._morphTargetShuffle = false;
+                window._morphTargetRepeatMode = 'off';
+                window._morphPreAdMuted = null;
+                window._morphWasAdPlaying = false;
                 document.cookie.split(";").forEach(function(c) {
                     document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/;domain=.youtube.com");
                     document.cookie = c.replace(/^ +/, "").replace(/=.*/, "=;expires=" + new Date().toUTCString() + ";path=/");
@@ -695,8 +954,17 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         """
         evaluate(script)
         
-        if let logoutURL = URL(string: "https://accounts.google.com/Logout") {
-            self.webView.load(URLRequest(url: logoutURL))
+        let dataStore = WKWebsiteDataStore.default()
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        let dateFrom = Date(timeIntervalSince1970: 0)
+        Task { @MainActor [weak self] in
+            let cookies = await dataStore.httpCookieStore.allCookies()
+            for cookie in cookies where cookie.domain.contains("youtube.com") || cookie.domain.contains("google.com") {
+                await dataStore.httpCookieStore.deleteCookie(cookie)
+            }
+            await dataStore.removeData(ofTypes: types, modifiedSince: dateFrom)
+            guard let self = self, !self.isSignedIn else { return }
+            self.loadHome()
         }
     }
     
@@ -729,7 +997,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let adCount = (body["adSuppressedCount"] as? Int) ?? 0
         let incomingVideoId = (body["videoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         
-        if isEnded {
+        if isEnded && !isAd {
             self.trackEndedPublisher.send()
         }
         
@@ -741,13 +1009,17 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 let qDuration = (item["duration"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let qIsPlaying = (item["isPlaying"] as? Bool) ?? false
                 let qId = (item["id"] as? String) ?? "\(idx)"
+                let qVideoId = (item["videoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let qThumb = (item["thumbnailURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !qTitle.isEmpty {
                     parsedQueue.append(YTMPlaylistItem(
                         id: qId,
                         title: qTitle,
                         artist: qArtist,
                         duration: qDuration,
-                        isPlaying: qIsPlaying
+                        isPlaying: qIsPlaying,
+                        videoId: (qVideoId?.isEmpty == false ? qVideoId : nil),
+                        thumbnailURL: (qThumb?.isEmpty == false ? qThumb : nil)
                     ))
                 }
             }
@@ -756,12 +1028,18 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             // Synchronize current playing song with queue
             if !title.isEmpty && title != "YouTube Music" {
                 let normCurrent = MediaControllerModel.normalizeTitle(title)
+                let normVid = (incomingVideoId?.isEmpty == false) ? incomingVideoId : nil
                 var matchedIdx = -1
-                for (qIdx, qItem) in parsedQueue.enumerated() {
-                    let normItem = MediaControllerModel.normalizeTitle(qItem.title)
-                    if normItem == normCurrent || (!normItem.isEmpty && (normCurrent.contains(normItem) || normItem.contains(normCurrent))) {
-                        matchedIdx = qIdx
-                        break
+                if let vid = normVid {
+                    matchedIdx = parsedQueue.firstIndex(where: { $0.videoId == vid }) ?? -1
+                }
+                if matchedIdx < 0 {
+                    for (qIdx, qItem) in parsedQueue.enumerated() {
+                        let normItem = MediaControllerModel.normalizeTitle(qItem.title)
+                        if normItem == normCurrent || (!normItem.isEmpty && (normCurrent.contains(normItem) || normItem.contains(normCurrent))) {
+                            matchedIdx = qIdx
+                            break
+                        }
                     }
                 }
                 
@@ -776,7 +1054,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         artist: artist,
                         duration: "",
                         isPlaying: true,
-                        videoId: nil,
+                        videoId: normVid,
                         thumbnailURL: art
                     )
                     for i in 0..<parsedQueue.count {
@@ -886,7 +1164,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let previousSignedIn = self.isSignedIn
         if signedIn {
             self.isSignedIn = true
-        } else if !self.currentURLString.contains("accounts.google.com") {
+        } else if !self.currentURLString.contains("accounts.google.com") && !self.isWaitingForSignInCompletion && !(MorphEnvironment.isTestingEnvironment && self.isSignedIn) {
             self.isSignedIn = false
         }
         
@@ -903,8 +1181,12 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 accountTier: detectedTier
             )
             self.activeProfile = YTMProfileManager.shared.activeProfile
-        } else if let avUrl = extractedAvatarURL, !avUrl.isEmpty, self.isSignedIn {
-            YTMProfileManager.shared.updateActiveProfileAvatar(url: avUrl)
+        } else if self.isSignedIn && ((extractedAvatarURL?.isEmpty == false) || (extractedDisplayName?.isEmpty == false)) {
+            YTMProfileManager.shared.handleDetectedProfileMetadata(
+                displayName: (extractedDisplayName?.isEmpty == false ? extractedDisplayName : nil),
+                avatarURL: (extractedAvatarURL?.isEmpty == false ? extractedAvatarURL : nil),
+                accountTier: detectedTier
+            )
             self.activeProfile = YTMProfileManager.shared.activeProfile
         } else if !self.isSignedIn {
             self.userEmail = nil
@@ -920,13 +1202,36 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         self.isAdPlaying = isAd
         self.adSuppressedCount = adCount
         
+        let safeTitle: String
+        let safeArtist: String
+        let safeArt: String?
+        let safeTime: Double
+        let safeDuration: Double
+        let safeVideoId: String?
+        if isAd {
+            let hasPriorTrack = !self.trackData.title.isEmpty && self.trackData.title != "YouTube Music"
+            safeTitle = !title.isEmpty ? title : (hasPriorTrack ? self.trackData.title : "YouTube Music")
+            safeArtist = !artist.isEmpty ? artist : (hasPriorTrack ? self.trackData.artist : "Ready to play")
+            safeArt = art ?? (hasPriorTrack ? self.trackData.albumArtURL : nil)
+            safeTime = hasPriorTrack ? self.trackData.currentTime : 0
+            safeDuration = hasPriorTrack ? self.trackData.duration : 0
+            safeVideoId = (incomingVideoId?.isEmpty == false) ? incomingVideoId : (hasPriorTrack ? self.trackData.videoId : nil)
+        } else {
+            safeTitle = title.isEmpty ? "YouTube Music" : title
+            safeArtist = artist.isEmpty ? "Ready to play" : artist
+            safeArt = art
+            safeTime = time.isFinite ? max(0, time) : 0
+            safeDuration = dur.isFinite ? max(0, dur) : 0
+            safeVideoId = (incomingVideoId?.isEmpty ?? true) ? nil : incomingVideoId
+        }
+        
         self.trackData = YTMTrackData(
-            title: title.isEmpty ? "YouTube Music" : title,
-            artist: artist.isEmpty ? "Ready to play" : artist,
-            albumArtURL: art,
+            title: safeTitle,
+            artist: safeArtist,
+            albumArtURL: safeArt,
             isPlaying: playing,
-            currentTime: time,
-            duration: dur,
+            currentTime: safeTime,
+            duration: safeDuration,
             volume: vol,
             isMuted: muted,
             isLiked: liked,
@@ -940,7 +1245,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             accountTier: self.accountTier,
             isAdPlaying: self.isAdPlaying,
             adSuppressedCount: self.adSuppressedCount,
-            videoId: (incomingVideoId?.isEmpty ?? true) ? nil : incomingVideoId
+            videoId: safeVideoId
         )
         if playing {
             self.isResumeRequested = false
@@ -951,6 +1256,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             self.lastLibrarySync = nil
             self.lastQuickPicksSync = nil
             self.libraryError = nil
+            Task { @MainActor [weak self] in
+                await self?.fetchAuthenticatedAccountProfile()
+            }
             fetchRealUserPlaylists()
             fetchQuickPicks()
             
@@ -987,6 +1295,12 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 if hasValidAuthCookie && !self.currentURLString.contains("accounts.google.com/ServiceLogin") {
                     let prev = self.isSignedIn
                     self.isSignedIn = true
+                    let needsProfileSync = (self.activeProfile == nil || self.activeProfile?.avatarURL == nil || self.userEmail == nil || self.userEmail?.contains("@") == false)
+                    if !prev || needsProfileSync {
+                        Task { @MainActor [weak self] in
+                            _ = await self?.fetchAccountInfo()
+                        }
+                    }
                     if !prev {
                         self.lastLibrarySync = nil
                         self.lastQuickPicksSync = nil
@@ -1037,6 +1351,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
                     guard let self = self else { return }
                     self.evaluate("if (typeof window.morphSendUpdate === 'function') window.morphSendUpdate(true);")
+                    if self.isSignedIn && (self.activeProfile == nil || self.activeProfile?.avatarURL == nil || self.userEmail == nil || self.userEmail?.contains("@") == false) {
+                        Task { @MainActor [weak self] in
+                            _ = await self?.fetchAccountInfo()
+                        }
+                    }
                     if self.userPlaylists.isEmpty || Date().timeIntervalSince(self.lastLibrarySync ?? .distantPast) > 300 {
                         self.fetchRealUserPlaylists()
                     }
@@ -1155,18 +1474,34 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             }
             var v = document.querySelector('video');
             if (v && (v.paused || v.ended)) {
-                var wasMuted = v.muted;
-                var playPromise = v.play();
-                if (playPromise !== undefined) {
-                    playPromise.catch(function() {
-                        // WebKit autoplay rejection: unlock via muted autoplay then restore mute state
-                        v.muted = true;
-                        v.play().then(function() {
-                            setTimeout(function() {
-                                v.muted = wasMuted;
-                            }, 150);
-                        }).catch(function(){});
-                    });
+                if (!window._morphWasAdPlaying) {
+                    var wasMuted = v.muted;
+                    window._morphIntendedPreUnlockMuted = wasMuted;
+                    window._morphAutoplayUnlocking = true;
+                    var playPromise = v.play();
+                    if (playPromise !== undefined) {
+                        playPromise.then(function() {
+                            window._morphAutoplayUnlocking = false;
+                        }).catch(function() {
+                            // WebKit autoplay rejection: unlock via muted autoplay then restore mute state
+                            v.muted = true;
+                            v.play().then(function() {
+                                setTimeout(function() {
+                                    if (!window._morphWasAdPlaying) {
+                                        v.muted = wasMuted;
+                                    }
+                                    window._morphAutoplayUnlocking = false;
+                                }, 150);
+                            }).catch(function(){
+                                window._morphAutoplayUnlocking = false;
+                            });
+                        });
+                    } else {
+                        window._morphAutoplayUnlocking = false;
+                    }
+                } else {
+                    var adPr = v.play();
+                    if (adPr && typeof adPr.catch === 'function') { adPr.catch(function(){}); }
                 }
             }
             // Only click player-bar play button if playback genuinely did not start and the control says Play (never click a Pause button)
@@ -1326,15 +1661,33 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                 }
                 if (v && v.paused && !v.ended) {
-                    var wasMuted = v.muted;
-                    var promise = v.play();
-                    if (promise !== undefined) {
-                        promise.catch(function() {
-                            v.muted = true;
-                            v.play().then(function() {
-                                setTimeout(function() { v.muted = wasMuted; }, 100);
-                            }).catch(function(){});
-                        });
+                    if (!window._morphWasAdPlaying) {
+                        var wasMuted = v.muted;
+                        window._morphIntendedPreUnlockMuted = wasMuted;
+                        window._morphAutoplayUnlocking = true;
+                        var promise = v.play();
+                        if (promise !== undefined) {
+                            promise.then(function() {
+                                window._morphAutoplayUnlocking = false;
+                            }).catch(function() {
+                                v.muted = true;
+                                v.play().then(function() {
+                                    setTimeout(function() {
+                                        if (!window._morphWasAdPlaying) {
+                                            v.muted = wasMuted;
+                                        }
+                                        window._morphAutoplayUnlocking = false;
+                                    }, 100);
+                                }).catch(function(){
+                                    window._morphAutoplayUnlocking = false;
+                                });
+                            });
+                        } else {
+                            window._morphAutoplayUnlocking = false;
+                        }
+                    } else {
+                        var adPr2 = v.play();
+                        if (adPr2 && typeof adPr2.catch === 'function') { adPr2.catch(function(){}); }
                     }
                 }
             } catch(e) {}
@@ -1348,6 +1701,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             try {
+                if (window._morphEndedFallbackTimer) {
+                    clearTimeout(window._morphEndedFallbackTimer);
+                    window._morphEndedFallbackTimer = null;
+                }
                 // 1. Dismiss any "Still watching" popups
                 var confirmButtons = document.querySelectorAll(
                     'ytmusic-you-there-renderer #confirm-button, ' +
@@ -1363,15 +1720,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                 }
 
-                // 2. Ensure autoplay / automix toggle is enabled
-                var automixToggle = document.querySelector('#automix-toggle tp-yt-paper-toggle-button') ||
-                                    document.querySelector('ytmusic-player-queue tp-yt-paper-toggle-button') ||
-                                    document.querySelector('.automix-toggle tp-yt-paper-toggle-button');
-                if (automixToggle && !(automixToggle.hasAttribute('checked') || automixToggle.getAttribute('aria-checked') === 'true')) {
-                    automixToggle.click();
-                }
-
-                // 3. Primary: Click Next Button on player bar
+                // 2. Primary: Click Next Button on player bar (click once, no duplicate dispatch)
                 var btn = document.querySelector('ytmusic-player-bar .next-button') || 
                           document.querySelector('#left-controls .next-button') || 
                           document.querySelector('.next-button.ytmusic-player-bar') ||
@@ -1379,22 +1728,44 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                           document.querySelector('.next-button') ||
                           document.querySelector('ytmusic-player-bar [aria-label*="Next" i]') ||
                           document.querySelector('ytmusic-player-bar [aria-label*="tiếp" i]');
-                var clicked = false;
+                var advanced = false;
                 if (btn && !(btn.disabled || btn.getAttribute('aria-disabled') === 'true')) {
                     var inner = btn.querySelector('button, #button');
                     (inner || btn).click();
-                    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                    clicked = true;
+                    advanced = true;
                 }
 
-                // 4. Fallback 1: Player API (direct invocation)
-                var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-                if (p && typeof p.nextVideo === 'function') {
-                    try { p.nextVideo(); } catch(e) {}
+                // 3. Fallback 1: DOM Queue item fallback
+                if (!advanced) {
+                    var queueItems = document.querySelectorAll('ytmusic-player-queue-item');
+                    if (queueItems && queueItems.length > 1) {
+                        for (var qi = 0; qi < queueItems.length - 1; qi++) {
+                            var item = queueItems[qi];
+                            if (item.hasAttribute('selected') || item.classList.contains('selected') || item.getAttribute('play-state') === 'playing') {
+                                var nextItem = queueItems[qi + 1];
+                                var playTarget = nextItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || nextItem;
+                                var innerTarget = playTarget.querySelector('button, #button');
+                                (innerTarget || playTarget).click();
+                                advanced = true;
+                                break;
+                            }
+                        }
+                    }
                 }
 
-                // 5. Fallback 2: Native Shift+N KeyboardEvent (Universal YouTube Music shortcut)
-                if (!clicked) {
+                // 4. Fallback 2: Player API
+                if (!advanced) {
+                    var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
+                    if (p && typeof p.nextVideo === 'function') {
+                        try {
+                            p.nextVideo();
+                            advanced = true;
+                        } catch(e) {}
+                    }
+                }
+
+                // 5. Fallback 3: Native Shift+N KeyboardEvent (single target dispatch)
+                if (!advanced) {
                     var shiftN = new KeyboardEvent('keydown', {
                         key: 'N',
                         code: 'KeyN',
@@ -1404,47 +1775,40 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         bubbles: true,
                         cancelable: true
                     });
-                    window.dispatchEvent(shiftN);
-                    document.dispatchEvent(shiftN);
-                    var playerBar = document.querySelector('ytmusic-player-bar');
-                    if (playerBar) {
-                        playerBar.dispatchEvent(shiftN);
-                    }
+                    var targetEl = document.querySelector('ytmusic-player-bar') || document;
+                    targetEl.dispatchEvent(shiftN);
                 }
 
-                // 6. Fallback 3: DOM Queue item fallback
-                var queueItems = document.querySelectorAll('ytmusic-player-queue-item');
-                if (queueItems && queueItems.length > 1) {
-                    for (var qi = 0; qi < queueItems.length - 1; qi++) {
-                        var item = queueItems[qi];
-                        if (item.hasAttribute('selected') || item.classList.contains('selected') || item.getAttribute('play-state') === 'playing') {
-                            var nextItem = queueItems[qi + 1];
-                            var playTarget = nextItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || nextItem;
-                            var innerTarget = playTarget.querySelector('button, #button');
-                            (innerTarget || playTarget).click();
-                            nextItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
-                            break;
-                        }
-                    }
-                }
-
-                // 7. Ensure active video playback with WebKit unblocking
+                // 6. Ensure active video playback with WebKit unblocking
                 var v = document.querySelector('video');
-                if (v) {
+                if (v && !window._morphWasAdPlaying) {
                     var wasMuted = v.muted;
+                    window._morphIntendedPreUnlockMuted = wasMuted;
+                    window._morphAutoplayUnlocking = true;
                     var playPromise = v.play();
                     if (playPromise !== undefined) {
-                        playPromise.catch(function() {
+                        playPromise.then(function() {
+                            window._morphAutoplayUnlocking = false;
+                        }).catch(function() {
                             v.muted = true;
                             v.play().then(function() {
-                                setTimeout(function() { v.muted = wasMuted; }, 150);
-                            }).catch(function(){});
+                                setTimeout(function() {
+                                    if (!window._morphWasAdPlaying) {
+                                        v.muted = wasMuted;
+                                    }
+                                    window._morphAutoplayUnlocking = false;
+                                }, 150);
+                            }).catch(function(){
+                                window._morphAutoplayUnlocking = false;
+                            });
                         });
+                    } else {
+                        window._morphAutoplayUnlocking = false;
                     }
                 }
             } catch(e) {}
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 350);
+                setTimeout(function() { window.morphSendUpdate(true); }, 350);
             }
         })();
         """
@@ -1455,12 +1819,24 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             try {
+                if (window._morphEndedFallbackTimer) {
+                    clearTimeout(window._morphEndedFallbackTimer);
+                    window._morphEndedFallbackTimer = null;
+                }
                 var force = \(forcePreviousTrack ? "true" : "false");
                 var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-                if (force && p && typeof p.previousVideo === 'function') {
+                var hasNativePrev = false;
+                if (p && typeof p.getPlaylist === 'function' && typeof p.getPlaylistIndex === 'function') {
+                    var pl = p.getPlaylist();
+                    var plIdx = p.getPlaylistIndex();
+                    if (Array.isArray(pl) && pl.length > 1 && plIdx > 0) {
+                        hasNativePrev = true;
+                    }
+                }
+                if (force && hasNativePrev && p && typeof p.previousVideo === 'function') {
                     p.previousVideo();
                     if (typeof window.morphSendUpdate === 'function') {
-                        setTimeout(window.morphSendUpdate, 250);
+                        setTimeout(function() { window.morphSendUpdate(true); }, 250);
                     }
                     return;
                 }
@@ -1474,11 +1850,38 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                           document.querySelector('ytmusic-player-bar [aria-label*="trước" i]');
                 var clicked = false;
                 if (btn && !(btn.disabled || btn.getAttribute('aria-disabled') === 'true')) {
-                    btn.click();
+                    var innerBtn = btn.querySelector('button, #button');
+                    (innerBtn || btn).click();
                     clicked = true;
                 }
 
-                // 2. Fallback 1: Native Shift+P KeyboardEvent (Universal YouTube Music shortcut)
+                // 2. Fallback 1: DOM Queue item fallback
+                if (!clicked) {
+                    var queueItems = document.querySelectorAll('ytmusic-player-queue-item');
+                    if (queueItems && queueItems.length > 1) {
+                        for (var qi = 1; qi < queueItems.length; qi++) {
+                            var item = queueItems[qi];
+                            if (item.hasAttribute('selected') || item.classList.contains('selected') || item.getAttribute('play-state') === 'playing') {
+                                var prevItem = queueItems[qi - 1];
+                                var playTarget = prevItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || prevItem;
+                                var innerTarget = playTarget.querySelector('button, #button');
+                                (innerTarget || playTarget).click();
+                                clicked = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Fallback 2: Player API
+                if (!clicked && p && typeof p.previousVideo === 'function') {
+                    try {
+                        p.previousVideo();
+                        clicked = true;
+                    } catch(e) {}
+                }
+
+                // 4. Fallback 3: Native Shift+P KeyboardEvent
                 if (!clicked) {
                     var shiftP = new KeyboardEvent('keydown', {
                         key: 'P',
@@ -1489,50 +1892,40 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         bubbles: true,
                         cancelable: true
                     });
-                    window.dispatchEvent(shiftP);
-                    document.dispatchEvent(shiftP);
-                    var playerBar = document.querySelector('ytmusic-player-bar');
-                    if (playerBar) {
-                        playerBar.dispatchEvent(shiftP);
-                    }
-                }
-
-                // 3. Fallback 2: Player API
-                var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-                if (!clicked && p && typeof p.previousVideo === 'function') {
-                    try { p.previousVideo(); } catch(e) {}
-                }
-
-                // 4. Fallback 3: DOM Queue item fallback
-                if (!clicked) {
-                    var queueItems = document.querySelectorAll('ytmusic-player-queue-item');
-                    if (queueItems && queueItems.length > 1) {
-                        for (var qi = 1; qi < queueItems.length; qi++) {
-                            var item = queueItems[qi];
-                            if (item.hasAttribute('selected') || item.classList.contains('selected') || item.getAttribute('play-state') === 'playing') {
-                                var prevItem = queueItems[qi - 1];
-                                var playTarget = prevItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || prevItem;
-                                playTarget.click();
-                                break;
-                            }
-                        }
-                    }
+                    var targetEl = document.querySelector('ytmusic-player-bar') || document;
+                    targetEl.dispatchEvent(shiftP);
                 }
 
                 // 5. Ensure video playback
                 var v = document.querySelector('video');
-                if (v && v.paused) {
+                if (v && v.paused && !window._morphWasAdPlaying) {
                     var wasMuted = v.muted;
-                    v.play().catch(function() {
-                        v.muted = true;
-                        v.play().then(function() {
-                            setTimeout(function() { v.muted = wasMuted; }, 150);
-                        }).catch(function(){});
-                    });
+                    window._morphIntendedPreUnlockMuted = wasMuted;
+                    window._morphAutoplayUnlocking = true;
+                    var prevPromise = v.play();
+                    if (prevPromise !== undefined) {
+                        prevPromise.then(function() {
+                            window._morphAutoplayUnlocking = false;
+                        }).catch(function() {
+                            v.muted = true;
+                            v.play().then(function() {
+                                setTimeout(function() {
+                                    if (!window._morphWasAdPlaying) {
+                                        v.muted = wasMuted;
+                                    }
+                                    window._morphAutoplayUnlocking = false;
+                                }, 150);
+                            }).catch(function(){
+                                window._morphAutoplayUnlocking = false;
+                            });
+                        });
+                    } else {
+                        window._morphAutoplayUnlocking = false;
+                    }
                 }
             } catch(e) {}
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 350);
+                setTimeout(function() { window.morphSendUpdate(true); }, 350);
             }
         })();
         """
@@ -1540,25 +1933,39 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func seek(to seconds: Double) {
+        let clampedSeconds = seconds.isFinite ? max(0, seconds) : 0
         let script = """
         (function() {
+            var target = \(clampedSeconds);
+            if (!isFinite(target) || target < 0) target = 0;
             var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
+            var v = document.querySelector('video');
+            var knownDur = 0;
+            if (v && isFinite(v.duration) && v.duration > 0) {
+                knownDur = v.duration;
+            } else if (p && typeof p.getDuration === 'function') {
+                var pd = p.getDuration();
+                if (isFinite(pd) && pd > 0) knownDur = pd;
+            }
+            if (knownDur > 0 && target > knownDur) {
+                target = knownDur;
+            }
+            window._morphPendingSeek = { target: target, ts: Date.now() };
             if (p && typeof p.seekTo === 'function') {
-                p.seekTo(\(seconds), true);
-                if (\(seconds) === 0 && typeof p.playVideo === 'function') {
-                    p.playVideo();
-                }
-            } else {
-                var v = document.querySelector('video');
-                if (v && !isNaN(\(seconds))) {
-                    v.currentTime = \(seconds);
-                    if (\(seconds) === 0) {
-                        v.play().catch(function(){});
+                try { p.seekTo(target, true); } catch(e) {}
+            }
+            if (v) {
+                try {
+                    if (!p || typeof p.seekTo !== 'function' || v.readyState >= 1) {
+                        v.currentTime = target;
                     }
-                }
+                    v.dispatchEvent(new Event('seeking'));
+                    v.dispatchEvent(new Event('seeked'));
+                } catch(e) {}
             }
             if (typeof window.morphSendUpdate === 'function') {
-                window.morphSendUpdate();
+                window.morphSendUpdate(true);
+                setTimeout(function() { window.morphSendUpdate(true); }, 120);
             }
         })();
         """
@@ -1567,23 +1974,28 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     public func setVolume(_ volume: Double) {
         let clamped = max(0, min(1, volume))
+        self.trackData.volume = clamped
         let script = """
         (function() {
             var vol = \(clamped);
             var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
             if (p && typeof p.setVolume === 'function') {
                 p.setVolume(Math.round(vol * 100));
-                if (vol > 0 && typeof p.unMute === 'function') {
+                if (!window._morphWasAdPlaying && vol > 0 && typeof p.unMute === 'function') {
                     p.unMute();
                 }
             }
             var v = document.querySelector('video');
             if (v) {
                 v.volume = vol;
-                if (v.muted && vol > 0) { v.muted = false; }
+                if (window._morphWasAdPlaying) {
+                    window._morphPreAdMuted = (vol <= 0);
+                } else if (v.muted && vol > 0) {
+                    v.muted = false;
+                }
             }
             if (typeof window.morphSendUpdate === 'function') {
-                window.morphSendUpdate();
+                window.morphSendUpdate(true);
             }
         })();
         """
@@ -1594,19 +2006,30 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-            if (p && typeof p.isMuted === 'function') {
-                if (p.isMuted()) {
-                    p.unMute();
-                } else {
-                    p.mute();
+            var v = document.querySelector('video');
+            var nextMuted = false;
+            if (window._morphWasAdPlaying) {
+                nextMuted = !(window._morphPreAdMuted === true);
+                window._morphPreAdMuted = nextMuted;
+                if (p) {
+                    if (nextMuted && typeof p.mute === 'function') { p.mute(); }
+                    else if (!nextMuted && typeof p.unMute === 'function') { p.unMute(); }
+                }
+                if (v) { v.muted = true; }
+            } else {
+                if (p && typeof p.isMuted === 'function') {
+                    nextMuted = !p.isMuted();
+                    if (nextMuted && typeof p.mute === 'function') { p.mute(); }
+                    else if (!nextMuted && typeof p.unMute === 'function') { p.unMute(); }
+                } else if (v) {
+                    nextMuted = !v.muted;
+                }
+                if (v) {
+                    v.muted = nextMuted;
                 }
             }
-            var v = document.querySelector('video');
-            if (v) {
-                v.muted = !v.muted;
-            }
             if (typeof window.morphSendUpdate === 'function') {
-                window.morphSendUpdate();
+                window.morphSendUpdate(true);
             }
         })();
         """
@@ -1614,6 +2037,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func setMuted(_ muted: Bool) {
+        self.trackData.isMuted = muted
         let script = """
         (function() {
             var shouldMute = \(muted);
@@ -1621,16 +2045,21 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             if (p) {
                 if (shouldMute && typeof p.mute === 'function') {
                     p.mute();
-                } else if (!shouldMute && typeof p.unMute === 'function') {
+                } else if (!shouldMute && !window._morphWasAdPlaying && typeof p.unMute === 'function') {
                     p.unMute();
                 }
             }
             var v = document.querySelector('video');
             if (v) {
-                v.muted = shouldMute;
+                if (window._morphWasAdPlaying) {
+                    window._morphPreAdMuted = shouldMute;
+                    v.muted = true;
+                } else {
+                    v.muted = shouldMute;
+                }
             }
             if (typeof window.morphSendUpdate === 'function') {
-                window.morphSendUpdate();
+                window.morphSendUpdate(true);
             }
         })();
         """
@@ -1642,27 +2071,29 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             window._morphTargetShuffle = \(enable);
+            window._morphShuffleLockoutUntil = Date.now() + 2500;
             var btn = document.querySelector('ytmusic-player-bar .shuffle') || 
                       document.querySelector('#right-controls .shuffle') || 
                       document.querySelector('.shuffle.ytmusic-player-bar') ||
                       document.querySelector('tp-yt-paper-icon-button.shuffle') ||
                       document.querySelector('ytmusic-player-bar [aria-label*="Shuffle" i]') ||
                       document.querySelector('ytmusic-player-bar [aria-label*="xáo trộn" i]');
-            if (btn) {
+            if (btn && !(btn.disabled || btn.getAttribute('aria-disabled') === 'true')) {
                 var inner = btn.querySelector('button, #button') || (btn.shadowRoot && btn.shadowRoot.querySelector('button, #button')) || btn;
                 var sTitle = (btn.getAttribute('title') || btn.getAttribute('aria-label') || inner.getAttribute('aria-label') || '').toLowerCase();
+                var explicitOff = /\\b(turn\\s+on\\s+shuffle|shuffle\\s+off)\\b/i.test(sTitle) || sTitle.indexOf('bật') !== -1;
+                var explicitOn = !explicitOff && (/\\b(turn\\s+off\\s+shuffle|shuffle\\s+(is\\s+)?on)\\b/i.test(sTitle) || sTitle.indexOf('tắt') !== -1);
                 var currentPressed = btn.getAttribute('aria-pressed') === 'true' || 
                                      inner.getAttribute('aria-pressed') === 'true' || 
                                      btn.classList.contains('active') ||
-                                     sTitle.indexOf('on') !== -1 || sTitle.indexOf('bật') !== -1;
+                                     explicitOn;
                 var target = \(enable);
                 if (currentPressed !== target) {
                     (inner || btn).click();
-                    btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                 }
             }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 200);
+                setTimeout(function() { window.morphSendUpdate(true); }, 200);
             }
         })();
         """
@@ -1677,36 +2108,37 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         trackData.repeatMode = mode
         let script = """
         (function() {
+            var target = '\(mode.rawValue)';
             window._morphTargetRepeatMode = '\(mode.rawValue)';
-            window._morphRepeatLockoutUntil = Date.now() + 2000;
+            window._morphRepeatLockoutUntil = Date.now() + 2500;
             var repeatBtn = document.querySelector('ytmusic-player-bar .repeat') || 
                             document.querySelector('#right-controls .repeat') || 
                             document.querySelector('.repeat.ytmusic-player-bar') ||
                             document.querySelector('tp-yt-paper-icon-button.repeat') ||
                             document.querySelector('ytmusic-player-bar [aria-label*="Repeat" i]') ||
                             document.querySelector('ytmusic-player-bar [aria-label*="lặp lại" i]');
-            if (repeatBtn) {
+            var isBtnEnabled = repeatBtn && !(repeatBtn.disabled || repeatBtn.getAttribute('aria-disabled') === 'true');
+            var neededClicks = 0;
+            if (isBtnEnabled) {
                 var inner = repeatBtn.querySelector('button, #button') || (repeatBtn.shadowRoot && repeatBtn.shadowRoot.querySelector('button, #button')) || repeatBtn;
                 function currentYTMMode() {
                     var rText = ((repeatBtn.getAttribute('aria-label') || '') + ' ' + 
                                  (repeatBtn.getAttribute('title') || '') + ' ' + 
                                  (inner.getAttribute('aria-label') || '') + ' ' + 
-                                 (inner.getAttribute('title') || '') + ' ' +
+                                 (inner.getAttribute('title') || '') + ' ' + 
                                  (repeatBtn.innerText || '')).toLowerCase();
                     var rPressed = repeatBtn.getAttribute('aria-pressed') === 'true' || 
                                    inner.getAttribute('aria-pressed') === 'true' ||
                                    repeatBtn.classList.contains('active');
-                    if (rText.indexOf('one') !== -1 || rText.indexOf('1') !== -1 || rText.indexOf('một') !== -1) {
+                    if ((/\\brepeat\\s*(one|1)\\b/i.test(rText) || /\\b(one|1)\\b/i.test(rText) || rText.indexOf('một') !== -1) && !/\\bnone\\b/i.test(rText)) {
                         return 'one';
-                    } else if (rText.indexOf('all') !== -1 || rText.indexOf('tất cả') !== -1 || (rPressed && rText.indexOf('off') === -1)) {
+                    } else if (/\\ball\\b/i.test(rText) || rText.indexOf('tất cả') !== -1 || (rPressed && !/\\b(off|none)\\b/i.test(rText))) {
                         return 'all';
                     } else {
                         return 'off';
                     }
                 }
-                var target = '\(mode.rawValue)';
                 var cur = currentYTMMode();
-                var neededClicks = 0;
                 if (cur !== target) {
                     if (cur === 'off') {
                         neededClicks = (target === 'all' ? 1 : 2);
@@ -1723,12 +2155,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         }, delay);
                     })(c * 150);
                 }
-                setTimeout(function() {
-                    window._morphTargetRepeatMode = currentYTMMode();
-                }, (neededClicks * 150) + 100);
             }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 350);
+                setTimeout(function() { window.morphSendUpdate(true); }, (neededClicks * 150) + 150);
             }
         })();
         """
@@ -1743,23 +2172,37 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func toggleLike() {
         let script = """
         (function() {
-            var btn = document.querySelector('ytmusic-like-button-renderer #like-button') || 
-                      document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer #like-button') ||
-                      document.querySelector('ytmusic-like-button-renderer .like') ||
-                      document.querySelector('#like-button-renderer yt-icon-button.like') || 
-                      document.querySelector('ytmusic-like-button-renderer [aria-label*="Like" i]') ||
-                      document.querySelector('ytmusic-like-button-renderer [aria-label*="Thích" i]') ||
-                      document.querySelector('ytmusic-like-button-renderer yt-button-shape:first-child') ||
-                      document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer button');
-            if (btn) {
-                btn.click();
-                if (btn.tagName && btn.tagName.toLowerCase().indexOf('-') === -1) {
-                    var inner = btn.querySelector('button, #button');
-                    if (inner) inner.click();
+            var likeScope = document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer') ||
+                            document.querySelector('ytmusic-like-button-renderer');
+            var btn = null;
+            if (likeScope) {
+                btn = likeScope.querySelector('#button-shape-like button') ||
+                      likeScope.querySelector('#button-shape-like') ||
+                      likeScope.querySelector('#like-button button') ||
+                      likeScope.querySelector('#like-button') ||
+                      likeScope.querySelector('.like button') ||
+                      likeScope.querySelector('.like');
+                if (!btn) {
+                    var btns = likeScope.querySelectorAll('button');
+                    for (var i = 0; i < btns.length; i++) {
+                        var lbl = (btns[i].getAttribute('aria-label') || '').toLowerCase();
+                        if (lbl && lbl.indexOf('dislike') === -1 && lbl.indexOf('không thích') === -1 &&
+                            (/\\blike\\b|\\bunlike\\b|remove like|thích/i.test(lbl))) {
+                            btn = btns[i];
+                            break;
+                        }
+                    }
                 }
             }
+            if (!btn) {
+                btn = document.querySelector('#like-button-renderer yt-icon-button.like button, #like-button-renderer yt-icon-button.like');
+            }
+            if (btn) {
+                var target = (btn.tagName && btn.tagName.toLowerCase() === 'button') ? btn : (btn.querySelector('button, #button') || btn);
+                target.click();
+            }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 250);
+                setTimeout(function() { window.morphSendUpdate(true); }, 250);
             }
         })();
         """
@@ -1769,23 +2212,36 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func toggleDislike() {
         let script = """
         (function() {
-            var btn = document.querySelector('ytmusic-like-button-renderer #dislike-button') || 
-                      document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer #dislike-button') ||
-                      document.querySelector('ytmusic-like-button-renderer .dislike') ||
-                      document.querySelector('#like-button-renderer yt-icon-button.dislike') || 
-                      document.querySelector('ytmusic-like-button-renderer [aria-label*="Dislike" i]') ||
-                      document.querySelector('ytmusic-like-button-renderer [aria-label*="Không thích" i]') ||
-                      document.querySelector('ytmusic-like-button-renderer yt-button-shape:last-child') ||
-                      document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer button');
-            if (btn) {
-                btn.click();
-                if (btn.tagName && btn.tagName.toLowerCase().indexOf('-') === -1) {
-                    var inner = btn.querySelector('button, #button');
-                    if (inner) inner.click();
+            var likeScope = document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer') ||
+                            document.querySelector('ytmusic-like-button-renderer');
+            var btn = null;
+            if (likeScope) {
+                btn = likeScope.querySelector('#button-shape-dislike button') ||
+                      likeScope.querySelector('#button-shape-dislike') ||
+                      likeScope.querySelector('#dislike-button button') ||
+                      likeScope.querySelector('#dislike-button') ||
+                      likeScope.querySelector('.dislike button') ||
+                      likeScope.querySelector('.dislike');
+                if (!btn) {
+                    var btns = likeScope.querySelectorAll('button');
+                    for (var i = 0; i < btns.length; i++) {
+                        var lbl = (btns[i].getAttribute('aria-label') || '').toLowerCase();
+                        if (lbl && (/dislike|không thích|remove dislike/i.test(lbl))) {
+                            btn = btns[i];
+                            break;
+                        }
+                    }
                 }
             }
+            if (!btn) {
+                btn = document.querySelector('#like-button-renderer yt-icon-button.dislike button, #like-button-renderer yt-icon-button.dislike');
+            }
+            if (btn) {
+                var target = (btn.tagName && btn.tagName.toLowerCase() === 'button') ? btn : (btn.querySelector('button, #button') || btn);
+                target.click();
+            }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 250);
+                setTimeout(function() { window.morphSendUpdate(true); }, 250);
             }
         })();
         """
@@ -1800,6 +2256,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             window._morphUserPaused = false;
+            if (window._morphEndedFallbackTimer) {
+                clearTimeout(window._morphEndedFallbackTimer);
+                window._morphEndedFallbackTimer = null;
+            }
             var targetIdx = \(index);
             var targetVid = \(vidArg);
             var targetTitle = \(titleArg);
@@ -1808,20 +2268,28 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
             var played = false;
             
-            // 1. Try movie_player API playVideoAt
-            if (p && typeof p.playVideoAt === 'function') {
-                try {
-                    p.playVideoAt(\(index));
-                    played = true;
-                } catch(e) {}
-            }
-            
-            // 2. DOM Queue Item fallback or targeted matching
+            // 1. Prefer DOM Queue Item matching by videoId, then title, then index (single click)
             var items = document.querySelectorAll('ytmusic-player-queue-item, ytmusic-player-queue #contents ytmusic-player-queue-item');
             if (items && items.length > 0) {
                 var targetItem = null;
-                // If title or videoId provided, search for matching DOM element
-                if (targetTitle) {
+                if (targetVid) {
+                    for (var vIdx = 0; vIdx < items.length; vIdx++) {
+                        var vIt = items[vIdx];
+                        var itemVid = (vIt.data && vIt.data.playlistItemData && vIt.data.playlistItemData.videoId) ? vIt.data.playlistItemData.videoId : '';
+                        if (!itemVid) {
+                            var vLink = vIt.querySelector('a[href*="watch?v="], a[href*="v="]');
+                            if (vLink) {
+                                var vm = (vLink.getAttribute('href') || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                                if (vm) itemVid = vm[1];
+                            }
+                        }
+                        if (itemVid === targetVid) {
+                            targetItem = vIt;
+                            break;
+                        }
+                    }
+                }
+                if (!targetItem && targetTitle) {
                     var normTarget = targetTitle.toLowerCase();
                     for (var i = 0; i < items.length; i++) {
                         var it = items[i];
@@ -1840,34 +2308,207 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     var playBtn = targetItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || targetItem;
                     var inner = playBtn.querySelector('button, #button');
                     (inner || playBtn).click();
-                    targetItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                     played = true;
+                }
+            }
+            
+            // 2. Fallback: movie_player API playVideoAt or loadVideoById
+            if (!played && p) {
+                if (typeof p.playVideoAt === 'function' && targetIdx >= 0) {
+                    try {
+                        p.playVideoAt(\(index));
+                        played = true;
+                    } catch(e) {}
+                }
+                if (!played && targetVid && typeof p.loadVideoById === 'function') {
+                    try {
+                        p.loadVideoById(targetVid);
+                        played = true;
+                    } catch(e2) {}
                 }
             }
             
             // 3. WebKit Autoplay Unblocker & Watchdog Kickoff
             var v = document.querySelector('video');
-            if (v) {
+            if (v && !window._morphWasAdPlaying) {
                 var wasMuted = v.muted;
+                window._morphIntendedPreUnlockMuted = wasMuted;
+                window._morphAutoplayUnlocking = true;
                 var promise = v.play();
                 if (promise !== undefined) {
-                    promise.catch(function() {
+                    promise.then(function() {
+                        window._morphAutoplayUnlocking = false;
+                    }).catch(function() {
                         v.muted = true;
                         v.play().then(function() {
-                            setTimeout(function() { v.muted = wasMuted; }, 150);
-                        }).catch(function(){});
+                            setTimeout(function() {
+                                if (!window._morphWasAdPlaying) {
+                                    v.muted = wasMuted;
+                                }
+                                window._morphAutoplayUnlocking = false;
+                            }, 150);
+                        }).catch(function(){
+                            window._morphAutoplayUnlocking = false;
+                        });
                     });
+                } else {
+                    window._morphAutoplayUnlocking = false;
                 }
             }
             if (typeof startTransitionWatchdog === 'function') {
                 startTransitionWatchdog();
             }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 250);
+                setTimeout(function() { window.morphSendUpdate(true); }, 250);
             }
         })();
         """
         evaluate(script)
+    }
+    
+    // MARK: - Account Information & Single-Profile Sync
+    @discardableResult
+    public func fetchAccountInfo() async -> (email: String, displayName: String, avatarURL: String?, tier: YTMAccountTier)? {
+        // 1. Query InnerTube account/account_menu using authenticated session
+        do {
+            let doc = try await publicInnerTube("account/account_menu", body: [:])
+            if var info = YTMParser.parseAccountMenu(doc) {
+                if info.avatarURL == nil || info.avatarURL?.isEmpty == true,
+                   let domInfo = await scrapeAccountInfoFromDOM() {
+                    info = (
+                        email: info.email.isEmpty ? domInfo.email : info.email,
+                        displayName: info.displayName.isEmpty ? domInfo.displayName : info.displayName,
+                        avatarURL: domInfo.avatarURL ?? info.avatarURL,
+                        tier: info.tier != .unknown ? info.tier : domInfo.tier
+                    )
+                }
+                applyAccountInfo(info)
+                return info
+            }
+        } catch {
+            print("[Morph YTM] account/account_menu failed: \(error.localizedDescription)")
+        }
+        
+        // 2. Scrape from DOM if webView is active
+        if let info = await scrapeAccountInfoFromDOM() {
+            applyAccountInfo(info)
+            return info
+        }
+        
+        return nil
+    }
+    
+    public func applyAccountInfo(_ info: (email: String, displayName: String, avatarURL: String?, tier: YTMAccountTier)) {
+        let cleanEmail = info.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanEmail.isEmpty || !info.displayName.isEmpty || info.avatarURL != nil else { return }
+        if cleanEmail.contains("@") {
+            self.userEmail = cleanEmail
+        }
+        self.isSignedIn = true
+        if info.tier != .unknown {
+            self.accountTier = info.tier
+        }
+        if !cleanEmail.isEmpty && cleanEmail.contains("@") {
+            YTMProfileManager.shared.handleDetectedEmail(
+                cleanEmail,
+                avatarURL: info.avatarURL,
+                displayName: info.displayName,
+                accountTier: info.tier
+            )
+        } else {
+            YTMProfileManager.shared.handleDetectedProfileMetadata(
+                displayName: info.displayName.isEmpty ? cleanEmail : info.displayName,
+                avatarURL: info.avatarURL,
+                accountTier: info.tier
+            )
+        }
+        self.activeProfile = YTMProfileManager.shared.activeProfile
+    }
+    
+    public func scrapeAccountInfoFromDOM() async -> (email: String, displayName: String, avatarURL: String?, tier: YTMAccountTier)? {
+        guard let wv = self.webView else { return nil }
+        return await withCheckedContinuation { continuation in
+            let js = """
+            (function() {
+                var email = '';
+                var name = '';
+                var avatar = '';
+                var tier = 'unknown';
+                try {
+                    if (window.ytcfg && typeof window.ytcfg.get === 'function') {
+                        var em = window.ytcfg.get('USER_EMAIL');
+                        if (em && typeof em === 'string' && em.indexOf('@') !== -1) email = em.trim();
+                        var nm = window.ytcfg.get('USER_NAME');
+                        if (nm && typeof nm === 'string') name = nm.trim();
+                        var ctx = window.ytcfg.get('INNERTUBE_CONTEXT');
+                        if (!email && ctx && ctx.user && ctx.user.email) email = ctx.user.email.trim();
+                        if (ctx && ctx.user && (ctx.user.isSubscriptionUser === true || ctx.user.hasActiveSubscription === true)) tier = 'premium';
+                        if (tier === 'unknown' && (window.ytcfg.get('USER_IS_PREMIUM') === true || window.ytcfg.get('IS_PREMIUM') === true)) tier = 'premium';
+                    }
+                    if (!email) {
+                        var m = window.location.href.match(/[?&]authuser=([^&]+)/);
+                        if (m) {
+                            var dec = decodeURIComponent(m[1]).trim();
+                            if (dec.indexOf('@') !== -1) email = dec;
+                        }
+                    }
+                    var avatarBtn = document.querySelector('button#avatar-btn, img#avatar-btn, tp-yt-paper-icon-button#avatar-btn, ytmusic-settings-button, button[aria-label*="@"]');
+                    if (avatarBtn) {
+                        var aria = avatarBtn.getAttribute('aria-label') || avatarBtn.getAttribute('alt') || avatarBtn.getAttribute('title') || '';
+                        if (!email) {
+                            var emMatch = aria.match(/([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,})/);
+                            if (emMatch) email = emMatch[1];
+                        }
+                        if (!name) {
+                            var nMatch = aria.match(/(?:Account:\\s*|Profile:\\s*)([^(\\n]+)/i);
+                            if (nMatch) name = nMatch[1].trim();
+                        }
+                    }
+                    var avatarImg = document.querySelector('button#avatar-btn img, #avatar-btn img, img#avatar-btn, yt-img-shadow#avatar img, ytmusic-settings-button img, yt-icon-button#avatar-btn img');
+                    if (avatarImg && avatarImg.src && (avatarImg.src.indexOf('http') === 0 || avatarImg.src.indexOf('//') === 0)) {
+                        avatar = avatarImg.src.indexOf('//') === 0 ? ('https:' + avatarImg.src) : avatarImg.src;
+                    }
+                    if (!email) {
+                        var el = document.querySelector('ytd-active-account-header-renderer #email, ytmusic-active-account-header-renderer #email, #account-name + #email');
+                        if (el) {
+                            var txt = (el.innerText || el.textContent || '').trim();
+                            if (txt.indexOf('@') !== -1) email = txt;
+                        }
+                    }
+                    if (!name) {
+                        var nmEl = document.querySelector('ytd-active-account-header-renderer #account-name, ytmusic-active-account-header-renderer #account-name');
+                        if (nmEl) { name = (nmEl.innerText || nmEl.textContent || '').trim(); }
+                    }
+                } catch(e) {}
+                
+                if (email || name || avatar) {
+                    return JSON.stringify({ email: email, name: name, avatar: avatar, tier: tier });
+                }
+                return '';
+            })()
+            """
+            wv.evaluateJavaScript(js) { res, _ in
+                guard let jsonStr = res as? String, !jsonStr.isEmpty,
+                      let data = jsonStr.data(using: .utf8),
+                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let em = ((dict["email"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawName = ((dict["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawAv = ((dict["avatar"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let av: String? = rawAv.isEmpty ? nil : (rawAv.hasPrefix("//") ? "https:\(rawAv)" : rawAv)
+                guard !em.isEmpty || !rawName.isEmpty || av != nil else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let nm = !rawName.isEmpty ? rawName : (em.contains("@") ? (em.components(separatedBy: "@").first ?? "Google User") : (!em.isEmpty ? em : "YouTube Music"))
+                let effectiveId = !em.isEmpty ? em : nm
+                let rawTier = (dict["tier"] as? String) ?? "unknown"
+                let t = YTMAccountTier(rawValue: rawTier) ?? .unknown
+                continuation.resume(returning: (email: effectiveId, displayName: nm, avatarURL: av, tier: t))
+            }
+        }
     }
     
     // MARK: - Native InnerTube Client (authenticated through the signed-in WebKit session)
@@ -1914,14 +2555,51 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// Calls `https://music.youtube.com/youtubei/v1/<endpoint>` from inside the page (same origin, with the user's
     /// cookies and a freshly computed SAPISIDHASH `Authorization` header — without it YouTube answers as if logged out,
     /// which is why the library used to come back empty).
+    public static func buildSAPISIDAuthorizationHeader(from cookies: [HTTPCookie]) -> String? {
+        let now = Date()
+        var byName: [String: HTTPCookie] = [:]
+        for cookie in cookies {
+            if let exp = cookie.expiresDate, exp < now { continue }
+            let d = cookie.domain.lowercased()
+            guard d == "music.youtube.com" || d == ".music.youtube.com" || d == ".youtube.com" || d == "youtube.com" else { continue }
+            if byName[cookie.name] == nil || d.contains("music.youtube.com") {
+                byName[cookie.name] = cookie
+            }
+        }
+        let ts = Int(now.timeIntervalSince1970)
+        let mappings: [(cookie: String, scheme: String)] = [
+            ("SAPISID", "SAPISIDHASH"),
+            ("__Secure-1PAPISID", "SAPISID1PHASH"),
+            ("__Secure-3PAPISID", "SAPISID3PHASH")
+        ]
+        var parts: [String] = []
+        for entry in mappings {
+            if let val = byName[entry.cookie]?.value, !val.isEmpty {
+                let digest = Insecure.SHA1.hash(data: Data("\(ts) \(val) https://music.youtube.com".utf8))
+                let hex = digest.map { String(format: "%02x", $0) }.joined()
+                parts.append("\(entry.scheme) \(ts)_\(hex)")
+            }
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+
     public func innerTube(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
         if let override = innerTubeOverride {
             return try await override(endpoint, body)
         }
         try await waitUntilReady()
-        let intendedEmail = self.effectiveUserEmail ?? ""
         let bodyData = try JSONSerialization.data(withJSONObject: body)
         let bodyJSON = String(decoding: bodyData, as: UTF8.self)
+        
+        // Compute SAPISIDHASH / SAPISID1PHASH / SAPISID3PHASH in Swift from WebKit's YouTube cookie store
+        var swiftAuthHeader = ""
+        if urlSessionOverride == nil && !MorphEnvironment.isTestingEnvironment {
+            let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
+            if let auth = Self.buildSAPISIDAuthorizationHeader(from: allCookies) {
+                swiftAuthHeader = auth
+            }
+        }
+        
         let js = """
         const cfg = (window.ytcfg && typeof window.ytcfg.get === 'function') ? window.ytcfg : null;
         let context = cfg ? cfg.get('INNERTUBE_CONTEXT') : null;
@@ -1929,26 +2607,31 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         const apiKey = cfg ? cfg.get('INNERTUBE_API_KEY') : null;
         const payload = JSON.parse(bodyJSON);
         payload.context = context;
-        let intendedAuth = '\(intendedEmail)';
         const urlParams = new URLSearchParams(window.location.search);
         let urlAuth = urlParams.get('authuser') || '';
-        let targetAuth = (context && context.user && typeof context.user.authuser !== 'undefined') 
-            ? context.user.authuser 
-            : (urlAuth.length > 0 ? urlAuth : (intendedAuth.length > 0 ? intendedAuth : '0'));
+        let ctxAuth = (context && context.user && typeof context.user.authuser !== 'undefined') ? String(context.user.authuser) : '';
+        let targetAuth = /^[0-9]+$/.test(ctxAuth) ? ctxAuth : (/^[0-9]+$/.test(urlAuth) ? urlAuth : '0');
         payload.context.user = payload.context.user || {};
-        payload.context.user.authuser = String(targetAuth);
-        const headers = { 'Content-Type': 'application/json', 'X-Goog-AuthUser': String(targetAuth), 'X-Origin': 'https://music.youtube.com' };
+        payload.context.user.authuser = targetAuth;
+        const headers = { 'Content-Type': 'application/json', 'X-Goog-AuthUser': targetAuth, 'X-Origin': 'https://music.youtube.com' };
         headers['X-Youtube-Client-Name'] = String((cfg && cfg.get('INNERTUBE_CONTEXT_CLIENT_NAME')) || 67);
         headers['X-Youtube-Client-Version'] = String((cfg && cfg.get('INNERTUBE_CONTEXT_CLIENT_VERSION')) || context.client.clientVersion);
         const visitor = cfg ? cfg.get('VISITOR_DATA') : null;
         if (visitor) { headers['X-Goog-Visitor-Id'] = visitor; }
-        const m = document.cookie.match(/(?:^|;\\s*)(?:SAPISID|__Secure-3PAPISID)=([^;]+)/);
-        if (m) {
-            const ts = Math.floor(Date.now() / 1000);
-            const data = new TextEncoder().encode(ts + ' ' + m[1] + ' https://music.youtube.com');
-            const digest = await crypto.subtle.digest('SHA-1', data);
-            const hex = Array.from(new Uint8Array(digest)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
-            headers['Authorization'] = 'SAPISIDHASH ' + ts + '_' + hex;
+        
+        let authH = (typeof swiftAuth === 'string' && swiftAuth.length > 0) ? swiftAuth : '';
+        if (!authH) {
+            const m = document.cookie.match(/(?:^|;\\s*)(?:SAPISID|__Secure-3PAPISID|__Secure-1PAPISID)=([^;]+)/);
+            if (m) {
+                const ts = Math.floor(Date.now() / 1000);
+                const data = new TextEncoder().encode(ts + ' ' + m[1] + ' https://music.youtube.com');
+                const digest = await crypto.subtle.digest('SHA-1', data);
+                const hex = Array.from(new Uint8Array(digest)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+                authH = 'SAPISIDHASH ' + ts + '_' + hex;
+            }
+        }
+        if (authH) {
+            headers['Authorization'] = authH;
         }
         const url = '/youtubei/v1/' + endpoint + '?prettyPrint=false' + (apiKey ? ('&key=' + apiKey) : '');
         const res = await fetch(url, { method: 'POST', headers: headers, body: JSON.stringify(payload), credentials: 'include' });
@@ -1957,7 +2640,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         """
         let result: Any?
         do {
-            result = try await webView.callAsyncJavaScript(js, arguments: ["endpoint": endpoint, "bodyJSON": bodyJSON], in: nil, contentWorld: .page)
+            result = try await webView.callAsyncJavaScript(js, arguments: ["endpoint": endpoint, "bodyJSON": bodyJSON, "swiftAuth": swiftAuthHeader], in: nil, contentWorld: .page)
         } catch {
             let nsErr = error as NSError
             let jsMsg = (nsErr.userInfo["WKJavaScriptExceptionMessage"] as? String) ?? ""
@@ -1979,10 +2662,14 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// Calls InnerTube directly via URLSession with WEB_REMIX headers (and WebKit session cookies if signed in)
     /// so catalog search and public browse work immediately even when WKWebView has not finished booting.
     private func directInnerTubeHTTP(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
-        guard let url = URL(string: "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false") else {
+        let urlString = MorphEnvironment.isTestingEnvironment
+            ? "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false"
+            : "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false"
+        guard let url = URL(string: urlString) else {
             throw InnerTubeError.invalidResponse
         }
-        let intendedAuth = self.effectiveUserEmail ?? "0"
+        // Google InnerTube requires numeric session index (e.g. "0"), never an email string in X-Goog-AuthUser.
+        let intendedAuth = "0"
         var payload = body
         payload["context"] = [
             "client": [
@@ -2009,18 +2696,23 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         if urlSessionOverride == nil && !MorphEnvironment.isTestingEnvironment {
             let allCookies = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
             let now = Date()
-            let ytmCookies = allCookies.filter { cookie in
+            // Strictly scope to YouTube domains and deduplicate by name (never mix .google.com SAPISID with .youtube.com)
+            let ytCookiesRaw = allCookies.filter { cookie in
                 if let exp = cookie.expiresDate, exp < now { return false }
                 let d = cookie.domain.lowercased()
                 return d == "music.youtube.com" || d == ".music.youtube.com" || d == ".youtube.com" || d == "youtube.com"
             }
+            var dedupCookies: [String: HTTPCookie] = [:]
+            for c in ytCookiesRaw {
+                if dedupCookies[c.name] == nil || c.domain.lowercased().contains("music.youtube.com") {
+                    dedupCookies[c.name] = c
+                }
+            }
+            let ytmCookies = Array(dedupCookies.values)
             if !ytmCookies.isEmpty {
                 request.setValue(ytmCookies.map { "\($0.name)=\($0.value)" }.joined(separator: "; "), forHTTPHeaderField: "Cookie")
-                if let sapisid = ytmCookies.first(where: { $0.name == "SAPISID" || $0.name == "__Secure-3PAPISID" || $0.name == "__Secure-1PAPISID" })?.value {
-                    let ts = Int(Date().timeIntervalSince1970)
-                    let digest = Insecure.SHA1.hash(data: Data("\(ts) \(sapisid) https://music.youtube.com".utf8))
-                    let hex = digest.map { String(format: "%02x", $0) }.joined()
-                    request.setValue("SAPISIDHASH \(ts)_\(hex)", forHTTPHeaderField: "Authorization")
+                if let authHeader = Self.buildSAPISIDAuthorizationHeader(from: ytmCookies) {
+                    request.setValue(authHeader, forHTTPHeaderField: "Authorization")
                 }
             }
         }
@@ -2058,6 +2750,32 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         }
     }
     
+    // MARK: Authenticated Account Profile Fetch
+    /// Fetches the exact signed-in Google account profile (name, email, avatar, tier) via InnerTube `account/account_menu`
+    /// so Morph's displayed profile always matches the active web browser session.
+    public func fetchAuthenticatedAccountProfile() async {
+        guard innerTubeOverride != nil || !MorphEnvironment.isTestingEnvironment else { return }
+        do {
+            let doc = try await publicInnerTube("account/account_menu", body: [:])
+            if let info = YTMParser.parseAccountMenu(doc), !info.email.isEmpty {
+                self.userEmail = info.email
+                if info.tier != .unknown {
+                    self.accountTier = info.tier
+                }
+                YTMProfileManager.shared.handleDetectedEmail(
+                    info.email,
+                    avatarURL: info.avatarURL,
+                    displayName: info.displayName,
+                    accountTier: info.tier
+                )
+                self.activeProfile = YTMProfileManager.shared.activeProfile
+                print("[Morph YTM] ✅ Verified signed-in profile: \(info.displayName) <\(info.email)>")
+            }
+        } catch {
+            print("[Morph YTM] account/account_menu fallback failed: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: Library playlists
     public func fetchRealUserPlaylists() {
         Task { @MainActor [weak self] in
@@ -2080,6 +2798,36 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     if (raw.indexOf('browse/VL') !== -1) return raw.split('browse/VL')[1].split('/')[0];
                     return raw;
                 }
+                function isVideoPlaylist(title, subtitle) {
+                    var t = (title || '').toLowerCase().trim();
+                    var s = (subtitle || '').toLowerCase().trim();
+                    if (t === 'liked music' || t === 'bài hát đã thích' || t === 'episodes for later' || t === 'tập để xem sau' || t.indexOf('recap') !== -1) {
+                        return false;
+                    }
+                    var videoKeywords = [
+                        'bản tin bóng đá', 'bản tin thể thao', 'bóng đá', 'football', 'soccer',
+                        'premier league', 'v-league', 'champions league', 'tvh sports', 'hoàng trí công',
+                        'highlight bóng đá', 'highlights', 'nhận định', 'bình luận',
+                        'bản tin', 'tin tức', 'thời sự', 'tin nóng', 'breaking news',
+                        'aprende inglés', 'media hora de inglés', 'tiếng anh', 'học tiếng',
+                        'bài giảng', 'khóa học', 'khoá học', 'tutorial', 'tutorials', 'how to',
+                        'course', 'lecture', 'lesson', 'grammar',
+                        'khám phá vùng tối', 'khám phá', 'trùm cuối tv', 'trùm cuối', 'vùng tối',
+                        'kể chuyện', 'vụ án', 'bí ẩn', 'documentary', 'true crime',
+                        'tóm tắt phim', 'review phim', 'phimmoi', 'gameplay', 'walkthrough',
+                        'playthrough', 'vlog', 'unboxing', 'reaction'
+                    ];
+                    for (var v = 0; v < videoKeywords.length; v++) {
+                        if (t.indexOf(videoKeywords[v]) !== -1 || s.indexOf(videoKeywords[v]) !== -1) return true;
+                    }
+                    if (s.indexOf(' tv') !== -1 || s.indexOf(' sports') !== -1 || s.indexOf(' channel') !== -1 || s.indexOf(' official') !== -1) return true;
+                    if (s.indexOf('video') !== -1 || s.indexOf('videos') !== -1) return true;
+                    var musicWords = ['music', 'song', 'songs', 'track', 'tracks', 'bài hát', 'ca khúc', 'nhạc', 'soundtrack', 'ost', 'album', 'recap', 'remix', 'audio'];
+                    for (var m = 0; m < musicWords.length; m++) {
+                        if (t.indexOf(musicWords[m]) !== -1 || (s.indexOf(musicWords[m]) !== -1 && s !== 'playlist')) return false;
+                    }
+                    return false;
+                }
                 var entries = document.querySelectorAll('ytmusic-guide-entry-renderer, tp-yt-paper-item');
                 for (var i = 0; i < entries.length; i++) {
                     var el = entries[i];
@@ -2091,11 +2839,14 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     if (!id || id.indexOf('RD') === 0 || id.indexOf('MPRE') === 0 || id.indexOf('OLAK') === 0) continue;
                     var titleEl = el.querySelector('yt-formatted-string') || el.querySelector('.title') || a;
                     var title = titleEl ? (titleEl.innerText || titleEl.textContent || '').trim() : '';
-                    if (title && !seen[id]) {
+                    var gImg = el.querySelector('img');
+                    var gThumb = gImg ? gImg.src : null;
+                    if (title && !seen[id] && !isVideoPlaylist(title, "Playlist")) {
                         seen[id] = true;
                         var clean = id.indexOf('VL') === 0 ? id.substring(2) : id;
+                        seen[clean] = true;
                         var bId = id.indexOf('VL') === 0 ? id : ('VL' + id);
-                        out.push({ id: clean, title: title, subtitle: "Playlist", browseId: bId, playbackListId: clean });
+                        out.push({ id: clean, title: title, subtitle: "Playlist", thumbnailURL: gThumb, browseId: bId, playbackListId: clean });
                     }
                 }
                 var cards = document.querySelectorAll('ytmusic-two-row-item-renderer');
@@ -2111,7 +2862,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     var ctitle = ctitleEl ? (ctitleEl.innerText || ctitleEl.textContent || '').trim() : '';
                     var csubEl = c.querySelector('.subtitle');
                     var csub = csubEl ? (csubEl.innerText || csubEl.textContent || '').trim() : 'Playlist';
-                    if (csub.toLowerCase().indexOf('podcast') !== -1 || csub.toLowerCase().indexOf('episode') !== -1 || ctitle.toLowerCase().indexOf('podcast') !== -1) continue;
+                    var isEpLater = ctitle.toLowerCase() === 'episodes for later' || ctitle.toLowerCase() === 'tập để xem sau';
+                    if (!isEpLater && (csub.toLowerCase().indexOf('podcast') !== -1 || csub.toLowerCase().indexOf('episode') !== -1 || ctitle.toLowerCase().indexOf('podcast') !== -1)) continue;
+                    if (isVideoPlaylist(ctitle, csub)) continue;
                     var cimg = c.querySelector('img');
                     var cthumb = cimg ? cimg.src : null;
                     var cleanCid = cid.indexOf('VL') === 0 ? cid.substring(2) : cid;
@@ -2207,19 +2960,22 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             if all.isEmpty, let err = lastError {
                 throw err
             }
-            if !all.contains(where: { $0.id == "LM" }) && (isSignedIn || !all.isEmpty) {
-                all.insert(YTMPlaylist(id: "LM", title: "Liked Music", subtitle: "Auto playlist", browseId: "VLLM", kind: .playlist, playbackListId: "LM"), at: 0)
+            let cleanFiltered = all.filter { YTMUserOfflineStore.isActualUserPlaylist($0) }
+            var finalized = cleanFiltered
+            if !finalized.contains(where: { $0.id == "LM" || $0.id == "VLLM" }) && (isSignedIn || !finalized.isEmpty) {
+                finalized.insert(YTMPlaylist(id: "LM", title: "Liked Music", subtitle: "Auto playlist", browseId: "VLLM", kind: .playlist, playbackListId: "LM"), at: 0)
             }
-            if all.isEmpty {
+            finalized = YTMUserOfflineStore.sortPlaylists(finalized, mode: .recentActivity)
+            if finalized.isEmpty {
                 libraryError = isSignedIn ? nil : "Sign in to YouTube Music to see your playlists."
                 let cached = YTMUserOfflineStore.shared.getStoredPlaylists(for: self.effectiveUserEmail)
                 if !cached.isEmpty {
                     userPlaylists = cached
                 }
             } else {
-                userPlaylists = all
+                userPlaylists = finalized
                 lastLibrarySync = Date()
-                YTMUserOfflineStore.shared.savePlaylists(all, for: self.effectiveUserEmail)
+                YTMUserOfflineStore.shared.savePlaylists(finalized, for: self.effectiveUserEmail)
             }
         } catch {
             libraryError = error.localizedDescription
@@ -2253,7 +3009,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 if (el.data && el.data.playlistItemData && el.data.playlistItemData.videoId) {
                     return el.data.playlistItemData.videoId;
                 }
-                var a = el.querySelector('a[href*="watch?v="]');
+                var a = el.querySelector('a[href*="watch?v="], ytmusic-play-button-renderer [href*="watch?v="]');
                 if (a) {
                     var m = (a.getAttribute('href') || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
                     if (m) return m[1];
@@ -2263,26 +3019,43 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 return null;
             }
             
-            var shelves = document.querySelectorAll('ytmusic-carousel-shelf-renderer, ytmusic-shelf-renderer');
+            function cleanArtist(sub) {
+                if (!sub) return 'YouTube Music';
+                var segs = sub.split('•');
+                var good = [];
+                for (var i = 0; i < segs.length; i++) {
+                    var s = segs[i].trim();
+                    var lower = s.toLowerCase();
+                    if (lower === 'song' || lower === 'bài hát' || lower === 'video' || lower === 'single' || lower === 'album' || lower === 'episode' || lower === 'podcast') continue;
+                    if (/^[0-9.,]+\\s*[kmbtr.]*\\s*(views|plays|lượt xem|lượt nghe|lượt phát|người đăng ký|subscribers|listeners)/i.test(lower)) continue;
+                    if (/^[0-9.,]+\\s*(triệu|tr\\.|k|m|b)/i.test(lower)) continue;
+                    if (/^[0-9.,]+[kmb]$/i.test(lower)) continue;
+                    if (/^\\d{1,2}(:\\d{2}){1,2}$/.test(s)) continue;
+                    if (/^(19|20)\\d{2}$/.test(s)) continue;
+                    good.push(s);
+                }
+                return good.length > 0 ? good[0] : 'YouTube Music';
+            }
+            
+            // Strategy 1: Home page shelves (priority shelves first: "Listen again", "Quick picks", "Song mixes")
+            var shelves = Array.from(document.querySelectorAll('ytmusic-carousel-shelf-renderer, ytmusic-shelf-renderer'));
+            function shelfScore(shelf) {
+                var headerEl = shelf.querySelector('.header, yt-formatted-string.title, .title, .title-text');
+                var hText = (cleanText(headerEl)).toLowerCase();
+                if (hText.indexOf('listen again') !== -1 || hText.indexOf('nghe lại') !== -1) return 100;
+                if (hText.indexOf('quick pick') !== -1 || hText.indexOf('lựa chọn nhanh') !== -1) return 90;
+                if (hText.indexOf('song mixes') !== -1 || hText.indexOf('danh sách bài hát kết hợp') !== -1 || hText.indexOf('danh sách bài hát') !== -1) return 85;
+                if (hText.indexOf('mixed for') !== -1 || hText.indexOf('dành cho bạn') !== -1 || hText.indexOf('favorites') !== -1) return 70;
+                if (hText.indexOf('recommend') !== -1 || hText.indexOf('start radio') !== -1 || hText.indexOf('similar to') !== -1) return 60;
+                return 10;
+            }
+
+            shelves.sort(function(a, b) {
+                return shelfScore(b) - shelfScore(a);
+            });
+            
             for (var s = 0; s < shelves.length; s++) {
                 var shelf = shelves[s];
-                var headerEl = shelf.querySelector('.header, yt-formatted-string.title, .title');
-                var hText = (cleanText(headerEl)).toLowerCase();
-                
-                var isPriorityShelf = (
-                    hText.indexOf('quick pick') !== -1 ||
-                    hText.indexOf('lựa chọn nhanh') !== -1 ||
-                    hText.indexOf('listen again') !== -1 ||
-                    hText.indexOf('nghe lại') !== -1 ||
-                    hText.indexOf('mixed for') !== -1 ||
-                    hText.indexOf('favorites') !== -1 ||
-                    hText.indexOf('start radio') !== -1 ||
-                    hText.indexOf('recommend') !== -1 ||
-                    s === 0
-                );
-                
-                if (!isPriorityShelf && out.length >= 6) continue;
-                
                 var items = shelf.querySelectorAll('ytmusic-responsive-list-item-renderer, ytmusic-two-row-item-renderer');
                 for (var i = 0; i < items.length; i++) {
                     var item = items[i];
@@ -2292,15 +3065,12 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     
                     var subEl = item.querySelector('.subtitle, .byline, yt-formatted-string.byline');
                     var subtitle = cleanText(subEl);
-                    
-                    var artist = subtitle;
-                    if (artist.indexOf('•') !== -1) {
-                        artist = artist.split('•')[0].trim();
-                    }
+                    var artist = cleanArtist(subtitle);
                     
                     var vid = extractVideoId(item);
                     var img = item.querySelector('img');
-                    var thumb = img ? img.src : null;
+                    var thumb = img ? (img.getAttribute('src') || img.src) : null;
+                    if (thumb && thumb.indexOf('data:') === 0) thumb = null;
                     
                     var key = (vid || title + '_' + artist).toLowerCase();
                     if (!seen[key]) {
@@ -2314,6 +3084,67 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             thumbnailURL: thumb
                         });
                     }
+                }
+                if (out.length >= 15) break;
+            }
+
+            // Strategy 2: If on a /watch?v= player tab or if home shelves returned empty, extract from player queue & playing track
+            if (out.length === 0) {
+                var playerBar = document.querySelector('ytmusic-player-bar');
+                if (playerBar) {
+                    var pbTitleEl = playerBar.querySelector('.title, yt-formatted-string.title');
+                    var pbTitle = cleanText(pbTitleEl);
+                    var pbBylineEl = playerBar.querySelector('.byline, yt-formatted-string.byline');
+                    var pbArtist = cleanArtist(cleanText(pbBylineEl));
+                    var pbImg = playerBar.querySelector('img.image, .thumbnail img');
+                    var pbThumb = pbImg ? (pbImg.getAttribute('src') || pbImg.src) : null;
+                    if (pbThumb && pbThumb.indexOf('data:') === 0) pbThumb = null;
+                    
+                    var pbVid = null;
+                    var pbMatch = window.location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                    if (pbMatch) pbVid = pbMatch[1];
+                    
+                    if (pbTitle && pbTitle.toLowerCase() !== 'youtube music') {
+                        var pbKey = (pbVid || (pbTitle + '_' + pbArtist)).toLowerCase();
+                        seen[pbKey] = true;
+                        out.push({
+                            id: pbVid ? 'dom_' + pbVid : 'dom_item_' + out.length,
+                            title: pbTitle,
+                            artist: pbArtist.length > 0 ? pbArtist : 'YouTube Music',
+                            duration: '3:00',
+                            videoId: pbVid,
+                            thumbnailURL: pbThumb
+                        });
+                    }
+                }
+
+                var queueItems = document.querySelectorAll('ytmusic-player-queue-item, ytmusic-playlist-panel-video-renderer');
+                for (var q = 0; q < queueItems.length; q++) {
+                    var qItem = queueItems[q];
+                    var qTitleEl = qItem.querySelector('.song-title, .title, yt-formatted-string.title');
+                    var qTitle = cleanText(qTitleEl);
+                    if (!qTitle) continue;
+                    
+                    var qBylineEl = qItem.querySelector('.byline, yt-formatted-string.byline, .author');
+                    var qArtist = cleanArtist(cleanText(qBylineEl));
+                    var qVid = extractVideoId(qItem);
+                    var qImg = qItem.querySelector('img');
+                    var qThumb = qImg ? (qImg.getAttribute('src') || qImg.src) : null;
+                    if (qThumb && qThumb.indexOf('data:') === 0) qThumb = null;
+                    
+                    var qKey = (qVid || (qTitle + '_' + qArtist)).toLowerCase();
+                    if (!seen[qKey]) {
+                        seen[qKey] = true;
+                        out.push({
+                            id: qVid ? 'dom_' + qVid : 'dom_item_' + out.length,
+                            title: qTitle,
+                            artist: qArtist.length > 0 ? qArtist : 'YouTube Music',
+                            duration: '3:00',
+                            videoId: qVid,
+                            thumbnailURL: qThumb
+                        });
+                    }
+                    if (out.length >= 15) break;
                 }
             }
             return out;
@@ -2364,9 +3195,26 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             let doc = try await publicInnerTube("browse", body: ["browseId": "FEmusic_home"])
             let parsed = YTMParser.parseQuickPicks(doc)
             if !parsed.isEmpty {
-                self.quickPicks = parsed
-                self.lastQuickPicksSync = Date()
-            } else if self.quickPicks.isEmpty && !self.isSignedIn {
+                if domTracks.isEmpty {
+                    self.quickPicks = parsed
+                    self.lastQuickPicksSync = Date()
+                } else {
+                    // Merge parsed with domTracks, preserving DOM priority and enriching
+                    var combined = domTracks
+                    var seen = Set(domTracks.map { $0.videoId ?? $0.id })
+                    for p in parsed {
+                        let key = p.videoId ?? p.id
+                        if seen.insert(key).inserted {
+                            combined.append(p)
+                        }
+                    }
+                    self.quickPicks = YTMPlaylistItem.deduplicate(combined)
+                    self.lastQuickPicksSync = Date()
+                }
+            }
+            
+            // Only fall back to defaultQuickPicks if completely unauthenticated AND quickPicks is empty
+            if self.quickPicks.isEmpty && !self.isSignedIn {
                 self.quickPicks = YTMParser.defaultQuickPicks
             }
         } catch {
@@ -2423,20 +3271,55 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func loadTracks(for playlist: YTMPlaylist) async throws -> YTMTrackPage {
         let bId = browseId(for: playlist)
         print("[Morph YTM] loadTracks for playlist: '\(playlist.title)' (id: '\(playlist.id)', kind: \(playlist.kind), browseId: '\(bId)')")
-        var page = (try? await loadAllPages(browseId: bId)) ?? YTMTrackPage()
+        var page = YTMTrackPage()
+        var primaryError: Error?
+        do {
+            page = try await loadAllPages(browseId: bId)
+        } catch {
+            primaryError = error
+        }
         
-        // If 0 tracks returned with current browseId, attempt alternate browseId (toggle VL prefix)
-        if page.tracks.isEmpty {
+        // If 0 tracks returned with current browseId for a playlist, attempt alternate browseId (toggle VL prefix)
+        if page.tracks.isEmpty && playlist.kind == .playlist {
             let altId = bId.hasPrefix("VL") ? String(bId.dropFirst(2)) : "VL\(bId)"
-            if let altPage = try? await loadAllPages(browseId: altId), !altPage.tracks.isEmpty {
-                page = altPage
+            do {
+                let altPage = try await loadAllPages(browseId: altId)
+                if !altPage.tracks.isEmpty {
+                    page = altPage
+                }
+            } catch {
+                if primaryError == nil { primaryError = error }
             }
         }
         
         // Liked Music endpoint fallback: if Liked Music has 0 tracks with VLLM/LM, query FEmusic_liked_videos
         if page.tracks.isEmpty && (playlist.id == "LM" || playlist.id == "VLLM" || playlist.title.lowercased().contains("liked")) {
-            if let likedPage = try? await loadAllPages(browseId: "FEmusic_liked_videos"), !likedPage.tracks.isEmpty {
-                page = likedPage
+            do {
+                let likedPage = try await loadAllPages(browseId: "FEmusic_liked_videos")
+                if !likedPage.tracks.isEmpty {
+                    page = likedPage
+                }
+            } catch {
+                if primaryError == nil { primaryError = error }
+            }
+        }
+        
+        // In-page authenticated WKWebView fetch fallback if direct HTTP returned empty
+        if page.tracks.isEmpty && !MorphEnvironment.isTestingEnvironment && isWebViewReadyForInnerTube {
+            let candidates: [String] = playlist.kind == .playlist
+                ? [bId, bId.hasPrefix("VL") ? String(bId.dropFirst(2)) : "VL\(bId)"]
+                : [bId]
+            for candidateId in candidates {
+                do {
+                    let doc = try await innerTube("browse", body: ["browseId": candidateId])
+                    let parsed = YTMParser.parseTrackPage(doc)
+                    if !parsed.tracks.isEmpty {
+                        page = parsed
+                        break
+                    }
+                } catch {
+                    if primaryError == nil { primaryError = error }
+                }
             }
         }
         
@@ -2448,7 +3331,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             }
         }
         
-        if playlist.kind == .artist, let more = page.moreBrowseId, more.hasPrefix("VL") {
+        if playlist.kind == .artist, let more = page.moreBrowseId, (more.hasPrefix("VL") || more.hasPrefix("MPAD")) {
             print("[Morph YTM] Fetching full top songs for artist via moreBrowseId: '\(more)'")
             if let full = try? await loadAllPages(browseId: more), full.tracks.count > page.tracks.count {
                 page.tracks = full.tracks
@@ -2458,9 +3341,13 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             page.playbackListId = playlist.playbackListId ?? (playlist.id.hasPrefix("VL") ? String(playlist.id.dropFirst(2)) : playlist.id)
         }
         
-        // Persist the loaded tracks in the offline store so they are instantly accessible
-        if !page.tracks.isEmpty {
+        // Persist loaded tracks only for actual user playlists (never pollute Library with fake "Playlist" for artists/albums)
+        if !page.tracks.isEmpty && playlist.kind == .playlist {
             YTMUserOfflineStore.shared.savePlaylistTracks(page.tracks, forPlaylist: playlist.id, email: self.effectiveUserEmail)
+        }
+        
+        if page.tracks.isEmpty, let err = primaryError {
+            throw err
         }
         
         return page
@@ -2563,7 +3450,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         } catch(ve) {}
                     }
                     if (typeof window.morphSendUpdate === 'function') {
-                        setTimeout(window.morphSendUpdate, 250);
+                        setTimeout(function() { window.morphSendUpdate(true); }, 250);
                     }
                     return true;
                 } catch(e) {}
@@ -2629,7 +3516,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
             }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 350);
+                setTimeout(function() { window.morphSendUpdate(true); }, 350);
             }
         })();
         """
@@ -2659,7 +3546,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 }
             }
             if (typeof window.morphSendUpdate === 'function') {
-                setTimeout(window.morphSendUpdate, 350);
+                setTimeout(function() { window.morphSendUpdate(true); }, 350);
             }
         })();
         """
@@ -2739,6 +3626,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     private func injectPeriodicObserver() {
+        guard let url = webView.url?.absoluteString, url.contains("music.youtube.com") else { return }
         let script = """
         if (!window._morphObserverInstalled) {
             window._morphObserverInstalled = true;
@@ -2863,29 +3751,64 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func syncSessionFromBrowser() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         
+        let chromiumBrowsers: [(bundleId: String, appName: String)] = [
+            ("com.google.Chrome", "Google Chrome"),
+            ("com.brave.Browser", "Brave Browser"),
+            ("com.microsoft.edgemac", "Microsoft Edge"),
+            ("company.thebrowser.Browser", "Arc")
+        ].filter { !NSRunningApplication.runningApplications(withBundleIdentifier: $0.bundleId).isEmpty }
+        let safariRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty
+        
+        guard !chromiumBrowsers.isEmpty || safariRunning else { return }
+        
         Task.detached(priority: .utility) { [weak self] in
             guard let self = self else { return }
             
-            // Check Google Chrome for music.youtube.com cookies
-            let chromeCookieScript = """
-            tell application "Google Chrome"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (URL of t) contains "music.youtube.com" then
-                            try
-                                return execute t javascript "document.cookie"
-                            end try
-                        end if
+            let accountEmailJS = "(function() { try { var el = document.querySelector('button#avatar-btn, img#avatar-btn'); var aria = el ? (el.getAttribute('aria-label')||'') : ''; var m = aria.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\\\.[a-zA-Z]{2,}/); if (m) return m[0]; if (window.ytcfg && typeof window.ytcfg.get === 'function') { var em = window.ytcfg.get('USER_EMAIL'); if (em && em.indexOf('@') !== -1) return em; } var urlM = window.location.href.match(/[?&]authuser=([^&]+)/); if (urlM) { var d = decodeURIComponent(urlM[1]); if (d.indexOf('@') !== -1) return d; } } catch(e){} return ''; })()"
+            
+            var rawCookies = ""
+            var browserEmail = ""
+            
+            // Check running Chromium-based browsers (Chrome, Brave, Edge, Arc)
+            for browser in chromiumBrowsers {
+                let cookieScript = """
+                tell application "\(browser.appName)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            if (URL of t) contains "music.youtube.com" then
+                                try
+                                    return execute t javascript "document.cookie"
+                                end try
+                            end if
+                        end repeat
                     end repeat
-                end repeat
-                return ""
-            end tell
-            """
+                    return ""
+                end tell
+                """
+                let cookies = MorphAppleScriptRunner.run(cookieScript, timeout: 2.5) ?? ""
+                if !cookies.isEmpty {
+                    rawCookies = cookies
+                    let emailScript = """
+                    tell application "\(browser.appName)"
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                if (URL of t) contains "music.youtube.com" then
+                                    try
+                                        return execute t javascript "\(accountEmailJS)"
+                                    end try
+                                end if
+                            end repeat
+                        end repeat
+                        return ""
+                    end tell
+                    """
+                    browserEmail = (MorphAppleScriptRunner.run(emailScript, timeout: 2.0) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
             
-            var rawCookies = MorphAppleScriptRunner.run(chromeCookieScript, timeout: 2.5) ?? ""
-            
-            // Check Safari if Chrome didn't have cookies
-            if rawCookies.isEmpty {
+            // Check Safari if no Chromium browser had cookies
+            if rawCookies.isEmpty && safariRunning {
                 let safariCookieScript = """
                 tell application "Safari"
                     repeat with w in windows
@@ -2901,6 +3824,23 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 end tell
                 """
                 rawCookies = MorphAppleScriptRunner.run(safariCookieScript, timeout: 2.5) ?? ""
+                if !rawCookies.isEmpty {
+                    let safariAccountScript = """
+                    tell application "Safari"
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                if (URL of t) contains "music.youtube.com" then
+                                    try
+                                        return do JavaScript "\(accountEmailJS)" in t
+                                    end try
+                                end if
+                            end repeat
+                        end repeat
+                        return ""
+                    end tell
+                    """
+                    browserEmail = (MorphAppleScriptRunner.run(safariAccountScript, timeout: 2.0) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                }
             }
             
             guard !rawCookies.isEmpty else { return }
@@ -2921,10 +3861,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     hasRealAuthCookie = true
                 }
                 
+                let domain = name.hasPrefix("__Host-") ? "music.youtube.com" : ".youtube.com"
                 let props: [HTTPCookiePropertyKey: Any] = [
                     .name: name,
                     .value: value,
-                    .domain: ".youtube.com",
+                    .domain: domain,
                     .path: "/",
                     .secure: "TRUE"
                 ]
@@ -2936,9 +3877,21 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             await MainActor.run {
                 if hasRealAuthCookie {
                     self.isSignedIn = true
-                    self.fetchRealUserPlaylists()
-                    // Reload internal webView to apply the newly imported session cookies
-                    self.loadHome()
+                    if !browserEmail.isEmpty && browserEmail.contains("@") {
+                        self.userEmail = browserEmail
+                        YTMProfileManager.shared.handleDetectedEmail(browserEmail)
+                        self.activeProfile = YTMProfileManager.shared.activeProfile
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        if self.userEmail == nil || self.userEmail?.isEmpty == true {
+                            _ = await self.fetchAccountInfo()
+                        }
+                        self.loadHome(for: self.activeProfile)
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        self.fetchRealUserPlaylists()
+                        self.fetchQuickPicks()
+                    }
                 } else {
                     // If HttpOnly credentials were not returned by document.cookie, check existing WK website data store cookies
                     self.checkAuthCookies()
@@ -3096,6 +4049,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     var chromeStealthJavaScript: String {
         return """
         (function() {
+            var host = (window.location && window.location.hostname) ? window.location.hostname : '';
+            if (!host.endsWith('youtube.com') && !host.endsWith('googlevideo.com') && host !== 'youtube.com') {
+                return;
+            }
             // 1. Emulate standard window.chrome namespace
             if (!window.chrome) {
                 window.chrome = {
@@ -3332,6 +4289,26 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                     configurable: true
                                 });
                             }
+                            var origRespGetter = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response');
+                            if (origRespGetter && origRespGetter.get) {
+                                Object.defineProperty(self, 'response', {
+                                    get: function() {
+                                        var rawResp = origRespGetter.get.call(self);
+                                        try {
+                                            if (typeof rawResp === 'string') {
+                                                var parsedStr = JSON.parse(rawResp);
+                                                sanitizePlayerResponse(parsedStr);
+                                                return JSON.stringify(parsedStr);
+                                            } else if (rawResp && typeof rawResp === 'object') {
+                                                sanitizePlayerResponse(rawResp);
+                                                return rawResp;
+                                            }
+                                        } catch(e) {}
+                                        return rawResp;
+                                    },
+                                    configurable: true
+                                });
+                            }
                         }
                         return origSend.apply(this, arguments);
                     };
@@ -3364,6 +4341,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 }
                             }
                             if (isAd) {
+                                if (window._morphPreAdMuted === null || window._morphPreAdMuted === undefined) {
+                                    window._morphPreAdMuted = Boolean(this.muted);
+                                }
                                 this.muted = true;
                                 this.playbackRate = 16.0;
                                 if (isFinite(this.duration) && this.duration > 0) {
@@ -3387,6 +4367,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     var injectedPlayerObserverJavaScript: String {
         return """
         (function() {
+            var host = (window.location && window.location.hostname) ? window.location.hostname : '';
+            if (!host.endsWith('youtube.com') && host !== 'youtube.com') {
+                return;
+            }
             var _morphCachedPlaylists = [];
             var _morphCachedQuickPicks = [];
             var _morphLastHeavyScanTime = 0;
@@ -3394,7 +4378,12 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             var _morphLastValidTrackTitle = '';
             var _morphLastValidTrackArtist = '';
             var _morphLastValidTrackArt = null;
+            var _morphLastValidTrackTime = 0;
+            var _morphLastValidTrackDuration = 0;
+            var _morphLastValidTrackVideoId = '';
             var _morphWasAdPlaying = false;
+            window._morphWasAdPlaying = false;
+            if (typeof window._morphPreAdMuted === 'undefined') window._morphPreAdMuted = null;
             var _morphAdSuppressedCount = 0;
             var _morphLastKnownAccountTier = 'unknown';
 
@@ -3481,17 +4470,20 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     if (!isAdPlaying) {
                         var adText = document.querySelector('.ytp-ad-preview-text, .ytp-ad-text, .ytp-ad-text-overlay');
-                        if (adText && (adText.offsetParent !== null || adText.offsetWidth > 0)) {
+                        if (adText && ((adText.offsetParent !== null || adText.offsetWidth > 0) || ((adText.textContent || '').trim().length > 0 && moviePlayer && (moviePlayer.classList.contains('ad-showing') || moviePlayer.classList.contains('ad-interrupting'))))) {
                             isAdPlaying = true;
                         }
                     }
-                    if (!isAdPlaying && (title.indexOf('Advertisement') !== -1 || title === 'Ad')) {
+                    if (!isAdPlaying && (title.toLowerCase().indexOf('advertisement') !== -1 || /^\\s*ad\\s*$/i.test(title))) {
                         isAdPlaying = true;
                     }
                 } catch(e) {}
                 
                 if (isAdPlaying) {
-                    // 1. Audio Mute: Ensure the user NEVER has to listen to ads!
+                    // 1. Audio Mute: Capture pre-ad mute state once before muting so we never lose user mute state
+                    if (!window._morphWasAdPlaying && (window._morphPreAdMuted === null || window._morphPreAdMuted === undefined)) {
+                        window._morphPreAdMuted = videoEl ? Boolean(videoEl.muted) : (playerEl && typeof playerEl.isMuted === 'function' ? Boolean(playerEl.isMuted()) : false);
+                    }
                     if (videoEl && !videoEl.muted) {
                         videoEl.muted = true;
                     }
@@ -3528,30 +4520,28 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         }
                     }
                     
-                    // 5. Track metadata protection: keep the real song info
-                    if (_morphLastValidTrackTitle) {
-                        title = _morphLastValidTrackTitle;
-                    }
-                    if (_morphLastValidTrackArtist) {
-                        artist = _morphLastValidTrackArtist;
-                    }
-                    if (_morphLastValidTrackArt) {
-                        art = _morphLastValidTrackArt;
-                    }
+                    // 5. Track metadata protection: preserve real song info (or clear for pre-roll ads)
+                    title = _morphLastValidTrackTitle || '';
+                    artist = _morphLastValidTrackArtist || '';
+                    art = _morphLastValidTrackArt || null;
+                    videoId = _morphLastValidTrackTitle ? (_morphLastValidTrackVideoId || '') : '';
                 } else {
                     if (window._morphWasAdPlaying) {
                         if (videoEl) {
-                            videoEl.muted = (isMuted === true);
+                            videoEl.muted = (window._morphPreAdMuted === true);
                             videoEl.playbackRate = 1.0;
                         }
+                        window._morphPreAdMuted = null;
                         _morphAdSuppressedCount++;
                     }
-                    if (title && title !== 'YouTube Music' && !/advertisement/i.test(title)) {
+                    if (title && title !== 'YouTube Music' && !/advertisement/i.test(title) && !/^\\s*ad\\s*$/i.test(title)) {
                         _morphLastValidTrackTitle = title;
                         _morphLastValidTrackArtist = artist;
                         _morphLastValidTrackArt = art;
+                        if (videoId) _morphLastValidTrackVideoId = videoId;
                     }
                 }
+                _morphWasAdPlaying = isAdPlaying;
                 window._morphWasAdPlaying = isAdPlaying;
                 
                 var isPlaying = false;
@@ -3579,39 +4569,106 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     _morphTransitionPending = false;
                 }
                 
-                var currentTime = videoEl ? videoEl.currentTime : (playerEl && typeof playerEl.getCurrentTime === 'function' ? playerEl.getCurrentTime() : 0);
-                var duration = videoEl ? videoEl.duration : (playerEl && typeof playerEl.getDuration === 'function' ? playerEl.getDuration() : 0);
-                var volume = videoEl ? videoEl.volume : (playerEl && typeof playerEl.getVolume === 'function' ? (playerEl.getVolume() / 100) : 1.0);
-                var isMuted = videoEl ? videoEl.muted : (playerEl && typeof playerEl.isMuted === 'function' ? playerEl.isMuted() : false);
+                var rawTime = (videoEl && isFinite(videoEl.currentTime) && videoEl.currentTime >= 0) ? videoEl.currentTime : NaN;
+                if (!isFinite(rawTime) && playerEl && typeof playerEl.getCurrentTime === 'function') {
+                    rawTime = playerEl.getCurrentTime();
+                }
+                var currentTime = (isFinite(rawTime) && rawTime >= 0) ? rawTime : 0;
                 
-                // Like / Dislike detection
-                var likeBtn = document.querySelector('ytmusic-like-button-renderer #like-button') ||
-                              document.querySelector('ytmusic-like-button-renderer .like') ||
-                              document.querySelector('#like-button-renderer yt-icon-button.like') ||
-                              document.querySelector('ytmusic-like-button-renderer [aria-label*="Like" i]') ||
-                              document.querySelector('ytmusic-like-button-renderer [aria-label*="Thích" i]') ||
-                              document.querySelector('ytmusic-like-button-renderer yt-button-shape:first-child');
-                var dislikeBtn = document.querySelector('ytmusic-like-button-renderer #dislike-button') ||
-                                 document.querySelector('ytmusic-like-button-renderer .dislike') ||
-                                 document.querySelector('#like-button-renderer yt-icon-button.dislike') ||
-                                 document.querySelector('ytmusic-like-button-renderer [aria-label*="Dislike" i]') ||
-                                 document.querySelector('ytmusic-like-button-renderer [aria-label*="Không thích" i]') ||
-                                 document.querySelector('ytmusic-like-button-renderer yt-button-shape:last-child');
+                var rawDur = (videoEl && isFinite(videoEl.duration) && videoEl.duration > 0) ? videoEl.duration : NaN;
+                if (!isFinite(rawDur) && playerEl && typeof playerEl.getDuration === 'function') {
+                    rawDur = playerEl.getDuration();
+                }
+                var duration = (isFinite(rawDur) && rawDur > 0) ? rawDur : 0;
                 
-                var isLiked = false;
-                if (likeBtn) {
-                    var innerBtn = likeBtn.querySelector('button') || likeBtn;
+                if (isAdPlaying) {
+                    currentTime = _morphLastValidTrackTitle ? _morphLastValidTrackTime : 0;
+                    duration = _morphLastValidTrackTitle ? _morphLastValidTrackDuration : 0;
+                } else {
+                    if (window._morphPendingSeek) {
+                        var ps = window._morphPendingSeek;
+                        var psAge = Date.now() - (ps.ts || 0);
+                        if (psAge < 2500) {
+                            var diff = Math.abs(currentTime - ps.target);
+                            if (diff <= 0.25 || (psAge > 250 && diff <= 1.5)) {
+                                window._morphPendingSeek = null;
+                            } else {
+                                currentTime = ps.target;
+                            }
+                        } else {
+                            window._morphPendingSeek = null;
+                        }
+                    }
+                    if (title && title !== 'YouTube Music' && !/advertisement/i.test(title)) {
+                        if (isFinite(currentTime) && currentTime >= 0) _morphLastValidTrackTime = currentTime;
+                        if (isFinite(duration) && duration > 0) _morphLastValidTrackDuration = duration;
+                    }
+                }
+                
+                var rawVol = (videoEl && isFinite(videoEl.volume)) ? videoEl.volume : (playerEl && typeof playerEl.getVolume === 'function' ? (playerEl.getVolume() / 100) : 1.0);
+                var volume = isFinite(rawVol) ? rawVol : 1.0;
+                var isMuted = window._morphAutoplayUnlocking
+                    ? Boolean(window._morphIntendedPreUnlockMuted)
+                    : (isAdPlaying
+                        ? (window._morphPreAdMuted === true)
+                        : (videoEl ? Boolean(videoEl.muted) : (playerEl && typeof playerEl.isMuted === 'function' ? Boolean(playerEl.isMuted()) : false)));
+                
+                // Like / Dislike detection (exact selectors, never match Dislike as Like)
+                var likeRenderer = document.querySelector('ytmusic-player-bar ytmusic-like-button-renderer') ||
+                                   document.querySelector('ytmusic-like-button-renderer');
+                var likeStatusAttr = likeRenderer ? (likeRenderer.getAttribute('like-status') || '').toUpperCase() : '';
+                var likeBtn = likeRenderer
+                    ? (likeRenderer.querySelector('#button-shape-like button') ||
+                       likeRenderer.querySelector('#button-shape-like') ||
+                       likeRenderer.querySelector('#like-button button') ||
+                       likeRenderer.querySelector('#like-button') ||
+                       likeRenderer.querySelector('.like button') ||
+                       likeRenderer.querySelector('.like'))
+                    : document.querySelector('#like-button-renderer yt-icon-button.like');
+                if (!likeBtn && likeRenderer) {
+                    var lrBtns = likeRenderer.querySelectorAll('button');
+                    for (var lbi = 0; lbi < lrBtns.length; lbi++) {
+                        var lLbl = (lrBtns[lbi].getAttribute('aria-label') || '').toLowerCase();
+                        if (lLbl && lLbl.indexOf('dislike') === -1 && lLbl.indexOf('không thích') === -1 &&
+                            (/\\blike\\b|\\bunlike\\b|remove like|thích/i.test(lLbl))) {
+                            likeBtn = lrBtns[lbi];
+                            break;
+                        }
+                    }
+                }
+                var dislikeBtn = likeRenderer
+                    ? (likeRenderer.querySelector('#button-shape-dislike button') ||
+                       likeRenderer.querySelector('#button-shape-dislike') ||
+                       likeRenderer.querySelector('#dislike-button button') ||
+                       likeRenderer.querySelector('#dislike-button') ||
+                       likeRenderer.querySelector('.dislike button') ||
+                       likeRenderer.querySelector('.dislike'))
+                    : document.querySelector('#like-button-renderer yt-icon-button.dislike');
+                if (!dislikeBtn && likeRenderer) {
+                    var drBtns = likeRenderer.querySelectorAll('button');
+                    for (var dbi = 0; dbi < drBtns.length; dbi++) {
+                        var dLbl = (drBtns[dbi].getAttribute('aria-label') || '').toLowerCase();
+                        if (dLbl && (/dislike|không thích|remove dislike/i.test(dLbl))) {
+                            dislikeBtn = drBtns[dbi];
+                            break;
+                        }
+                    }
+                }
+                
+                var isLiked = (likeStatusAttr === 'LIKE');
+                if (!likeStatusAttr && likeBtn) {
+                    var innerLikeBtn = likeBtn.querySelector('button') || likeBtn;
                     isLiked = (likeBtn.getAttribute('aria-pressed') === 'true' || 
-                               innerBtn.getAttribute('aria-pressed') === 'true' ||
+                               innerLikeBtn.getAttribute('aria-pressed') === 'true' ||
                                likeBtn.classList.contains('active') ||
                                likeBtn.getAttribute('aria-checked') === 'true');
                 }
                 
-                var isDisliked = false;
-                if (dislikeBtn) {
-                    var innerBtn = dislikeBtn.querySelector('button') || dislikeBtn;
+                var isDisliked = (likeStatusAttr === 'DISLIKE');
+                if (!likeStatusAttr && dislikeBtn) {
+                    var innerDislikeBtn = dislikeBtn.querySelector('button') || dislikeBtn;
                     isDisliked = (dislikeBtn.getAttribute('aria-pressed') === 'true' || 
-                                  innerBtn.getAttribute('aria-pressed') === 'true' ||
+                                  innerDislikeBtn.getAttribute('aria-pressed') === 'true' ||
                                   dislikeBtn.classList.contains('active') ||
                                   dislikeBtn.getAttribute('aria-checked') === 'true');
                 }
@@ -3621,18 +4678,25 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                  document.querySelector('#right-controls .shuffle') || 
                                  document.querySelector('.shuffle.ytmusic-player-bar') ||
                                  document.querySelector('tp-yt-paper-icon-button.shuffle') ||
-                                 document.querySelector('[aria-label*="Shuffle" i]') ||
-                                 document.querySelector('[aria-label*="xáo trộn" i]');
+                                 document.querySelector('ytmusic-player-bar [aria-label*="Shuffle" i]') ||
+                                 document.querySelector('ytmusic-player-bar [aria-label*="xáo trộn" i]');
+                var shuffleEnabled = shuffleBtn && !(shuffleBtn.disabled || shuffleBtn.getAttribute('aria-disabled') === 'true');
                 var isShuffle = false;
                 if (shuffleBtn) {
                     var innerShuffle = shuffleBtn.querySelector('button, #button') || (shuffleBtn.shadowRoot && shuffleBtn.shadowRoot.querySelector('button, #button')) || shuffleBtn;
                     var sTitle = (shuffleBtn.getAttribute('title') || shuffleBtn.getAttribute('aria-label') || innerShuffle.getAttribute('aria-label') || '').toLowerCase();
+                    var sExplicitOff = /\\b(turn\\s+on\\s+shuffle|shuffle\\s+off)\\b/i.test(sTitle) || sTitle.indexOf('bật') !== -1;
+                    var sExplicitOn = !sExplicitOff && (/\\b(turn\\s+off\\s+shuffle|shuffle\\s+(is\\s+)?on)\\b/i.test(sTitle) || sTitle.indexOf('tắt') !== -1);
                     isShuffle = (shuffleBtn.getAttribute('aria-pressed') === 'true' || 
                                  innerShuffle.getAttribute('aria-pressed') === 'true' ||
                                  shuffleBtn.classList.contains('active') ||
-                                 sTitle.indexOf('on') !== -1 || sTitle.indexOf('bật') !== -1);
+                                 sExplicitOn);
                 }
-                if (typeof window._morphTargetShuffle === 'boolean') {
+                if (typeof window._morphTargetShuffle === 'boolean' && Date.now() < (window._morphShuffleLockoutUntil || 0)) {
+                    isShuffle = window._morphTargetShuffle;
+                } else if (shuffleEnabled) {
+                    window._morphTargetShuffle = isShuffle;
+                } else if (typeof window._morphTargetShuffle === 'boolean') {
                     isShuffle = window._morphTargetShuffle;
                 } else {
                     window._morphTargetShuffle = isShuffle;
@@ -3643,8 +4707,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 document.querySelector('#right-controls .repeat') || 
                                 document.querySelector('.repeat.ytmusic-player-bar') ||
                                 document.querySelector('tp-yt-paper-icon-button.repeat') ||
-                                document.querySelector('[aria-label*="Repeat" i]') ||
-                                document.querySelector('[aria-label*="lặp lại" i]');
+                                document.querySelector('ytmusic-player-bar [aria-label*="Repeat" i]') ||
+                                document.querySelector('ytmusic-player-bar [aria-label*="lặp lại" i]');
+                var repeatEnabled = repeatBtn && !(repeatBtn.disabled || repeatBtn.getAttribute('aria-disabled') === 'true');
                 var repeatMode = 'off';
                 if (repeatBtn) {
                     var innerRepeat = repeatBtn.querySelector('button, #button') || (repeatBtn.shadowRoot && repeatBtn.shadowRoot.querySelector('button, #button')) || repeatBtn;
@@ -3656,15 +4721,19 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     var rPressed = repeatBtn.getAttribute('aria-pressed') === 'true' || 
                                    innerRepeat.getAttribute('aria-pressed') === 'true' ||
                                    repeatBtn.classList.contains('active');
-                    if (rText.indexOf('one') !== -1 || rText.indexOf('1') !== -1 || rText.indexOf('một') !== -1) {
+                    if ((/\\brepeat\\s*(one|1)\\b/i.test(rText) || /\\b(one|1)\\b/i.test(rText) || rText.indexOf('một') !== -1) && !/\\bnone\\b/i.test(rText)) {
                         repeatMode = 'one';
-                    } else if (rText.indexOf('all') !== -1 || rText.indexOf('tất cả') !== -1 || (rPressed && rText.indexOf('off') === -1)) {
+                    } else if (/\\ball\\b/i.test(rText) || rText.indexOf('tất cả') !== -1 || (rPressed && !/\\b(off|none)\\b/i.test(rText))) {
                         repeatMode = 'all';
                     } else {
                         repeatMode = 'off';
                     }
                 }
                 if (window._morphTargetRepeatMode && Date.now() < (window._morphRepeatLockoutUntil || 0)) {
+                    repeatMode = window._morphTargetRepeatMode;
+                } else if (repeatEnabled) {
+                    window._morphTargetRepeatMode = repeatMode;
+                } else if (window._morphTargetRepeatMode) {
                     repeatMode = window._morphTargetRepeatMode;
                 } else {
                     window._morphTargetRepeatMode = repeatMode;
@@ -3673,7 +4742,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 // Playlist Queue extraction
                 var queue = [];
                 var seenQ = {};
-                var seenSelected = false;
                 try {
                     var qItems = document.querySelectorAll('ytmusic-player-queue-item');
                     if (!qItems || qItems.length === 0) {
@@ -3688,8 +4756,25 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             var qTitle = qTitleEl ? (qTitleEl.innerText || qTitleEl.textContent || '').trim() : '';
                             var qArtist = qArtistEl ? (qArtistEl.innerText || qArtistEl.textContent || '').trim() : '';
                             var qDur = qDurEl ? (qDurEl.innerText || qDurEl.textContent || '').trim() : '';
+                            var qVid = '';
+                            if (it.data && it.data.playlistItemData && it.data.playlistItemData.videoId) {
+                                qVid = it.data.playlistItemData.videoId;
+                            }
+                            if (!qVid) {
+                                var qLink = it.querySelector('a[href*="watch?v="], a[href*="v="]');
+                                if (qLink) {
+                                    var qm = (qLink.getAttribute('href') || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                                    if (qm) qVid = qm[1];
+                                }
+                            }
+                            if (!qVid) {
+                                qVid = it.getAttribute('data-video-id') || it.getAttribute('video-id') || '';
+                            }
+                            var qImg = it.querySelector('img');
+                            var qThumb = qImg ? (qImg.getAttribute('src') || qImg.src || null) : null;
+                            if (qThumb && qThumb.indexOf('data:') === 0) qThumb = null;
                             if (qTitle) {
-                                var normKey = qTitle.toLowerCase().replace(/\\(.*\\)|\\[.*\\]/g, '').trim();
+                                var normKey = qVid ? ('vid_' + qVid) : qTitle.toLowerCase().replace(/\\(.*\\)|\\[.*\\]/g, '').trim();
                                 if (!seenQ[normKey]) {
                                     seenQ[normKey] = true;
                                     queue.push({
@@ -3697,7 +4782,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                         title: qTitle,
                                         artist: qArtist,
                                         duration: qDur,
-                                        isPlaying: false
+                                        isPlaying: false,
+                                        videoId: qVid || null,
+                                        thumbnailURL: qThumb
                                     });
                                 }
                             }
@@ -3738,7 +4825,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 
                                 // Eliminate radios, albums, and single songs
                                 if (gId.indexOf('RD') === 0 || gId.indexOf('MPRE') === 0 || gId.indexOf('OLAK') === 0) continue;
-                                if (gId.indexOf('PL') !== 0 && gId !== 'LM' && gId !== 'LL' && gId !== 'WL' && gId.indexOf('VLPL') !== 0 && gId !== 'VLLM') continue;
+                                if (gId.indexOf('PL') !== 0 && gId !== 'LM' && gId !== 'LL' && gId !== 'WL' && gId !== 'SE' && gId !== 'VLSE' && gId.indexOf('VLPL') !== 0 && gId !== 'VLLM') continue;
                                 
                                 var gImg = gel.querySelector('img');
                                 var gThumb = gImg ? gImg.src : null;
@@ -3761,7 +4848,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         var gridItems = document.querySelectorAll('ytmusic-two-row-item-renderer');
                         for (var gi = 0; gi < gridItems.length; gi++) {
                             var gEl = gridItems[gi];
-                            var aEl = gEl.querySelector('a[href*="playlist?list="], a[href*="browse/VLPL"], a[href*="browse/VLLM"]');
+                            var aEl = gEl.querySelector('a[href*="playlist?list="], a[href*="browse/VLPL"], a[href*="browse/VLLM"], a[href*="browse/VLSE"]');
                             if (!aEl) continue;
                             var aHref = aEl.getAttribute('href') || '';
                             if (aHref.indexOf('watch?v=') !== -1) continue;
@@ -3776,7 +4863,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             else if (aHref.indexOf('browse/VL') !== -1) plId = aHref.split('browse/VL')[1].split('/')[0];
                             
                             if (plId.indexOf('RD') === 0 || plId.indexOf('MPRE') === 0 || plId.indexOf('OLAK') === 0) continue;
-                            if (plId.indexOf('PL') !== 0 && plId !== 'LM' && plId !== 'LL' && plId !== 'WL' && plId.indexOf('VLPL') !== 0 && plId !== 'VLLM') continue;
+                            if (plId.indexOf('PL') !== 0 && plId !== 'LM' && plId !== 'LL' && plId !== 'WL' && plId !== 'SE' && plId !== 'VLSE' && plId.indexOf('VLPL') !== 0 && plId !== 'VLLM') continue;
                             
                             if (plId && tText && !seenPlaylists[plId]) {
                                 seenPlaylists[plId] = true;
@@ -3942,6 +5029,100 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 if (em.indexOf('@') !== -1) userEmail = em;
                             }
                         }
+                        if (!userEmail && (isSignedIn || hasAvatar || hasAuthCookie)) {
+                            var nowTs = Date.now();
+                            if (!window._morphFetchingAccountMenu && (!window._morphAccountMenuRetryAt || nowTs > window._morphAccountMenuRetryAt)) {
+                                window._morphFetchingAccountMenu = true;
+                                window._morphAccountMenuRetryAt = nowTs + 4000;
+                                try {
+                                    var cfg = (window.ytcfg && typeof window.ytcfg.get === 'function') ? window.ytcfg : null;
+                                    var key = cfg ? cfg.get('INNERTUBE_API_KEY') : null;
+                                    var accUrl = '/youtubei/v1/account/account_menu?prettyPrint=false' + (key ? ('&key=' + key) : '');
+                                    var accHeaders = {
+                                        'Content-Type': 'application/json',
+                                        'X-Origin': 'https://music.youtube.com',
+                                        'X-Goog-AuthUser': '0',
+                                        'X-Youtube-Client-Name': String((cfg && cfg.get('INNERTUBE_CONTEXT_CLIENT_NAME')) || 67),
+                                        'X-Youtube-Client-Version': String((cfg && cfg.get('INNERTUBE_CONTEXT_CLIENT_VERSION')) || '1.20250310.01.00')
+                                    };
+                                    var sendAccFetch = function(hdrs) {
+                                        fetch(accUrl, {
+                                            method: 'POST',
+                                            headers: hdrs,
+                                            body: JSON.stringify({ context: (cfg && cfg.get('INNERTUBE_CONTEXT')) || { client: { clientName: 'WEB_REMIX', clientVersion: '1.20250310.01.00' } } }),
+                                            credentials: 'include'
+                                        }).then(function(r) {
+                                            if (r.ok) return r.json();
+                                            return null;
+                                        }).then(function(json) {
+                                            window._morphFetchingAccountMenu = false;
+                                            if (json) {
+                                                window._morphAccountMenuJson = json;
+                                                if (typeof window.morphSendUpdate === 'function') {
+                                                    window.morphSendUpdate(true);
+                                                }
+                                            }
+                                        }).catch(function() {
+                                            window._morphFetchingAccountMenu = false;
+                                        });
+                                    };
+                                    if (window.crypto && window.crypto.subtle) {
+                                        (async function() {
+                                            try {
+                                                var tsAcc = Math.floor(Date.now() / 1000);
+                                                var schemes = [
+                                                    ['SAPISID', 'SAPISIDHASH'],
+                                                    ['__Secure-1PAPISID', 'SAPISID1PHASH'],
+                                                    ['__Secure-3PAPISID', 'SAPISID3PHASH']
+                                                ];
+                                                var tokens = [];
+                                                for (var si = 0; si < schemes.length; si++) {
+                                                    var re = new RegExp('(?:^|;\\\\s*)' + schemes[si][0] + '=([^;]+)');
+                                                    var cm = (document.cookie || '').match(re);
+                                                    if (cm) {
+                                                        var dig = await window.crypto.subtle.digest('SHA-1', new TextEncoder().encode(tsAcc + ' ' + cm[1] + ' https://music.youtube.com'));
+                                                        var hex = Array.from(new Uint8Array(dig)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+                                                        tokens.push(schemes[si][1] + ' ' + tsAcc + '_' + hex);
+                                                    }
+                                                }
+                                                if (tokens.length > 0) accHeaders['Authorization'] = tokens.join(' ');
+                                            } catch(e) {}
+                                            sendAccFetch(accHeaders);
+                                        })();
+                                    } else {
+                                        sendAccFetch(accHeaders);
+                                    }
+                                } catch(ae) {
+                                    window._morphFetchingAccountMenu = false;
+                                }
+                            }
+                            if (window._morphAccountMenuJson) {
+                                try {
+                                    var accStr = JSON.stringify(window._morphAccountMenuJson);
+                                    var mEmail = accStr.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);
+                                    if (mEmail) {
+                                        userEmail = mEmail[0];
+                                    }
+                                    var hdr = window._morphAccountMenuJson.actions && window._morphAccountMenuJson.actions[0] &&
+                                              window._morphAccountMenuJson.actions[0].openPopupAction &&
+                                              window._morphAccountMenuJson.actions[0].openPopupAction.popup &&
+                                              window._morphAccountMenuJson.actions[0].openPopupAction.popup.multiPageMenuRenderer &&
+                                              window._morphAccountMenuJson.actions[0].openPopupAction.popup.multiPageMenuRenderer.header &&
+                                              window._morphAccountMenuJson.actions[0].openPopupAction.popup.multiPageMenuRenderer.header.activeAccountHeaderRenderer;
+                                    if (hdr) {
+                                        if (!userDisplayName && hdr.accountName) {
+                                            userDisplayName = (hdr.accountName.simpleText || (hdr.accountName.runs && hdr.accountName.runs[0] && hdr.accountName.runs[0].text) || '').trim();
+                                        }
+                                        if (!userAvatarURL && hdr.accountPhoto && hdr.accountPhoto.thumbnails && hdr.accountPhoto.thumbnails.length > 0) {
+                                            userAvatarURL = hdr.accountPhoto.thumbnails[hdr.accountPhoto.thumbnails.length - 1].url || '';
+                                        }
+                                        if (!userAvatarURL && hdr.avatar && hdr.avatar.thumbnails && hdr.avatar.thumbnails.length > 0) {
+                                            userAvatarURL = hdr.avatar.thumbnails[hdr.avatar.thumbnails.length - 1].url || '';
+                                        }
+                                    }
+                                } catch(e) {}
+                            }
+                        }
                     } catch(ie) {}
                     
                     // 6. Account Tier (Pro/Premium vs Basic/Free) Detection
@@ -4000,28 +5181,21 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             }
                         }
                         
-                        if (accountTier === 'unknown' && isSignedIn) {
-                            var logoEl2 = document.querySelector('ytmusic-logo, ytmusic-nav-bar ytmusic-logo');
-                            if (logoEl2) {
-                                accountTier = 'basic';
-                            }
-                        }
                         if (accountTier !== 'unknown') {
                             _morphLastKnownAccountTier = accountTier;
                         } else if (_morphLastKnownAccountTier !== 'unknown') {
                             accountTier = _morphLastKnownAccountTier;
                         }
                     } catch(te) {}
-                } catch(pe) {}
                 
                 return {
                     title: title,
                     artist: artist,
                     albumArt: art,
                     isPlaying: isPlaying,
-                    currentTime: isNaN(currentTime) ? 0 : currentTime,
-                    duration: isNaN(duration) ? 0 : duration,
-                    volume: isNaN(volume) ? 1.0 : volume,
+                    currentTime: (isFinite(currentTime) && currentTime >= 0) ? currentTime : 0,
+                    duration: (isFinite(duration) && duration > 0) ? duration : 0,
+                    volume: isFinite(volume) ? volume : 1.0,
                     isMuted: isMuted,
                     isLiked: isLiked,
                     isDisliked: isDisliked,
@@ -4044,6 +5218,8 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             var _morphLastSendTime = 0;
             var _morphSendPendingTimeout = null;
             var _morphSentPausedState = false;
+            var _morphLastSentTimePos = -1;
+            var _morphLastSentDur = -1;
             
             window.morphSendUpdate = function(force, isEnded) {
                 try {
@@ -4063,14 +5239,20 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     _morphLastSendTime = now;
                     var data = getTrackInfo(force);
-                    if (isEnded) {
+                    if (isEnded && !data.isAdPlaying) {
                         data.isEnded = true;
                     }
+                    var pausedDelta = Math.abs((data.currentTime || 0) - _morphLastSentTimePos) > 0.25 ||
+                                      Math.abs((data.duration || 0) - _morphLastSentDur) > 0.5;
                     if (data.isPlaying) {
                         _morphSentPausedState = false;
+                        _morphLastSentTimePos = data.currentTime || 0;
+                        _morphLastSentDur = data.duration || 0;
                         window.webkit.messageHandlers.\(kHandlerName).postMessage(data);
-                    } else if (force || isEnded || !_morphSentPausedState) {
+                    } else if (force || isEnded || !_morphSentPausedState || pausedDelta) {
                         _morphSentPausedState = true;
+                        _morphLastSentTimePos = data.currentTime || 0;
+                        _morphLastSentDur = data.duration || 0;
                         window.webkit.messageHandlers.\(kHandlerName).postMessage(data);
                     }
                 } catch(e) {}
@@ -4097,17 +5279,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     if (dismissed && !window._morphUserPaused) {
                         ensureActivePlayback();
-                    }
-
-                    // 2. Ensure YouTube Music Autoplay / Automix toggle is enabled
-                    var automixToggle = document.querySelector('#automix-toggle tp-yt-paper-toggle-button') ||
-                                        document.querySelector('ytmusic-player-queue tp-yt-paper-toggle-button') ||
-                                        document.querySelector('.automix-toggle tp-yt-paper-toggle-button');
-                    if (automixToggle) {
-                        var isChecked = automixToggle.hasAttribute('checked') || automixToggle.getAttribute('aria-checked') === 'true';
-                        if (!isChecked) {
-                            automixToggle.click();
-                        }
                     }
                 } catch(e) {}
             }
@@ -4165,6 +5336,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
 
             function triggerNextVideo() {
                 try {
+                    if (window._morphWasAdPlaying) {
+                        return;
+                    }
                     dismissModalsAndEnableAutoplay();
 
                     var v = document.querySelector('video');
@@ -4179,15 +5353,30 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             if (p && typeof p.playVideo === 'function') {
                                 p.playVideo();
                             }
-                            var wasMuted = v.muted;
-                            var promise = v.play();
-                            if (promise !== undefined) {
-                                promise.catch(function() {
-                                    v.muted = true;
-                                    v.play().then(function() {
-                                        setTimeout(function() { v.muted = wasMuted; }, 100);
-                                    }).catch(function(){});
-                                });
+                            if (!window._morphWasAdPlaying) {
+                                var wasMuted = v.muted;
+                                window._morphIntendedPreUnlockMuted = wasMuted;
+                                window._morphAutoplayUnlocking = true;
+                                var promise = v.play();
+                                if (promise !== undefined) {
+                                    promise.then(function() {
+                                        window._morphAutoplayUnlocking = false;
+                                    }).catch(function() {
+                                        v.muted = true;
+                                        v.play().then(function() {
+                                            setTimeout(function() {
+                                                if (!window._morphWasAdPlaying) {
+                                                    v.muted = wasMuted;
+                                                }
+                                                window._morphAutoplayUnlocking = false;
+                                            }, 100);
+                                        }).catch(function(){
+                                            window._morphAutoplayUnlocking = false;
+                                        });
+                                    });
+                                } else {
+                                    window._morphAutoplayUnlocking = false;
+                                }
                             }
                         }
                         return;
@@ -4219,7 +5408,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         var playTarget = firstItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || firstItem;
                         var innerTarget = playTarget.querySelector('button, #button');
                         (innerTarget || playTarget).click();
-                        firstItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                         advanced = true;
                     }
 
@@ -4235,16 +5423,15 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                               document.querySelector('.next-button') ||
                               document.querySelector('ytmusic-player-bar [aria-label*="Next" i]') ||
                               document.querySelector('ytmusic-player-bar [aria-label*="tiếp" i]');
-                    if (!advanced && btn && (!btn.disabled && !btn.hasAttribute('disabled'))) {
+                    if (!advanced && btn && !(btn.disabled || btn.getAttribute('aria-disabled') === 'true')) {
                         var inner = btn.querySelector('button, #button');
                         (inner || btn).click();
-                        btn.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                         advanced = true;
                     }
 
                     // Fallback: If player has no next video in queue, play next item in DOM queue
                     if (!advanced && queueItems && queueItems.length > 1) {
-                        if (window._morphTargetShuffle || (isShuffle && isShuffle !== 'false')) {
+                        if (Boolean(window._morphTargetShuffle)) {
                             var candIdx = Math.floor(Math.random() * queueItems.length);
                             if (candIdx === currentQueueIdx && queueItems.length > 1) {
                                 candIdx = (candIdx + 1) % queueItems.length;
@@ -4254,7 +5441,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 var playTargetRand = randItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || randItem;
                                 var innerTargetRand = playTargetRand.querySelector('button, #button');
                                 (innerTargetRand || playTargetRand).click();
-                                randItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                                 advanced = true;
                             }
                         } else if (currentQueueIdx !== -1 && currentQueueIdx < queueItems.length - 1) {
@@ -4263,7 +5449,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 var playTargetNext = nextItem.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || nextItem;
                                 var innerTargetNext = playTargetNext.querySelector('button, #button');
                                 (innerTargetNext || playTargetNext).click();
-                                nextItem.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                                 advanced = true;
                             }
                         } else if (window._morphTargetRepeatMode === 'all' && queueItems.length > 0) {
@@ -4271,7 +5456,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             var playTarget2 = firstItem2.querySelector('#play-button, .play-button, ytmusic-play-button-renderer') || firstItem2;
                             var innerTarget2 = playTarget2.querySelector('button, #button');
                             (innerTarget2 || playTarget2).click();
-                            firstItem2.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
                             advanced = true;
                         }
                     }
@@ -4302,15 +5486,16 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 var v = document.querySelector('video');
                 if (v && !v._morphListeners) {
                     v._morphListeners = true;
-                    ['loadstart', 'play', 'pause', 'timeupdate', 'ended', 'durationchange', 'volumechange', 'loadedmetadata', 'canplay'].forEach(function(evt) {
+                    ['loadstart', 'play', 'pause', 'timeupdate', 'ended', 'durationchange', 'volumechange', 'loadedmetadata', 'canplay', 'seeking', 'seeked'].forEach(function(evt) {
                         v.addEventListener(evt, function() {
                             dismissModalsAndEnableAutoplay();
                             
                             // Instant ad fast-forward & mute on any media event
+                            var isAdNow = false;
                             try {
                                 var pAd = document.getElementById('movie_player') || document.querySelector('#movie_player, .html5-video-player');
-                                var isAdNow = (pAd && (pAd.classList.contains('ad-showing') || pAd.classList.contains('ad-interrupting'))) ||
-                                              (v.src && (v.src.indexOf('adformat=') !== -1 || v.src.indexOf('/pagead/') !== -1 || v.src.indexOf('&oad=') !== -1));
+                                isAdNow = (pAd && (pAd.classList.contains('ad-showing') || pAd.classList.contains('ad-interrupting'))) ||
+                                          (v.src && (v.src.indexOf('adformat=') !== -1 || v.src.indexOf('/pagead/') !== -1 || v.src.indexOf('&oad=') !== -1));
                                 if (!isAdNow) {
                                     var adShowingEl = document.querySelector('.ad-showing, .ad-interrupting');
                                     if (adShowingEl && (adShowingEl.offsetParent !== null || adShowingEl.offsetWidth > 0)) {
@@ -4318,6 +5503,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                     }
                                 }
                                 if (isAdNow) {
+                                    if (window._morphPreAdMuted === null || window._morphPreAdMuted === undefined) {
+                                        window._morphPreAdMuted = Boolean(v.muted);
+                                    }
+                                    window._morphWasAdPlaying = true;
                                     v.muted = true;
                                     v.playbackRate = 16.0;
                                     if (isFinite(v.duration) && v.duration > 0) {
@@ -4344,19 +5533,51 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 window.morphSendUpdate(true);
                                 return;
                             }
+                            if (evt === 'play' && window._morphEndedFallbackTimer) {
+                                clearTimeout(window._morphEndedFallbackTimer);
+                                window._morphEndedFallbackTimer = null;
+                            }
                             if (evt === 'pause' && !window._morphUserPaused && Date.now() < (window._morphResumeLockoutUntil || 0)) {
                                 ensureActivePlayback();
                                 return;
                             }
+                            if (!isAdNow && (evt === 'loadedmetadata' || evt === 'canplay' || evt === 'durationchange') && window._morphPendingSeek) {
+                                var ps = window._morphPendingSeek;
+                                if ((Date.now() - (ps.ts || 0)) < 5000 && v.readyState >= 1 && isFinite(v.duration) && v.duration > 0) {
+                                    var seekTarget = Math.max(0, Math.min(v.duration, ps.target));
+                                    if (Math.abs(v.currentTime - seekTarget) > 0.75) {
+                                        try {
+                                            var pSeek = document.getElementById('movie_player') || document.querySelector('#movie_player');
+                                            if (pSeek && typeof pSeek.seekTo === 'function') {
+                                                pSeek.seekTo(seekTarget, true);
+                                            }
+                                            v.currentTime = seekTarget;
+                                        } catch(eSeek) {}
+                                    }
+                                }
+                            }
+                            if (evt === 'seeked' && window._morphPendingSeek && Math.abs(v.currentTime - window._morphPendingSeek.target) <= 1.5) {
+                                window._morphPendingSeek = null;
+                            }
                             if ((evt === 'loadedmetadata' || evt === 'canplay') && _morphTransitionPending && !window._morphUserPaused) {
                                 ensureActivePlayback();
                             }
-                            window.morphSendUpdate(evt === 'play' || evt === 'pause' || evt === 'ended');
+                            var forceEvt = (evt === 'play' || evt === 'pause' || (evt === 'ended' && !isAdNow && !window._morphWasAdPlaying) || evt === 'seeked' || evt === 'loadedmetadata' || evt === 'durationchange');
+                            window.morphSendUpdate(forceEvt);
                         });
                     });
                     
                     // Auto-advance or seamless repeat when current track ends
                     v.addEventListener('ended', function(e) {
+                        var pEndAd = document.getElementById('movie_player') || document.querySelector('#movie_player, .html5-video-player');
+                        var endedDuringAd = window._morphWasAdPlaying ||
+                            (pEndAd && (pEndAd.classList.contains('ad-showing') || pEndAd.classList.contains('ad-interrupting'))) ||
+                            (v.src && (v.src.indexOf('adformat=') !== -1 || v.src.indexOf('/pagead/') !== -1 || v.src.indexOf('&oad=') !== -1));
+                        if (endedDuringAd) {
+                            if (v) { v.playbackRate = 1.0; }
+                            window.morphSendUpdate(true, false);
+                            return;
+                        }
                         if (window._morphTargetRepeatMode === 'one') {
                             if (e) {
                                 e.stopPropagation();
@@ -4371,15 +5592,30 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 if (p && typeof p.playVideo === 'function') {
                                     p.playVideo();
                                 }
-                                var wasMuted = v.muted;
-                                var promise = v.play();
-                                if (promise !== undefined) {
-                                    promise.catch(function() {
-                                        v.muted = true;
-                                        v.play().then(function() {
-                                            setTimeout(function() { v.muted = wasMuted; }, 100);
-                                        }).catch(function(){});
-                                    });
+                                if (!window._morphWasAdPlaying) {
+                                    var wasMuted = v.muted;
+                                    window._morphIntendedPreUnlockMuted = wasMuted;
+                                    window._morphAutoplayUnlocking = true;
+                                    var promise = v.play();
+                                    if (promise !== undefined) {
+                                        promise.then(function() {
+                                            window._morphAutoplayUnlocking = false;
+                                        }).catch(function() {
+                                            v.muted = true;
+                                            v.play().then(function() {
+                                                setTimeout(function() {
+                                                    if (!window._morphWasAdPlaying) {
+                                                        v.muted = wasMuted;
+                                                    }
+                                                    window._morphAutoplayUnlocking = false;
+                                                }, 100);
+                                            }).catch(function(){
+                                                window._morphAutoplayUnlocking = false;
+                                            });
+                                        });
+                                    } else {
+                                        window._morphAutoplayUnlocking = false;
+                                    }
                                 }
                             } catch(e) {}
                             window.morphSendUpdate(true, false);
@@ -4391,9 +5627,13 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         startTransitionWatchdog();
                         
                         // If YouTube Music native player has not begun advancing after 2.5s, gently nudge forward
-                        setTimeout(function() {
+                        if (window._morphEndedFallbackTimer) {
+                            clearTimeout(window._morphEndedFallbackTimer);
+                        }
+                        window._morphEndedFallbackTimer = setTimeout(function() {
+                            window._morphEndedFallbackTimer = null;
                             var vNow = document.querySelector('video');
-                            if (vNow && vNow.ended && !window._morphUserPaused) {
+                            if (!window._morphWasAdPlaying && window._morphTargetRepeatMode !== 'one' && vNow && vNow.ended && !window._morphUserPaused) {
                                 triggerNextVideo();
                             }
                         }, 2500);
@@ -4456,49 +5696,43 @@ public struct PlayerWindowProfileMenuView: View {
     
     public var body: some View {
         Menu {
-            Section("Profiles") {
-                ForEach(YTMProfileManager.shared.profiles) { p in
+            if YTMProfileManager.shared.profiles.isEmpty {
+                Section("Google Account") {
                     Button(action: {
-                        engine.switchProfile(to: p)
+                        engine.loadGoogleSignIn()
                     }) {
-                        HStack {
-                            Text(p.displayName.isEmpty ? p.email : "\(p.displayName) (\(p.email))")
-                            if p.id == YTMProfileManager.shared.activeProfileId {
-                                Image(systemName: "checkmark")
+                        Label("Sign In with Google...", systemImage: "person.crop.circle.badge.plus")
+                    }
+                }
+            } else {
+                Section("Connected Account") {
+                    ForEach(YTMProfileManager.shared.profiles) { p in
+                        Button(action: {
+                            engine.switchProfile(to: p)
+                        }) {
+                            HStack {
+                                Text(p.displayName.isEmpty ? p.email : "\(p.displayName) (\(p.email))")
+                                if p.id == YTMProfileManager.shared.activeProfileId {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
                 }
-            }
-            
-            let detected = YTMProfileManager.shared.detectAvailableBrowserProfiles()
-            if !detected.isEmpty {
-                Section("Import from Chrome") {
-                    ForEach(detected, id: \.email) { item in
-                        Button(action: {
-                            let newP = YTMProfileManager.shared.addProfile(email: item.email, displayName: item.name, isChromeImported: true)
-                            engine.switchProfile(to: newP)
-                        }) {
-                            Label("Import \(item.name) (\(item.email))", systemImage: "arrow.down.circle")
-                        }
-                    }
-                }
-            }
-            
-            Section {
-                Button(action: {
-                    let newP = YTMProfileManager.shared.addProfile(email: "", displayName: "New Profile")
-                    engine.switchProfile(to: newP)
-                    engine.loadGoogleSignIn()
-                }) {
-                    Label("Add New Profile...", systemImage: "person.crop.circle.badge.plus")
-                }
                 
-                if engine.isSignedIn {
+                Section {
                     Button(action: {
-                        engine.signOut()
+                        engine.loadGoogleSignIn()
                     }) {
-                        Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("Switch Google Account...", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    
+                    if engine.isSignedIn {
+                        Button(action: {
+                            engine.signOut()
+                        }) {
+                            Label("Sign Out", systemImage: "rectangle.portrait.and.arrow.right")
+                        }
                     }
                 }
             }

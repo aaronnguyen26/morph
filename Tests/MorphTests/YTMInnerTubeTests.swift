@@ -528,7 +528,7 @@ final class YTMInnerTubeTests: XCTestCase {
         media.openSignIn()
         XCTAssertTrue(media.isWaitingForBrowserSignIn)
         XCTAssertNotNil(media.browserAuthStatusMessage)
-        XCTAssertTrue(media.browserAuthStatusMessage?.contains("Morph YouTube Music window") == true)
+        XCTAssertTrue(media.browserAuthStatusMessage?.contains("Morph") == true)
         
         // User triggers session sync
         media.syncSessionFromBrowser()

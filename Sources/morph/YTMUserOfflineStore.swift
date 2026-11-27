@@ -21,17 +21,134 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
         return "\(userPlaylistsBaseKey)_\(email)"
     }
     
-    /// Validates whether a playlist item represents an actual user playlist (not an individual song, radio, album, or podcast).
+    /// Detects whether a playlist is a non-music YouTube video playlist (e.g. news, sports, tutorial videos, TV channels).
+    public static func isVideoPlaylist(title: String, subtitle: String) -> Bool {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let s = subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        
+        // 1. Protected System & Official YouTube Music Playlists (Always Allowed)
+        let protectedMusicTitles = [
+            "liked music", "bài hát đã thích", "episodes for later", "tập để xem sau",
+            "2025 recap", "2024 recap", "2023 recap",
+            "my supermix", "discover mix", "new release mix"
+        ]
+        if protectedMusicTitles.contains(t) {
+            return false
+        }
+        
+        // 2. Strong Non-Music Video Keywords (Immediate Rejection)
+        let videoKeywords = [
+            // Sports & Football
+            "bản tin bóng đá", "bản tin thể thao", "bóng đá", "football", "soccer",
+            "premier league", "v-league", "champions league", "tvh sports", "hoàng trí công",
+            "highlight bóng đá", "highlights", "nhận định", "bình luận bóng đá",
+            // News & Current Affairs
+            "bản tin", "tin tức", "thời sự", "tin nóng", "tin mới nhất", "breaking news",
+            // Education, Tutorials & Courses
+            "aprende inglés", "media hora de inglés", "tiếng anh", "học tiếng",
+            "bài giảng", "khóa học", "khoá học", "tutorial", "tutorials", "how to",
+            "course", "lecture", "lesson", "grammar",
+            // Documentary, Mystery, True Crime & Storytelling
+            "khám phá vùng tối", "khám phá", "trùm cuối tv", "trùm cuối", "vùng tối",
+            "kể chuyện", "vụ án", "bí ẩn", "documentary", "true crime",
+            // Entertainment, Gaming, Reviews & Vlogs
+            "tóm tắt phim", "review phim", "phimmoi", "gameplay", "walkthrough",
+            "playthrough", "vlog", "unboxing", "reaction"
+        ]
+        for vk in videoKeywords {
+            if t.contains(vk) || s.contains(vk) {
+                return true
+            }
+        }
+        
+        // 3. Channel Name & Media Markers in Subtitle
+        let channelMarkers = [
+            " tv", " sports", " channel", " official channel", " network",
+            " studio", " news", " official", " media", " daily"
+        ]
+        for cm in channelMarkers {
+            if s.hasSuffix(cm) || s.contains(cm + " ") || s == cm.trimmingCharacters(in: .whitespaces) {
+                return true
+            }
+        }
+        if s.contains("video") || s.contains("videos") {
+            return true
+        }
+        
+        // 4. Positive Music Words (Notice: "playlist" is EXCLUDED so generic subtitles don't bypass checks)
+        let musicWords = [
+            "music", "song", "songs", "track", "tracks", "bài hát", "ca khúc",
+            "nhạc", "soundtrack", "ost", "album", "recap", "remix", "remixes",
+            "audio", "lo-fi", "lofi", "chillhop", "acoustic", "instrumental",
+            "symphony", "orchestra", "beat", "beats", "dance", "electronic",
+            "edm", "pop", "rock", "jazz", "classical", "hip hop", "rap", "r&b"
+        ]
+        for mw in musicWords {
+            if t.contains(mw) || (s.contains(mw) && s != "playlist") {
+                return false
+            }
+        }
+        
+        return false
+    }
+
+    /// Normalizes a playlist identifier by stripping any leading `"VL"` browse prefix.
+    public static func normalizedPlaylistId(_ id: String) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasPrefix("VL") ? String(trimmed.dropFirst(2)) : trimmed
+    }
+
+    private static func isNonPlaylistContainerId(_ cleanId: String) -> Bool {
+        cleanId.isEmpty
+            || cleanId == "pl_queue"
+            || cleanId == "pl_quickpicks"
+            || cleanId.hasPrefix("RD")
+            || cleanId.hasPrefix("MPRE")
+            || cleanId.hasPrefix("OLAK")
+            || cleanId.hasPrefix("UC")
+            || cleanId.hasPrefix("MPAD")
+            || cleanId.hasPrefix("MPED")
+            || cleanId.hasPrefix("MPSP")
+    }
+
+    private static func mergedPlaylist(_ incoming: YTMPlaylist, with existing: YTMPlaylist) -> YTMPlaylist {
+        var updated = incoming
+        if updated.tracks.isEmpty && !existing.tracks.isEmpty {
+            updated.tracks = existing.tracks
+        }
+        if updated.playbackListId == nil {
+            updated.playbackListId = existing.playbackListId
+        }
+        if updated.thumbnailURL == nil && existing.thumbnailURL != nil {
+            updated.thumbnailURL = existing.thumbnailURL
+        }
+        if updated.trackCount == nil {
+            updated.trackCount = existing.trackCount ?? (updated.tracks.isEmpty ? nil : updated.tracks.count)
+        }
+        updated.playCount = max(updated.playCount, existing.playCount)
+        if let oldDate = existing.lastPlayedDate {
+            if let newDate = updated.lastPlayedDate {
+                updated.lastPlayedDate = max(oldDate, newDate)
+            } else {
+                updated.lastPlayedDate = oldDate
+            }
+        }
+        return updated
+    }
+
+    /// Validates whether a playlist item represents an actual user playlist (not an individual song, radio, album, artist, podcast, or non-music video playlist).
     public static func isActualUserPlaylist(_ pl: YTMPlaylist) -> Bool {
+        guard pl.kind == .playlist else { return false }
         let id = pl.id
-        if id == "pl_queue" || id == "pl_quickpicks" { return false }
-        let cleanId = id.hasPrefix("VL") ? String(id.dropFirst(2)) : id
-        if cleanId.hasPrefix("RD") || cleanId.hasPrefix("MPRE") || cleanId.hasPrefix("OLAK") { return false }
-        let sub = pl.subtitle.lowercased()
-        if sub.contains("podcast") || sub.contains("episode") || sub.contains("show") { return false }
-        let title = pl.title.lowercased()
-        if title.contains("podcast") || title.contains("episode") { return false }
-        return id.hasPrefix("PL") || id == "LM" || id == "LL" || id == "WL" || id.hasPrefix("VLPL") || id == "VLLM" || id.hasPrefix("VL") || id.hasPrefix("FL") || pl.kind == .playlist
+        let cleanId = normalizedPlaylistId(id)
+        if isNonPlaylistContainerId(cleanId) { return false }
+        let title = pl.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let isEpisodesForLater = title == "episodes for later" || title == "tập để xem sau"
+        let sub = pl.subtitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !isEpisodesForLater && (sub.contains("podcast") || (sub.contains("episode") && !sub.contains("auto playlist")) || sub.contains("show")) { return false }
+        if !isEpisodesForLater && (title.contains("podcast") || title.contains("episode")) { return false }
+        if isVideoPlaylist(title: pl.title, subtitle: pl.subtitle) { return false }
+        return cleanId.hasPrefix("PL") || cleanId == "LM" || cleanId == "LL" || cleanId == "WL" || cleanId == "SE" || cleanId.hasPrefix("FL") || id.hasPrefix("VL") || pl.kind == .playlist
     }
     
     /// Retrieves all stored library playlists for the specified user or current session.
@@ -57,8 +174,18 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
     
     /// Persists the user's library playlists fetched from the music provider.
     public func savePlaylists(_ playlists: [YTMPlaylist], for userEmail: String? = nil) {
-        let cleanPlaylists = playlists.filter { Self.isActualUserPlaylist($0) }
-        guard !cleanPlaylists.isEmpty else { return }
+        let rawClean = playlists.filter { Self.isActualUserPlaylist($0) }
+        guard !rawClean.isEmpty else { return }
+        
+        // Deduplicate normalized playlist IDs (e.g. LM vs VLLM, or repeated items)
+        var seenIds = Set<String>()
+        var cleanPlaylists: [YTMPlaylist] = []
+        for pl in rawClean {
+            let normId = pl.id.hasPrefix("VL") ? String(pl.id.dropFirst(2)) : pl.id
+            if seenIds.insert(normId).inserted {
+                cleanPlaylists.append(pl)
+            }
+        }
         queue.sync {
             let key = playlistsStorageKey(for: userEmail)
             
@@ -72,28 +199,12 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
             // Base on newly fetched cleanPlaylists, enriching with any existing tracks/counts
             var combined: [YTMPlaylist] = []
             for pl in cleanPlaylists {
-                var updated = pl
-                if let old = existing.first(where: { $0.id == pl.id }) {
-                    if updated.tracks.isEmpty && !old.tracks.isEmpty {
-                        updated.tracks = old.tracks
-                    }
-                    if updated.playbackListId == nil {
-                        updated.playbackListId = old.playbackListId
-                    }
-                    if updated.thumbnailURL == nil && old.thumbnailURL != nil {
-                        updated.thumbnailURL = old.thumbnailURL
-                    }
-                    if updated.trackCount == nil && old.trackCount != nil {
-                        updated.trackCount = old.trackCount
-                    }
-                    if updated.playCount == 0 && old.playCount > 0 {
-                        updated.playCount = old.playCount
-                    }
-                    if updated.lastPlayedDate == nil && old.lastPlayedDate != nil {
-                        updated.lastPlayedDate = old.lastPlayedDate
-                    }
+                let normPlId = Self.normalizedPlaylistId(pl.id)
+                if let old = existing.first(where: { Self.normalizedPlaylistId($0.id) == normPlId || $0.id == pl.id }) {
+                    combined.append(Self.mergedPlaylist(pl, with: old))
+                } else {
+                    combined.append(pl)
                 }
-                combined.append(updated)
             }
             
             if let data = try? JSONEncoder().encode(combined) {
@@ -107,18 +218,28 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
     
     /// Records an interaction or play of a playlist to keep recent activity and play counts accurate.
     public func recordPlaylistUsage(id: String, email: String? = nil) {
+        let normTarget = Self.normalizedPlaylistId(id)
+        guard !Self.isNonPlaylistContainerId(normTarget) else { return }
         queue.sync {
             let key = playlistsStorageKey(for: email)
             var existing: [YTMPlaylist] = []
+            var resolvedKey = key
             if let data = UserDefaults.standard.data(forKey: key),
                let items = try? JSONDecoder().decode([YTMPlaylist].self, from: data) {
                 existing = items
+            } else if let email = email, !email.isEmpty,
+                      let data = UserDefaults.standard.data(forKey: userPlaylistsBaseKey),
+                      let items = try? JSONDecoder().decode([YTMPlaylist].self, from: data) {
+                existing = items
+                resolvedKey = userPlaylistsBaseKey
             }
-            if let idx = existing.firstIndex(where: { $0.id == id }) {
+            if let idx = existing.firstIndex(where: {
+                Self.normalizedPlaylistId($0.id) == normTarget || $0.id == id
+            }) {
                 existing[idx].playCount += 1
                 existing[idx].lastPlayedDate = Date()
                 if let data = try? JSONEncoder().encode(existing) {
-                    UserDefaults.standard.set(data, forKey: key)
+                    UserDefaults.standard.set(data, forKey: resolvedKey)
                     if let email = email, !email.isEmpty {
                         UserDefaults.standard.set(data, forKey: userPlaylistsBaseKey)
                     }
@@ -128,10 +249,26 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
     }
     
     /// Sorts playlists by Recent Activity, Most Played, or Alphabetical.
+    /// Liked Music (LM / VLLM) is permanently pinned at index 0 as YouTube Music's foundational library playlist.
     public static func sortPlaylists(_ list: [YTMPlaylist], mode: LibrarySortMode) -> [YTMPlaylist] {
+        var likedMusic: YTMPlaylist?
+        var others: [YTMPlaylist] = []
+        for pl in list {
+            let normId = pl.id.hasPrefix("VL") ? String(pl.id.dropFirst(2)) : pl.id
+            let isLM = normId == "LM" || pl.id == "LM" || pl.id == "VLLM" || pl.title.lowercased() == "liked music" || pl.title.lowercased() == "bài hát đã thích"
+            if isLM {
+                if likedMusic == nil {
+                    likedMusic = pl
+                }
+            } else {
+                others.append(pl)
+            }
+        }
+        
+        let sortedOthers: [YTMPlaylist]
         switch mode {
         case .recentActivity:
-            return list.sorted { a, b in
+            sortedOthers = others.sorted { a, b in
                 if let dateA = a.lastPlayedDate, let dateB = b.lastPlayedDate {
                     if dateA != dateB { return dateA > dateB }
                 } else if a.lastPlayedDate != nil {
@@ -145,7 +282,7 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
                 return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
             }
         case .mostPlayed:
-            return list.sorted { a, b in
+            sortedOthers = others.sorted { a, b in
                 if a.playCount != b.playCount {
                     return a.playCount > b.playCount
                 }
@@ -159,10 +296,15 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
                 return a.title.localizedCaseInsensitiveCompare(b.title) == .orderedAscending
             }
         case .alphabetical:
-            return list.sorted {
+            sortedOthers = others.sorted {
                 $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
             }
         }
+        
+        if let lm = likedMusic {
+            return [lm] + sortedOthers
+        }
+        return sortedOthers
     }
     
     /// Retrieves stored playlists sorted according to the requested library sort mode.
@@ -171,17 +313,39 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
         return Self.sortPlaylists(list, mode: mode)
     }
     
-    /// Saves or updates a single playlist (e.g. after loading its songs).
+    /// Saves or updates a single playlist (e.g. after loading its songs) without dropping other stored playlists.
     public func savePlaylist(_ playlist: YTMPlaylist, for userEmail: String? = nil) {
-        savePlaylists([playlist], for: userEmail)
+        guard Self.isActualUserPlaylist(playlist) else { return }
+        let normId = Self.normalizedPlaylistId(playlist.id)
+        queue.sync {
+            let key = playlistsStorageKey(for: userEmail)
+            var existing: [YTMPlaylist] = []
+            if let data = UserDefaults.standard.data(forKey: key),
+               let items = try? JSONDecoder().decode([YTMPlaylist].self, from: data) {
+                existing = items.filter { Self.isActualUserPlaylist($0) }
+            }
+            if let idx = existing.firstIndex(where: {
+                Self.normalizedPlaylistId($0.id) == normId || $0.id == playlist.id
+            }) {
+                existing[idx] = Self.mergedPlaylist(playlist, with: existing[idx])
+            } else {
+                existing.append(playlist)
+            }
+            if let data = try? JSONEncoder().encode(existing) {
+                UserDefaults.standard.set(data, forKey: key)
+                if let email = userEmail, !email.isEmpty {
+                    UserDefaults.standard.set(data, forKey: userPlaylistsBaseKey)
+                }
+            }
+        }
     }
     
     /// Retrieves all cached tracks for a specific playlist.
     public func getStoredTracks(forPlaylist playlistId: String, email: String? = nil) -> [YTMPlaylistItem] {
-        let cleanId = playlistId.hasPrefix("VL") ? String(playlistId.dropFirst(2)) : playlistId
+        let cleanId = Self.normalizedPlaylistId(playlistId)
         var playlists = getStoredPlaylists(for: email)
         if let found = playlists.first(where: {
-            let c = $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id
+            let c = Self.normalizedPlaylistId($0.id)
             return c == cleanId || $0.id == playlistId
         }), !found.tracks.isEmpty {
             return found.tracks
@@ -189,7 +353,7 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
         if email != nil {
             playlists = getStoredPlaylists(for: nil)
             if let found = playlists.first(where: {
-                let c = $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id
+                let c = Self.normalizedPlaylistId($0.id)
                 return c == cleanId || $0.id == playlistId
             }), !found.tracks.isEmpty {
                 return found.tracks
@@ -199,30 +363,41 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
     }
     
     /// Saves loaded tracks directly into a specific playlist in the persistent store.
-    public func savePlaylistTracks(_ tracks: [YTMPlaylistItem], forPlaylist playlistId: String, email: String? = nil) {
+    /// Non-playlist containers (`.artist`, `.album`, `UC...`, `MPRE...`, `OLAK...`, `RD...`, etc.) are ignored so browsing them never pollutes the user's Library.
+    public func savePlaylistTracks(_ tracks: [YTMPlaylistItem], forPlaylist playlistId: String, email: String? = nil, kind: YTMPlaylistKind? = nil) {
         guard !tracks.isEmpty else { return }
+        if let kind = kind, kind != .playlist { return }
+        let cleanId = Self.normalizedPlaylistId(playlistId)
+        guard !Self.isNonPlaylistContainerId(cleanId) else { return }
+        
         queue.sync {
             let key = playlistsStorageKey(for: email)
             var existing: [YTMPlaylist] = []
             if let data = UserDefaults.standard.data(forKey: key),
                let items = try? JSONDecoder().decode([YTMPlaylist].self, from: data) {
-                existing = items
+                existing = items.filter { Self.isActualUserPlaylist($0) }
             }
-            let cleanId = playlistId.hasPrefix("VL") ? String(playlistId.dropFirst(2)) : playlistId
             if let idx = existing.firstIndex(where: {
-                let c = $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id
+                let c = Self.normalizedPlaylistId($0.id)
                 return c == cleanId || $0.id == playlistId
             }) {
                 existing[idx].tracks = tracks
                 existing[idx].trackCount = tracks.count
                 if let data = try? JSONEncoder().encode(existing) {
                     UserDefaults.standard.set(data, forKey: key)
+                    if let email = email, !email.isEmpty {
+                        UserDefaults.standard.set(data, forKey: userPlaylistsBaseKey)
+                    }
                 }
-            } else {
-                let newPl = YTMPlaylist(id: playlistId, title: "Playlist", subtitle: "Playlist", trackCount: tracks.count, tracks: tracks, browseId: "VL\(playlistId)", kind: .playlist)
+            } else if cleanId.hasPrefix("PL") || cleanId == "LM" || cleanId == "LL" || cleanId == "WL" || cleanId == "SE" || cleanId.hasPrefix("FL") {
+                let browse = playlistId.hasPrefix("VL") ? playlistId : "VL\(cleanId)"
+                let newPl = YTMPlaylist(id: cleanId, title: "Playlist", subtitle: "Playlist", trackCount: tracks.count, tracks: tracks, browseId: browse, kind: .playlist)
                 existing.append(newPl)
                 if let data = try? JSONEncoder().encode(existing) {
                     UserDefaults.standard.set(data, forKey: key)
+                    if let email = email, !email.isEmpty {
+                        UserDefaults.standard.set(data, forKey: userPlaylistsBaseKey)
+                    }
                 }
             }
         }

@@ -613,6 +613,7 @@ public final class NotchModel: ObservableObject {
     @Published public var glassTrackIndex: Int = 0
     @Published public var glassTrackCurrentSeconds: Int = 0
     @Published public var _simulatedGlassMusicPlaying: Bool = false
+    @Published public var preloadingPlaylistId: String? = nil
     
     public var currentGlassTrack: GlassTrack? {
         guard !glassTracks.isEmpty, glassTrackIndex >= 0, glassTrackIndex < glassTracks.count else {
@@ -681,7 +682,7 @@ public final class NotchModel: ObservableObject {
             return .prompt
         }
     }
-    private var glassMusicTimer: Timer? = nil
+    private var glassMusicSearchTask: Task<Void, Never>? = nil
     @Published public var hasPromptedMusicSignIn: Bool = false
     @Published public var targetedHoverGlassState: GlassIslandState? = nil
     
@@ -1301,6 +1302,9 @@ public final class NotchModel: ObservableObject {
                 return 176
             }
         case .prompt, .timer, .calendar, .music, .notes, .forms, .drops, .reply, .profile:
+            if glassIslandState == .music && media.isInlineSignInActive {
+                return 480
+            }
             return 460
         }
     }
@@ -1320,7 +1324,7 @@ public final class NotchModel: ObservableObject {
         case .calendar:
             return 308
         case .music:
-            return media.isInlineSignInActive ? 480 : 384
+            return media.isInlineSignInActive ? 560 : 384
         case .notes:
             return 284
         case .forms:
@@ -1449,12 +1453,11 @@ public final class NotchModel: ObservableObject {
             )
         }
         
-        if let matchCopy = formTracker.savedFormCopies.first(where: {
-            $0.formTitle.localizedCaseInsensitiveContains(q) || q.localizedCaseInsensitiveContains($0.formTitle)
-        }) {
+        if let matchCopy = formTracker.searchSavedFormCopies(query: q).first {
+            let subtitle = matchCopy.matchingSnippet(for: q) ?? matchCopy.previewSummary
             return PromptPeekInfo(
                 title: "Form Memory: \(matchCopy.formTitle)",
-                subtitle: "“\(matchCopy.previewSummary)”",
+                subtitle: "“\(subtitle)”",
                 icon: "doc.plaintext.fill",
                 actionType: "memory",
                 matchedRecordId: matchCopy.id
@@ -1609,7 +1612,7 @@ public final class NotchModel: ObservableObject {
     }
     
     public var formattedGlassTrackCurrentTime: String {
-        let sec = max(Int(media.currentTime), glassTrackCurrentSeconds)
+        let sec = max(0, glassTrackCurrentSeconds)
         let mins = sec / 60
         let secs = sec % 60
         return String(format: "%d:%02d", mins, secs)
@@ -2172,6 +2175,7 @@ public final class NotchModel: ObservableObject {
         self.isCommandBarPresented = false
         self.isSpotlightBarActive = false
         self.isHovered = false
+        self.media.isProfileSwitcherOpen = false
         if !isPomodoroSessionActive {
             self.isExpanded = false
         }
@@ -2464,9 +2468,18 @@ public final class NotchModel: ObservableObject {
         
         media.$isInlineSignInActive
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] active in
                 guard let self = self, self.glassIslandState == .music else { return }
                 MorphController.shared?.updatePanelGeometry(animate: true)
+                if active {
+                    NSApp.activate(ignoringOtherApps: true)
+                    MorphController.shared?.panel.ignoresMouseEvents = false
+                    MorphController.shared?.panel.makeKeyAndOrderFront(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        let wv = YouTubeMusicEngine.shared.effectiveAuthWebView
+                        MorphController.shared?.panel.makeFirstResponder(wv)
+                    }
+                }
             }
             .store(in: &cancellables)
         
@@ -2508,36 +2521,61 @@ public final class NotchModel: ObservableObject {
                 if !playing {
                     self?._simulatedGlassMusicPlaying = false
                 }
-                self?.syncGlassMusicTimerIfNeeded()
             }
             .store(in: &cancellables)
         
-        // Drive live YouTube Music catalog search from Glass Island music search bar
-        let trimmedGlassMusicSearch = $glassMusicSearchText
+        media.$userIntentionallyPaused
+            .sink { [weak self] paused in
+                if paused {
+                    self?._simulatedGlassMusicPlaying = false
+                }
+            }
+            .store(in: &cancellables)
+        
+        media.$currentTime
+            .sink { [weak self] t in
+                guard let self = self, !self.media.isUserScrubbing else { return }
+                self.glassTrackCurrentSeconds = max(0, Int(t))
+            }
+            .store(in: &cancellables)
+        
+        // Drive live YouTube Music catalog search and direct URL paste from Glass Island music search bar
+        $glassMusicSearchText
             .dropFirst()
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .removeDuplicates()
-        
-        trimmedGlassMusicSearch
             .sink { [weak self] trimmed in
                 guard let self = self else { return }
+                self.glassMusicSearchTask?.cancel()
+                self.glassMusicSearchTask = nil
                 if self.glassSelectedPlaylist != nil {
                     self.selectGlassPlaylist(nil)
                 }
+                let isDirectLink = MediaControllerModel.extractYouTubeVideoId(from: trimmed) != nil
+                    || MediaControllerModel.extractYouTubePlaylistId(from: trimmed) != nil
+                if isDirectLink {
+                    self.media.searchSuggestions = []
+                    if self.media.handleSmartSearchInput(trimmed) {
+                        if let sel = self.media.selectedPlaylist,
+                           MediaControllerModel.extractYouTubeVideoId(from: trimmed) == nil {
+                            self.glassSelectedPlaylist = sel
+                        }
+                    }
+                    return
+                }
                 if trimmed.count < 2 {
                     self.media.clearCatalogSearch()
-                } else {
-                    self.media.fetchSuggestions(for: trimmed)
+                    return
                 }
-            }
-            .store(in: &cancellables)
-        
-        trimmedGlassMusicSearch
-            .debounce(for: .milliseconds(350), scheduler: DispatchQueue.main)
-            .sink { [weak self] trimmed in
-                guard let self = self, trimmed.count >= 2 else { return }
-                guard self.media.activeCatalogQuery != trimmed else { return }
-                self.media.runCatalogSearch(trimmed)
+                self.media.fetchSuggestions(for: trimmed)
+                let debounceNanos: UInt64 = MorphEnvironment.isTestingEnvironment ? 100_000_000 : 350_000_000
+                self.glassMusicSearchTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: debounceNanos)
+                    guard !Task.isCancelled, let self = self else { return }
+                    let current = self.glassMusicSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard current == trimmed, self.media.activeCatalogQuery != trimmed else { return }
+                    self.media.runCatalogSearch(trimmed)
+                }
             }
             .store(in: &cancellables)
         
@@ -2666,6 +2704,10 @@ public final class NotchModel: ObservableObject {
                 if detected && self.isExpanded && (self.selectedTab == .home || self.activeContextFeature == nil) {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
                         self.activeContextFeature = .formTracker
+                    }
+                } else if !detected && self.isGlassIslandEnabled && self.glassIslandState == .forms && self.glassFormMode == .live && !self.isGlassIslandPinned {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        self.glassIslandState = .idle
                     }
                 }
             }
@@ -2929,6 +2971,7 @@ public final class NotchModel: ObservableObject {
         if state == .idle {
             self.isGlassIslandPinned = false
             self.glassPromptText = ""
+            self.media.isProfileSwitcherOpen = false
             if isGlassIslandEnabled {
                 self.isExpanded = false
                 self.isHovered = false
@@ -3136,32 +3179,35 @@ public final class NotchModel: ObservableObject {
     }
     
     public func syncGlassMusicTimerIfNeeded() {
-        glassMusicTimer?.invalidate()
-        glassMusicTimer = nil
-        if isGlassMusicPlaying {
-            let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self = self, self.isGlassMusicPlaying else { return }
-                    if self.media.currentTime > 0 {
-                        self.glassTrackCurrentSeconds = Int(self.media.currentTime)
-                    } else {
-                        self.glassTrackCurrentSeconds += 1
-                        let curDur = self.media.duration > 0 ? self.media.duration : 180.0
-                        if self.media.currentTime < curDur {
-                            self.media.currentTime = Double(self.glassTrackCurrentSeconds)
-                        }
-                    }
-                }
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            self.glassMusicTimer = timer
+        if !media.isUserScrubbing {
+            glassTrackCurrentSeconds = max(0, Int(media.currentTime))
         }
     }
-    
+
+    private var shouldDelegateGlassSkipToMedia: Bool {
+        if let sel = media.selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
+            return true
+        }
+        if !media.playlist.isEmpty {
+            return true
+        }
+        return media.isDirectEngineActive || media.isDirectEngineConnected || media.isBrowserConnected
+    }
+
     public func skipGlassMusic(_ delta: Int = 1) {
+        if shouldDelegateGlassSkipToMedia {
+            glassTrackCurrentSeconds = 0
+            if delta >= 0 {
+                media.nextTrack()
+            } else {
+                media.previousTrack()
+            }
+            return
+        }
         if !glassTracks.isEmpty {
             let safeIndex = (glassTrackIndex >= 0 && glassTrackIndex < glassTracks.count) ? glassTrackIndex : 0
-            glassTrackIndex = (safeIndex + delta + glassTracks.count) % glassTracks.count
+            let count = glassTracks.count
+            glassTrackIndex = ((safeIndex + delta) % count + count) % count
             if let track = currentGlassTrack {
                 let item = YTMPlaylistItem(
                     id: track.id.uuidString,
@@ -3187,24 +3233,36 @@ public final class NotchModel: ObservableObject {
         }
         glassTrackCurrentSeconds = 0
         media.currentTime = 0
-        syncGlassMusicTimerIfNeeded()
     }
-    
+
     public func prevGlassMusic() {
+        if shouldDelegateGlassSkipToMedia {
+            media.previousTrack()
+            return
+        }
         if glassTrackCurrentSeconds > 3 || media.currentTime > 3 {
-            seekGlassMusic(to: 0)
+            seekGlassMusic(toSeconds: 0)
         } else {
             skipGlassMusic(-1)
         }
     }
-    
+
+    public func setGlassMusicScrubbing(_ scrubbing: Bool) {
+        media.isUserScrubbing = scrubbing
+    }
+
     public func seekGlassMusic(to seconds: Int) {
-        let curDur = Double(media.duration > 0 ? Int(media.duration) : (currentGlassTrack?.duration ?? 180))
-        let fraction = curDur > 0 ? Double(seconds) / curDur : 0
-        media.seek(to: fraction)
-        media.currentTime = Double(seconds)
-        glassTrackCurrentSeconds = max(0, min(seconds, Int(curDur)))
-        syncGlassMusicTimerIfNeeded()
+        seekGlassMusic(toSeconds: Double(seconds))
+    }
+
+    public func seekGlassMusic(toSeconds seconds: Double) {
+        let dur = media.duration > 0 ? media.duration : Double(currentGlassTrack?.duration ?? 0)
+        let clamped = dur > 0 ? max(0, min(seconds, dur)) : max(0, seconds)
+        media.seek(toSeconds: clamped)
+        if media.duration <= 0 {
+            media.currentTime = clamped
+        }
+        glassTrackCurrentSeconds = max(0, Int(clamped))
     }
     
     public func setGlassMusicSubtab(_ subtab: GlassMusicSubtab) {
@@ -3284,8 +3342,14 @@ public final class NotchModel: ObservableObject {
             }
             return
         }
+        preloadingPlaylistId = playlist.id
         Task { @MainActor [weak self] in
             guard let self = self else { return }
+            defer {
+                if self.preloadingPlaylistId == playlist.id {
+                    self.preloadingPlaylistId = nil
+                }
+            }
             do {
                 let page = try await self.media.engine.loadTracks(for: playlist)
                 if !page.tracks.isEmpty {
@@ -3297,7 +3361,9 @@ public final class NotchModel: ObservableObject {
                     var updated = playlist
                     updated.tracks = page.tracks
                     updated.trackCount = page.tracks.count
-                    YTMUserOfflineStore.shared.savePlaylist(updated, for: email)
+                    if playlist.kind == .playlist {
+                        YTMUserOfflineStore.shared.savePlaylist(updated, for: email)
+                    }
                 }
             } catch {
                 // Silently ignore background prefetch errors
@@ -3361,7 +3427,7 @@ public final class NotchModel: ObservableObject {
                 media.selectPlaylist(pl)
             }
             media.playSongInSelectedPlaylist(track)
-        } else if let vid = track.videoId, !vid.isEmpty, !media.isOffline {
+        } else if !media.isOffline {
             media.startExactTrack(track, listId: nil)
         } else {
             media.playQueueTrack(track)
@@ -3369,32 +3435,46 @@ public final class NotchModel: ObservableObject {
         if !media.isOffline && media.isPlaying {
             _simulatedGlassMusicPlaying = true
         }
-        syncGlassMusicTimerIfNeeded()
     }
     
     public func playGlassSelectedPlaylistAll(shuffle: Bool = false) {
         guard let pl = glassSelectedPlaylist else { return }
         glassTrackCurrentSeconds = 0
         media.currentTime = 0
-        media.selectPlaylist(pl)
-        if shuffle {
-            media.toggleShuffle()
+        if media.selectedPlaylist?.id != pl.id {
+            media.selectPlaylist(pl)
         }
-        media.playEntireSelectedPlaylist()
+        if shuffle {
+            media.setShuffle(true)
+            let tracks = media.selectedPlaylist?.tracks ?? pl.tracks
+            if let randomTrack = tracks.randomElement() {
+                media.playSongInSelectedPlaylist(randomTrack)
+            } else {
+                media.playEntireSelectedPlaylist()
+            }
+        } else {
+            media.playEntireSelectedPlaylist()
+        }
         if !media.isOffline && media.isPlaying {
             _simulatedGlassMusicPlaying = true
         }
-        syncGlassMusicTimerIfNeeded()
     }
     
     public func submitGlassMusicSearch() {
+        glassMusicSearchTask?.cancel()
+        glassMusicSearchTask = nil
         let trimmed = glassMusicSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         glassSelectedPlaylist = nil
+        media.searchSuggestions = []
         guard !trimmed.isEmpty else {
             media.clearCatalogSearch()
             return
         }
         if media.handleSmartSearchInput(trimmed) {
+            if let sel = media.selectedPlaylist,
+               MediaControllerModel.extractYouTubeVideoId(from: trimmed) == nil {
+                glassSelectedPlaylist = sel
+            }
             return
         }
         media.runCatalogSearch(trimmed, allowSingleCharacter: true)
@@ -3724,7 +3804,7 @@ public final class NotchModel: ObservableObject {
         case .noAction(let message, let quickActions):
             // Fallback: If query was NOT an action or specific domain question,
             // check if the user is searching for a past saved form memory or receipt!
-            let isQuestion = q.contains("?") || lower.hasPrefix("what") || lower.hasPrefix("how") || lower.hasPrefix("who") || lower.hasPrefix("when") || lower.hasPrefix("where") || lower.hasPrefix("is ") || lower.hasPrefix("do ")
+            let isQuestion = q.contains("?") || lower.hasPrefix("what") || lower.hasPrefix("how") || lower.hasPrefix("who") || lower.hasPrefix("when") || lower.hasPrefix("where") || lower.hasPrefix("why") || lower.hasPrefix("is ") || lower.hasPrefix("do ") || lower.hasPrefix("can ") || lower.hasPrefix("does ")
             
             if !isQuestion {
                 let memories = supabase.searchMemories(query: q)
@@ -3737,9 +3817,7 @@ public final class NotchModel: ObservableObject {
                     return
                 }
                 
-                if let matchCopy = formTracker.savedFormCopies.first(where: {
-                    $0.formTitle.localizedCaseInsensitiveContains(q) || (q.count >= 4 && q.localizedCaseInsensitiveContains($0.formTitle))
-                }) {
+                if let matchCopy = formTracker.searchSavedFormCopies(query: q).first {
                     selectedFormCopyId = matchCopy.id
                     isFormCopyDetailOpen = true
                     glassFormMode = .copies

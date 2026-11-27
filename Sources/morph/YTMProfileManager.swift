@@ -92,11 +92,27 @@ public final class YTMProfileManager: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: kProfilesKey),
            let decoded = try? JSONDecoder().decode([YTMProfile].self, from: data),
            !decoded.isEmpty {
-            self.profiles = decoded
+            let valid = decoded.filter { !$0.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            // Strict single-account guarantee: Only keep the active logged-in profile.
+            // Do not retain or display unlogged-in or stale historical accounts.
+            if let savedIdStr = UserDefaults.standard.string(forKey: kActiveProfileKey),
+               let savedId = UUID(uuidString: savedIdStr),
+               let match = valid.first(where: { $0.id == savedId }) {
+                self.profiles = [match]
+                self.activeProfileId = match.id
+            } else if let first = valid.first {
+                self.profiles = [first]
+                self.activeProfileId = first.id
+            } else {
+                self.profiles = []
+                self.activeProfileId = nil
+            }
+            saveProfiles()
         } else {
             // No saved profile: initialize empty state with zero dummy profiles or hardcoded accounts
             self.profiles = []
             self.activeProfileId = nil
+            saveProfiles()
         }
         
         // Enrich any existing profile with accurate avatar for its specific email
@@ -129,26 +145,38 @@ public final class YTMProfileManager: ObservableObject {
     }
     
     public func saveProfiles() {
-        if let encoded = try? JSONEncoder().encode(profiles) {
-            UserDefaults.standard.set(encoded, forKey: kProfilesKey)
-        }
-        if let activeId = activeProfileId {
-            UserDefaults.standard.set(activeId.uuidString, forKey: kActiveProfileKey)
+        if profiles.isEmpty {
+            UserDefaults.standard.removeObject(forKey: kProfilesKey)
+            UserDefaults.standard.removeObject(forKey: kActiveProfileKey)
+        } else {
+            if let encoded = try? JSONEncoder().encode(profiles) {
+                UserDefaults.standard.set(encoded, forKey: kProfilesKey)
+            }
+            if let activeId = activeProfileId {
+                UserDefaults.standard.set(activeId.uuidString, forKey: kActiveProfileKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: kActiveProfileKey)
+            }
         }
     }
     
     /// Switches to the specified profile.
     public func switchProfile(to id: UUID) {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
-        profiles[index].lastUsedAt = Date()
-        self.activeProfileId = id
+        var target = profiles[index]
+        target.lastUsedAt = Date()
+        self.profiles = [target]
+        self.activeProfileId = target.id
         saveProfiles()
+        DispatchQueue.main.async { self.objectWillChange.send() }
     }
     
     /// Clears the active profile on user log out.
     public func clearActiveProfile() {
+        self.profiles = []
         self.activeProfileId = nil
-        UserDefaults.standard.removeObject(forKey: kActiveProfileKey)
+        saveProfiles()
+        DispatchQueue.main.async { self.objectWillChange.send() }
     }
     
     /// Completely clears all stored profiles upon user log out, guaranteeing clean single-account isolation.
@@ -170,27 +198,43 @@ public final class YTMProfileManager: ObservableObject {
         avatarURL: String? = nil,
         isChromeImported: Bool = false
     ) -> YTMProfile {
-        if let existing = profiles.first(where: { $0.email.lowercased() == email.lowercased() && !email.isEmpty }) {
-            switchProfile(to: existing.id)
-            return existing
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedEmail.isEmpty {
+            if let active = activeProfile { return active }
+            return YTMProfile(email: "", displayName: "Google User")
         }
         
-        let resolved = (avatarLocalPath != nil) ? (localPath: avatarLocalPath, url: avatarURL) : resolveAvatarForProfile(email: email)
+        let resolved = (avatarLocalPath != nil) ? (localPath: avatarLocalPath, url: avatarURL) : resolveAvatarForProfile(email: trimmedEmail)
+        
+        if let existing = profiles.first(where: { $0.email.lowercased() == trimmedEmail.lowercased() }) {
+            var updated = existing
+            updated.lastUsedAt = Date()
+            if let path = avatarLocalPath ?? resolved.localPath { updated.avatarLocalPath = path }
+            if let url = avatarURL ?? resolved.url { updated.avatarURL = url }
+            if !displayName.isEmpty { updated.displayName = displayName }
+            self.profiles = [updated]
+            self.activeProfileId = updated.id
+            saveProfiles()
+            DispatchQueue.main.async { self.objectWillChange.send() }
+            return updated
+        }
         
         let newProfile = YTMProfile(
             id: UUID(),
-            email: email,
-            displayName: displayName,
+            email: trimmedEmail,
+            displayName: displayName.isEmpty ? (trimmedEmail.components(separatedBy: "@").first ?? "Google User") : displayName,
             avatarLocalPath: resolved.localPath,
             avatarURL: resolved.url,
-            isDefault: profiles.isEmpty,
+            isDefault: true,
             createdAt: Date(),
             lastUsedAt: Date(),
             isChromeImported: isChromeImported
         )
-        profiles.append(newProfile)
+        // Strict single-account guarantee
+        self.profiles = [newProfile]
         self.activeProfileId = newProfile.id
         saveProfiles()
+        DispatchQueue.main.async { self.objectWillChange.send() }
         return newProfile
     }
     
@@ -201,6 +245,7 @@ public final class YTMProfileManager: ObservableObject {
             activeProfileId = profiles.first?.id
         }
         saveProfiles()
+        DispatchQueue.main.async { self.objectWillChange.send() }
     }
     
     /// Updates the currently active profile when a new email is detected from the web player.
@@ -210,10 +255,17 @@ public final class YTMProfileManager: ObservableObject {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedEmail.isEmpty else { return }
         
-        let avatarInfo = resolveAvatarForProfile(email: trimmedEmail)
+        let normalizedAvatarURL: String? = {
+            guard let raw = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+            return raw.hasPrefix("//") ? "https:\(raw)" : raw
+        }()
+        
+        let avatarInfo = trimmedEmail.contains("@") ? resolveAvatarForProfile(email: trimmedEmail) : (localPath: nil, url: nil)
         let effectiveAvatarPath = avatarInfo.localPath
-        let effectiveAvatarURL = avatarURL ?? avatarInfo.url
-        let effectiveName = displayName ?? (trimmedEmail.components(separatedBy: "@").first ?? "User")
+        let effectiveAvatarURL = normalizedAvatarURL ?? avatarInfo.url
+        let effectiveName = (displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? displayName!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : (trimmedEmail.components(separatedBy: "@").first ?? trimmedEmail)
         
         // Single Account Guarantee: Whatever account they sign into is the only one present
         var profile = YTMProfile(
@@ -225,10 +277,11 @@ public final class YTMProfileManager: ObservableObject {
             lastUsedAt: Date(),
             accountTier: accountTier
         )
-        if let existing = profiles.first(where: { $0.email.lowercased() == trimmedEmail.lowercased() }) {
+        if let existing = profiles.first(where: { $0.email.lowercased() == trimmedEmail.lowercased() }) ?? profiles.first(where: { !$0.email.contains("@") }) {
             profile.id = existing.id
             if effectiveAvatarPath == nil { profile.avatarLocalPath = existing.avatarLocalPath }
             if effectiveAvatarURL == nil { profile.avatarURL = existing.avatarURL }
+            if displayName == nil && !existing.displayName.isEmpty { profile.displayName = existing.displayName }
             if accountTier == .unknown && existing.accountTier != .unknown { profile.accountTier = existing.accountTier }
         }
         
@@ -236,6 +289,51 @@ public final class YTMProfileManager: ObservableObject {
         self.activeProfileId = profile.id
         saveProfiles()
         DispatchQueue.main.async { self.objectWillChange.send() }
+    }
+    
+    /// Updates or initializes the signed-in profile when displayName or avatarURL is detected before email arrives.
+    public func handleDetectedProfileMetadata(displayName: String?, avatarURL: String?, accountTier: YTMAccountTier = .unknown) {
+        let cleanName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanAvatar: String? = {
+            guard let raw = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+            return raw.hasPrefix("//") ? "https:\(raw)" : raw
+        }()
+        guard (cleanName?.isEmpty == false) || (cleanAvatar != nil) else { return }
+        
+        if let activeId = activeProfileId, let idx = profiles.firstIndex(where: { $0.id == activeId }) {
+            var changed = false
+            if let av = cleanAvatar, profiles[idx].avatarURL != av {
+                profiles[idx].avatarURL = av
+                changed = true
+            }
+            if let nm = cleanName, !nm.isEmpty, (profiles[idx].displayName.isEmpty || profiles[idx].displayName == "Google User" || profiles[idx].displayName == "Google Account") {
+                profiles[idx].displayName = nm
+                changed = true
+            }
+            if accountTier != .unknown && profiles[idx].accountTier != accountTier {
+                profiles[idx].accountTier = accountTier
+                changed = true
+            }
+            if changed {
+                saveProfiles()
+                DispatchQueue.main.async { self.objectWillChange.send() }
+            }
+        } else {
+            let fallbackName = (cleanName?.isEmpty == false) ? cleanName! : "Google Account"
+            let profile = YTMProfile(
+                email: "",
+                displayName: fallbackName,
+                avatarLocalPath: nil,
+                avatarURL: cleanAvatar,
+                isDefault: true,
+                lastUsedAt: Date(),
+                accountTier: accountTier
+            )
+            self.profiles = [profile]
+            self.activeProfileId = profile.id
+            saveProfiles()
+            DispatchQueue.main.async { self.objectWillChange.send() }
+        }
     }
     
     public func updateActiveProfileTier(_ tier: YTMAccountTier) {

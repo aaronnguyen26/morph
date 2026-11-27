@@ -70,7 +70,7 @@ public final class NotchPanel: NSPanel {
     }
     
     public override var canBecomeMain: Bool {
-        return false
+        return true
     }
     
     public var onKeyEquivalent: ((NSEvent) -> Bool)?

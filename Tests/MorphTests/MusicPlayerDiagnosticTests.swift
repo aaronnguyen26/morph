@@ -8,14 +8,28 @@ final class MusicPlayerDiagnosticTests: XCTestCase {
     override func setUp() {
         super.setUp()
         MainActor.assumeIsolated {
-            YouTubeMusicEngine.shared.innerTubeOverride = nil
+            let shared = YouTubeMusicEngine.shared
+            shared.innerTubeOverride = nil
+            shared.trackData = YTMTrackData()
+            shared.isSignedIn = false
+            shared.isWaitingForSignInCompletion = false
+            shared.userPlaylists = []
+            shared.quickPicks = YTMParser.defaultQuickPicks
+            shared.libraryError = nil
             YTMUserOfflineStore.shared.clear()
         }
     }
 
     override func tearDown() {
         MainActor.assumeIsolated {
-            YouTubeMusicEngine.shared.innerTubeOverride = nil
+            let shared = YouTubeMusicEngine.shared
+            shared.innerTubeOverride = nil
+            shared.trackData = YTMTrackData()
+            shared.isSignedIn = false
+            shared.isWaitingForSignInCompletion = false
+            shared.userPlaylists = []
+            shared.quickPicks = YTMParser.defaultQuickPicks
+            shared.libraryError = nil
             YTMUserOfflineStore.shared.clear()
         }
         super.tearDown()

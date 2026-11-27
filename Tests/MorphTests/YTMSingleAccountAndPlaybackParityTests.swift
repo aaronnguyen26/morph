@@ -1,4 +1,5 @@
 import XCTest
+import WebKit
 @testable import morph
 
 @MainActor
@@ -125,7 +126,8 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         
         XCTAssertTrue(model.media.isInlineSignInActive, "Clicking Sign In with Google must activate inline sign-in mode")
         XCTAssertFalse(YouTubeMusicEngine.shared.isPlayerWindowVisible, "Morph must NOT create or show any separate external window")
-        XCTAssertEqual(model.glassIslandHeight, 480, "Glass island height must dynamically expand to 480 pt to host Google Sign-In directly inside Morph UI")
+        XCTAssertEqual(model.glassIslandHeight, 560, "Glass island height must dynamically expand to 560 pt to host Google Sign-In with zero scrollbars")
+        XCTAssertEqual(model.glassIslandWidth, 480, "Glass island width must expand to 480 pt for comfortable form width")
     }
     
     func testCancelingInlineSignInReturnsToStandardHeightAndSinglePage() {
@@ -135,12 +137,14 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         
         model.media.openSignIn()
         XCTAssertTrue(model.media.isInlineSignInActive)
-        XCTAssertEqual(model.glassIslandHeight, 480)
+        XCTAssertEqual(model.glassIslandHeight, 560)
+        XCTAssertEqual(model.glassIslandWidth, 480)
         
         // User clicks cancel ('X') button on the inline nav bar
         model.media.isInlineSignInActive = false
         XCTAssertFalse(model.media.isInlineSignInActive)
         XCTAssertEqual(model.glassIslandHeight, 384, "Canceling inline sign-in must smoothly restore the panel height to 384 pt")
+        XCTAssertEqual(model.glassIslandWidth, 460, "Canceling inline sign-in must restore width to standard 460 pt")
     }
     
     func testSuccessfulSignInTransitionsFromInlineToAuthenticatedState() async {
@@ -158,5 +162,85 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         XCTAssertTrue(model.media.isSignedIn, "Media model must update to signed in")
         XCTAssertFalse(model.media.isInlineSignInActive, "Inline sign in flag must reset upon successful auth")
         XCTAssertEqual(model.glassIslandHeight, 384, "Island height returns to 384 pt for standard music player with tabs")
+    }
+    
+    // MARK: - 6. Google Sign-In Security Environment Isolation Tests
+    func testAuthWebViewPristineSecurityEnvironmentForGoogleLogin() {
+        let engine = YouTubeMusicEngine.shared
+        let authWV = engine.ensureAuthWebView()
+        
+        // 1. Must use persistent website data store to share session cookies with main player
+        XCTAssertEqual(authWV.configuration.websiteDataStore, WKWebsiteDataStore.default(), "Auth webview must share cookie store with player")
+        
+        // 2. Must NOT have any script message handlers or user scripts (guarantees window.webkit is undefined and prototypes are untampered)
+        XCTAssertTrue(authWV.configuration.userContentController.userScripts.isEmpty, "Auth webview must have ZERO injected user scripts to pass Google Botguard integrity checks")
+        
+        // 3. User agent must be authentic Safari without WebKit or embedded indicators
+        let ua = authWV.customUserAgent ?? ""
+        XCTAssertTrue(ua.contains("Safari/"), "Custom user agent must be standard Safari")
+        XCTAssertTrue(ua.contains("Version/"), "Must include Safari Version identifier")
+        XCTAssertFalse(ua.contains("; wv"), "Must never include embedded Android/webview markers")
+    }
+    
+    // MARK: - 7. Domain Guard Isolates Injected Scripts From accounts.google.com
+    func testDomainGuardsPreventScriptsFromRunningOnGoogleAccounts() {
+        let engine = YouTubeMusicEngine.shared
+        let stealth = engine.chromeStealthJavaScript
+        let observer = engine.injectedPlayerObserverJavaScript
+        
+        XCTAssertTrue(stealth.contains("endsWith('youtube.com')"), "Stealth script must be domain-guarded to only run on youtube.com")
+        XCTAssertTrue(observer.contains("endsWith('youtube.com')"), "Observer script must be domain-guarded to only run on youtube.com")
+    }
+    
+    // MARK: - 8. Interactivity, First Responder & Keyboard Routing
+    func testAuthWebViewAndContainerAppKitInteractivity() {
+        let engine = YouTubeMusicEngine.shared
+        let authWV = engine.ensureAuthWebView()
+        
+        // 1. MorphAuthWebView interactivity properties
+        XCTAssertTrue(authWV.acceptsFirstMouse(for: nil), "MorphAuthWebView must accept first mouse to avoid dropped clicks")
+        XCTAssertTrue(authWV.needsPanelToBecomeKey, "MorphAuthWebView must declare needsPanelToBecomeKey for NSPanel promotion")
+        XCTAssertTrue(authWV.acceptsFirstResponder, "MorphAuthWebView must accept first responder for typing")
+        
+        // 2. MorphInlineWebContainerView interactivity properties and hit-testing
+        let container = MorphInlineWebContainerView(frame: NSRect(x: 0, y: 0, width: 460, height: 500))
+        container.webView = authWV
+        authWV.frame = container.bounds
+        container.addSubview(authWV)
+        
+        XCTAssertTrue(container.acceptsFirstMouse(for: nil), "Container view must accept first mouse")
+        XCTAssertTrue(container.needsPanelToBecomeKey, "Container view must declare needsPanelToBecomeKey")
+        XCTAssertTrue(container.acceptsFirstResponder, "Container view must accept first responder")
+        
+        // Hit-test on container must route directly to webView or its subview
+        let hit = container.hitTest(NSPoint(x: 200, y: 200))
+        XCTAssertNotNil(hit, "Container hitTest must return the hit view")
+        XCTAssertTrue(hit === authWV || hit?.isDescendant(of: authWV) == true, "Hit test must route to webView or its WebKit subviews")
+    }
+    
+    func testKeyboardShortcutsBypassedDuringInlineSignIn() {
+        let model = NotchModel()
+        let shortcutMgr = ShortcutManager.shared
+        shortcutMgr.configure(model: model)
+        
+        // Turn on inline sign-in
+        model.media.isInlineSignInActive = true
+        
+        // M key (keyCode 46) - normally mute shortcut
+        let mEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "m", charactersIgnoringModifiers: "m", isARepeat: false, keyCode: 46)!
+        XCTAssertFalse(shortcutMgr.handleKeyEvent(mEvent), "Mute key shortcut must NOT be consumed during inline sign in, so user can type 'm'")
+        
+        // K key (keyCode 40) - normally play/pause
+        let kEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40)!
+        XCTAssertFalse(shortcutMgr.handleKeyEvent(kEvent), "Play/pause key shortcut must NOT be consumed during inline sign in, so user can type 'k'")
+        
+        // Return key (keyCode 36) - submits Google sign in form
+        let returnEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+        XCTAssertFalse(shortcutMgr.handleKeyEvent(returnEvent), "Return key must NOT be consumed, so Google sign in form can submit")
+        
+        // Escape key (keyCode 53) - cancels inline sign in
+        let escEvent = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 53)!
+        XCTAssertTrue(shortcutMgr.handleKeyEvent(escEvent), "Escape key must cancel inline sign in")
+        XCTAssertFalse(model.media.isInlineSignInActive, "Escape key must dismiss inline sign-in mode")
     }
 }

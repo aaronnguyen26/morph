@@ -31,27 +31,25 @@ public struct MorphAvatarView: View {
     
     @ViewBuilder
     private var avatarContent: some View {
-        if let img = image {
+        if let rawUrl = imageURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUrl.isEmpty,
+           let url = URL(string: rawUrl.hasPrefix("//") ? "https:\(rawUrl)" : rawUrl) {
+            CachedRemoteAvatarImage(url: url, size: size) {
+                if let img = image {
+                    Image(nsImage: img)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: size, height: size)
+                        .clipped()
+                } else {
+                    fallbackInitials
+                }
+            }
+        } else if let img = image {
             Image(nsImage: img)
                 .resizable()
                 .scaledToFill()
                 .frame(width: size, height: size)
                 .clipped()
-        } else if let urlStr = imageURL, let url = URL(string: urlStr) {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let loaded):
-                    loaded
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: size, height: size)
-                        .clipped()
-                default:
-                    fallbackInitials
-                }
-            }
-            .frame(width: size, height: size)
-            .clipped()
         } else {
             fallbackInitials
         }
@@ -78,5 +76,58 @@ public struct MorphAvatarView: View {
             }
         }
         .frame(width: size, height: size)
+    }
+}
+
+/// In-memory cached remote avatar loader so Google / YouTube profile pictures render reliably without flickering.
+private final class MorphAvatarImageCache: @unchecked Sendable {
+    static let shared = MorphAvatarImageCache()
+    private let cache = NSCache<NSString, NSImage>()
+    
+    func image(for url: URL) -> NSImage? {
+        cache.object(forKey: url.absoluteString as NSString)
+    }
+    
+    func setImage(_ img: NSImage, for url: URL) {
+        cache.setObject(img, forKey: url.absoluteString as NSString)
+    }
+}
+
+private struct CachedRemoteAvatarImage<Placeholder: View>: View {
+    let url: URL
+    let size: CGFloat
+    @ViewBuilder let placeholder: () -> Placeholder
+    
+    @State private var loadedImage: NSImage? = nil
+    
+    var body: some View {
+        Group {
+            if let img = loadedImage ?? MorphAvatarImageCache.shared.image(for: url) {
+                Image(nsImage: img)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipped()
+            } else {
+                placeholder()
+            }
+        }
+        .frame(width: size, height: size)
+        .clipped()
+        .task(id: url) {
+            if let cached = MorphAvatarImageCache.shared.image(for: url) {
+                loadedImage = cached
+                return
+            }
+            loadedImage = nil
+            var request = URLRequest(url: url, timeoutInterval: 10)
+            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", forHTTPHeaderField: "User-Agent")
+            if let (data, resp) = try? await URLSession.shared.data(for: request),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let img = NSImage(data: data) {
+                MorphAvatarImageCache.shared.setImage(img, for: url)
+                loadedImage = img
+            }
+        }
     }
 }

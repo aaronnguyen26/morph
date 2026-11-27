@@ -11,7 +11,7 @@ public final class MorphController: NSObject {
     public private(set) var hostingView: PassthroughHostingView<MorphIslandView>!
     public private(set) var collapseWorkItem: DispatchWorkItem?
     public private(set) var hoverIntentWorkItem: DispatchWorkItem?
-    public var hoverDwellDelay: TimeInterval = MorphEnvironment.isTestingEnvironment ? 0.0 : 0.32
+    public var hoverDwellDelay: TimeInterval = MorphEnvironment.isTestingEnvironment ? 0.0 : 0.08
     public private(set) var dwellEntryLocation: NSPoint?
     public private(set) var dwellStartTime: TimeInterval = 0
     private var shrinkWorkItem: DispatchWorkItem?
@@ -101,7 +101,7 @@ public final class MorphController: NSObject {
         }
         self.hostingView.isExpanded = { [weak self] in
             guard let self = self else { return false }
-            return self.model.isExpanded || self.model.isSpotlightBarActive || self.model.isCompactActive || self.hasActiveGlassIdlePill || self.model.isEditingTimerInPill || self.model.isTimerPopupActive || self.model.islandState != .resting || (self.model.isGlassIslandEnabled && self.model.glassIslandState != .idle)
+            return self.model.isExpanded || self.model.isHovered || self.model.isSpotlightBarActive || self.model.isCompactActive || self.hasActiveGlassIdlePill || self.model.isEditingTimerInPill || self.model.isTimerPopupActive || self.model.islandState != .resting || (self.model.isGlassIslandEnabled && self.model.glassIslandState != .idle)
         }
         
         self.hostingView.isDraggingActive = { [weak self] in
@@ -114,10 +114,10 @@ public final class MorphController: NSObject {
             let w = self.model.currentWidth
             let h = self.model.currentHeight
             let bounds = self.hostingView.bounds
-            let originX = max(0, (bounds.width - w) / 2)
-            let originY = max(0, bounds.height - h)
-            let width = min(bounds.width, max(w, bounds.width))
-            let height = min(bounds.height, max(h, bounds.height))
+            let width = min(bounds.width, w)
+            let height = min(bounds.height, h)
+            let originX = max(0, (bounds.width - width) / 2)
+            let originY = max(0, bounds.height - height)
             return NSRect(
                 x: originX,
                 y: originY,
@@ -696,7 +696,7 @@ public final class MorphController: NSObject {
                 // in their underlying workspace — suppress hover expansion, but keep compact
                 // active pills (such as Form Autofill) immediately clickable!
                 let timeSinceInteraction = max(now - lastUnderlyingInteractionTimestamp, now - lastClickTimestamp)
-                if timeSinceInteraction < 0.45 {
+                if timeSinceInteraction < 0.15 {
                     hoverIntentWorkItem?.cancel()
                     hoverIntentWorkItem = nil
                     dwellEntryLocation = mouseLoc
@@ -710,8 +710,8 @@ public final class MorphController: NSObject {
                 }
                 
                 // Point 2: Differentiate Pass-By Motion from Intentional Opening:
-                // If velocity > 35 pt/s, cursor is traveling/scrolling across the screen (pass-by)
-                if velocity > 35 {
+                // If velocity > 180 pt/s, cursor is sweeping rapidly across the screen (pass-by)
+                if velocity > 180 {
                     hoverIntentWorkItem?.cancel()
                     hoverIntentWorkItem = nil
                     dwellEntryLocation = mouseLoc
@@ -727,7 +727,7 @@ public final class MorphController: NSObject {
                 // Check displacement from entry point
                 if let entry = dwellEntryLocation {
                     let displacement = hypot(mouseLoc.x - entry.x, mouseLoc.y - entry.y)
-                    if displacement > 8 {
+                    if displacement > 24 {
                         // Cursor moved across the notch area (pass-by sweep/scroll)
                         hoverIntentWorkItem?.cancel()
                         hoverIntentWorkItem = nil
@@ -916,6 +916,9 @@ public final class MorphController: NSObject {
     
     public var shouldIgnoreMouseEvents: Bool {
         if model.dropShelf.isDraggingOverNotch || isFileDragActive() {
+            return false
+        }
+        if model.media.isInlineSignInActive {
             return false
         }
         if model.isGlassIslandEnabled && model.glassIslandState != .idle {

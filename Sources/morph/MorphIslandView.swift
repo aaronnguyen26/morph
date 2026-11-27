@@ -32,13 +32,16 @@ public struct MorphIslandView: View {
     @FocusState private var isSpotlightFocused: Bool
     @FocusState private var isPillEditFocused: Bool
     @FocusState private var isGlassMusicSearchFocused: Bool
+    @FocusState private var isPlaylistFilterFocused: Bool
     @FocusState private var isGlassPromptFocused: Bool
     @State private var isAddingAdaptiveProfileEntry: Bool = false
+    @State private var glassScrubSeconds: Double? = nil
     @State private var expandedPlaylistId: String? = nil
     @State private var showAllPlaylists: Bool = false
     @State private var playlistFilterText: String = ""
     @State private var newAdaptiveQuestionText: String = ""
     @State private var newAdaptiveAnswerText: String = ""
+    @State private var copiesSearchQuery: String = ""
     @Namespace private var navTabNamespace
     
     public init(model: NotchModel, onMouseEnter: @escaping () -> Void = {}, onMouseExit: @escaping () -> Void = {}) {
@@ -291,8 +294,9 @@ public struct MorphIslandView: View {
     }
     
     private var glassExpandedBackgroundSurface: some View {
-        baseNotchShape
-            .fill(Color(red: 26/255, green: 22/255, blue: 58/255).opacity(0.34))
+        let isUnauthenticatedMusic = (model.glassIslandState == .music && !model.media.isSignedIn)
+        return baseNotchShape
+            .fill(isUnauthenticatedMusic ? Color(white: 0.07).opacity(0.85) : Color(red: 26/255, green: 22/255, blue: 58/255).opacity(0.34))
             .background(baseNotchShape.fill(.ultraThinMaterial))
             .overlay(
                 LinearGradient(
@@ -324,7 +328,7 @@ public struct MorphIslandView: View {
                         lineWidth: 1.2
                     )
             )
-            .shadow(color: Color(hex: model.glassIslandTintHex).opacity(0.35), radius: 18, x: 0, y: 8)
+            .shadow(color: isUnauthenticatedMusic ? Color.black.opacity(0.55) : Color(hex: model.glassIslandTintHex).opacity(0.35), radius: 18, x: 0, y: 8)
             .shadow(color: Color.black.opacity(0.40), radius: 12, x: 0, y: 4)
     }
     
@@ -1644,12 +1648,22 @@ public struct MorphIslandView: View {
             ? (isErrorToast ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
             : "list.bullet.clipboard.fill"
         let formsGreen = Color(hex: model.featureTintColorHex(.forms))
+        let isAutofillReady = miniActionIsAutofill
+        let actionLabelText: String = {
+            if isAutofillReady { return "Autofill" }
+            if let session = model.formTracker.activeSession {
+                let answered = session.fields.filter { $0.isActionableQuestion && $0.isAnswered }.count
+                let total = session.totalQuestions
+                if answered > 0 && total > 0 { return "\(answered)/\(total)" }
+            }
+            return "Active"
+        }()
         
         return HStack(spacing: 7) {
             HStack(spacing: 7) {
                 Image(systemName: iconName)
                     .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundColor(isErrorToast ? Color.white.opacity(0.92) : formsGreen)
+                    .foregroundColor(Color.white.opacity(0.92))
                 
                 Text(miniFormStatusText)
                     .font(.system(size: 11, weight: .medium, design: .rounded))
@@ -1671,7 +1685,7 @@ public struct MorphIslandView: View {
             
             Button(action: {
                 MorphHaptics.levelChange()
-                if miniActionIsAutofill {
+                if isAutofillReady {
                     _ = model.formTracker.autofillActiveForm()
                 } else {
                     withAnimation(MorphUniversalAnimation.stateExpansion) {
@@ -1679,18 +1693,18 @@ public struct MorphIslandView: View {
                     }
                 }
             }) {
-                Text(miniActionLabel)
+                Text(actionLabelText)
                     .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundColor(miniActionIsAutofill ? Color(hex: "#08080a") : .white)
+                    .foregroundColor(isAutofillReady ? Color(hex: "#08080a") : .white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
                         Capsule()
-                            .fill(miniActionIsAutofill ? formsGreen : Color.white.opacity(0.14))
+                            .fill(isAutofillReady ? formsGreen : Color.white.opacity(0.14))
                     )
                     .overlay(
                         Capsule()
-                            .stroke(miniActionIsAutofill ? formsGreen.opacity(0.65) : Color.white.opacity(0.28), lineWidth: 0.7)
+                            .stroke(isAutofillReady ? formsGreen.opacity(0.65) : Color.white.opacity(0.28), lineWidth: 0.7)
                     )
             }
             .buttonStyle(.plain)
@@ -2289,12 +2303,15 @@ public struct MorphIslandView: View {
                                     
                                     switch rightDisplay {
                                     case .userInput(let liveVal):
-                                        Text(liveVal)
-                                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                            .foregroundColor(.white)
-                                            .lineLimit(1)
-                                            .truncationMode(isFocusedRow && liveVal.count > 26 ? .head : .tail)
-                                            .multilineTextAlignment(.trailing)
+                                        TextField("—", text: Binding(
+                                            get: { liveVal },
+                                            set: { model.formTracker.updateField(id: field.id, value: $0) }
+                                        ))
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.trailing)
+                                        .frame(minWidth: 70)
                                     case .autofillSuggestion(let savedVal):
                                         HStack(spacing: 3.5) {
                                             Image(systemName: "sparkles")
@@ -2316,9 +2333,15 @@ public struct MorphIslandView: View {
                                                 .stroke(formsGreen.opacity(0.32), lineWidth: 0.6)
                                         )
                                     case .empty:
-                                        Text("—")
-                                            .font(.system(size: 12, weight: .regular))
-                                            .foregroundColor(Color.white.opacity(0.35))
+                                        TextField("—", text: Binding(
+                                            get: { field.value },
+                                            set: { model.formTracker.updateField(id: field.id, value: $0) }
+                                        ))
+                                        .textFieldStyle(.plain)
+                                        .font(.system(size: 12, weight: .regular, design: .rounded))
+                                        .foregroundColor(.white)
+                                        .multilineTextAlignment(.trailing)
+                                        .frame(minWidth: 70)
                                     }
                                 }
                                 .padding(.horizontal, 12)
@@ -2329,7 +2352,7 @@ public struct MorphIslandView: View {
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(isFocusedRow ? formsGreen.opacity(0.42) : Color.white.opacity(0.06), lineWidth: isFocusedRow ? 0.8 : 0.5)
+                                        .stroke(isFocusedRow ? Color.white.opacity(0.28) : Color.white.opacity(0.06), lineWidth: isFocusedRow ? 0.8 : 0.5)
                                 )
                                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                                 .id(field.id)
@@ -2437,20 +2460,21 @@ public struct MorphIslandView: View {
                     
                     ScrollView(.vertical, showsIndicators: false) {
                         LazyVStack(spacing: 5) {
-                            ForEach(Array(copy.answers.sorted(by: { $0.key < $1.key }).enumerated()), id: \.offset) { idx, pair in
-                                HStack(spacing: 8) {
-                                    Text("\(idx + 1). \(pair.key)")
+                            ForEach(Array(copy.orderedAnswerPairs.enumerated()), id: \.offset) { idx, pair in
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("\(idx + 1). \(pair.question)")
                                         .font(.system(size: 11.5, weight: .medium, design: .rounded))
                                         .foregroundColor(Color.white.opacity(0.65))
-                                        .lineLimit(1)
+                                        .lineLimit(2)
                                         .frame(maxWidth: 160, alignment: .leading)
                                     
                                     Spacer(minLength: 4)
                                     
-                                    Text(pair.value.isEmpty ? "—" : pair.value)
+                                    Text(pair.answer.isEmpty ? "—" : pair.answer)
                                         .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                        .foregroundColor(pair.value.isEmpty ? Color.white.opacity(0.35) : .white)
-                                        .lineLimit(1)
+                                        .foregroundColor(pair.answer.isEmpty ? Color.white.opacity(0.35) : .white)
+                                        .lineLimit(3)
+                                        .multilineTextAlignment(.trailing)
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
@@ -2463,83 +2487,136 @@ public struct MorphIslandView: View {
                     }
                 }
             } else {
-                // List of Saved Copies
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 5) {
-                        if model.formTracker.savedFormCopies.isEmpty {
-                            VStack(spacing: 6) {
-                                Image(systemName: "folder.badge.questionmark")
-                                    .font(.system(size: 24))
-                                    .foregroundColor(Color.white.opacity(0.3))
-                                    .padding(.top, 30)
-                                Text("No saved copies yet")
-                                    .font(.system(size: 12, weight: .medium, design: .rounded))
-                                    .foregroundColor(Color.white.opacity(0.6))
-                                Text("Saving a form archives your answers here and teaches your Adaptive Profile.")
-                                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                                    .foregroundColor(Color.white.opacity(0.4))
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 24)
-                            }
-                        } else {
-                            ForEach(model.formTracker.savedFormCopies) { copy in
-                                HStack(spacing: 8) {
-                                    Button(action: {
-                                        MorphHaptics.levelChange()
-                                        model.selectedFormCopyId = copy.id
-                                        model.isFormCopyDetailOpen = true
-                                    }) {
-                                        HStack(spacing: 8) {
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(copy.formTitle)
-                                                    .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                                                    .foregroundColor(.white)
-                                                    .lineLimit(1)
-                                                
-                                                Text(copy.previewSummary)
-                                                    .font(.system(size: 11, weight: .regular, design: .rounded))
-                                                    .foregroundColor(Color.white.opacity(0.60))
-                                                    .lineLimit(1)
-                                            }
-                                            
-                                            Spacer(minLength: 4)
-                                            
-                                            Text(relativeTimeString(for: copy.savedAt))
-                                                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                                .foregroundColor(Color.white.opacity(0.45))
-                                        }
-                                        .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    
-                                    Button(action: {
-                                        MorphHaptics.levelChange()
-                                        if model.selectedFormCopyId == copy.id {
-                                            model.isFormCopyDetailOpen = false
-                                            model.selectedFormCopyId = nil
-                                        }
-                                        model.formTracker.deleteSavedFormCopy(id: copy.id)
-                                    }) {
-                                        Image(systemName: "trash")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                            .foregroundColor(Color.white.opacity(0.55))
-                                            .frame(width: 24, height: 24)
-                                            .background(Color.white.opacity(0.08))
-                                            .clipShape(Circle())
-                                    }
-                                    .buttonStyle(.plain)
-                                    .help("Delete saved copy")
+                // List of Saved Copies with Search Bar
+                VStack(spacing: 6) {
+                    if !model.formTracker.savedFormCopies.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(Color.white.opacity(0.5))
+                            
+                            TextField("Search forms, questions, or answers...", text: $copiesSearchQuery)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundColor(.white)
+                            
+                            if !copiesSearchQuery.isEmpty {
+                                Button(action: {
+                                    copiesSearchQuery = ""
+                                }) {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Color.white.opacity(0.45))
                                 }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .fill(Color.white.opacity(0.08))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                                .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
-                                        )
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.white.opacity(0.14), lineWidth: 0.5)
                                 )
+                        )
+                    }
+                    
+                    let filteredCopies = model.formTracker.searchSavedFormCopies(query: copiesSearchQuery)
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 5) {
+                            if model.formTracker.savedFormCopies.isEmpty {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "folder.badge.questionmark")
+                                        .font(.system(size: 24))
+                                        .foregroundColor(Color.white.opacity(0.3))
+                                        .padding(.top, 30)
+                                    Text("No saved copies yet")
+                                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                                        .foregroundColor(Color.white.opacity(0.6))
+                                    Text("Saving a form archives your answers here and teaches your Adaptive Profile.")
+                                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                                        .foregroundColor(Color.white.opacity(0.4))
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                }
+                            } else if filteredCopies.isEmpty {
+                                VStack(spacing: 6) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 20))
+                                        .foregroundColor(Color.white.opacity(0.3))
+                                        .padding(.top, 24)
+                                    Text("No matching saved forms")
+                                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                                        .foregroundColor(Color.white.opacity(0.6))
+                                    Text("Try a different form title, question, or answer.")
+                                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                                        .foregroundColor(Color.white.opacity(0.4))
+                                        .multilineTextAlignment(.center)
+                                        .padding(.horizontal, 24)
+                                }
+                            } else {
+                                ForEach(filteredCopies) { copy in
+                                    let subtitle = (!copiesSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? copy.matchingSnippet(for: copiesSearchQuery) : nil) ?? copy.previewSummary
+                                    HStack(spacing: 8) {
+                                        Button(action: {
+                                            MorphHaptics.levelChange()
+                                            model.selectedFormCopyId = copy.id
+                                            model.isFormCopyDetailOpen = true
+                                        }) {
+                                            HStack(spacing: 8) {
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(copy.formTitle)
+                                                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                                        .foregroundColor(.white)
+                                                        .lineLimit(1)
+                                                    
+                                                    Text(subtitle)
+                                                        .font(.system(size: 11, weight: .regular, design: .rounded))
+                                                        .foregroundColor(Color.white.opacity(0.60))
+                                                        .lineLimit(1)
+                                                }
+                                                
+                                                Spacer(minLength: 4)
+                                                
+                                                Text(relativeTimeString(for: copy.savedAt))
+                                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                                    .foregroundColor(Color.white.opacity(0.45))
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        
+                                        Button(action: {
+                                            MorphHaptics.levelChange()
+                                            if model.selectedFormCopyId == copy.id {
+                                                model.isFormCopyDetailOpen = false
+                                                model.selectedFormCopyId = nil
+                                            }
+                                            model.formTracker.deleteSavedFormCopy(id: copy.id)
+                                        }) {
+                                            Image(systemName: "trash")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                                .foregroundColor(Color.white.opacity(0.55))
+                                                .frame(width: 24, height: 24)
+                                                .background(Color.white.opacity(0.08))
+                                                .clipShape(Circle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help("Delete saved copy")
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                            .fill(Color.white.opacity(0.08))
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                                    .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
+                                            )
+                                    )
+                                }
                             }
                         }
                     }
@@ -4242,7 +4319,9 @@ public struct MorphIslandView: View {
     // MARK: - Music Panel View (460 x 384 pt / 480 pt during inline sign-in)
     private var glassMusicView: some View {
         ZStack(alignment: .topTrailing) {
-            if model.media.isSignedIn {
+            if model.media.isInlineSignInActive {
+                glassMusicInlineSignInView
+            } else if model.media.isSignedIn {
                 VStack(spacing: 8) {
                     glassMusicHeaderView
                     
@@ -4267,14 +4346,10 @@ public struct MorphIslandView: View {
                 .padding(.bottom, 6)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                if model.media.isInlineSignInActive {
-                    glassMusicInlineSignInView
-                } else {
-                    glassMusicSignInView
-                }
+                glassMusicSignInView
             }
             
-            if model.media.isProfileSwitcherOpen && model.media.isSignedIn {
+            if model.media.isProfileSwitcherOpen && model.media.isSignedIn && !model.media.isInlineSignInActive {
                 // Background dismissal surface
                 Color.black.opacity(0.01)
                     .contentShape(Rectangle())
@@ -4337,10 +4412,16 @@ public struct MorphIslandView: View {
                     image: model.media.activeProfile?.avatarImage,
                     imageURL: model.media.activeProfile?.avatarURL,
                     initials: model.media.activeProfile?.displayName.isEmpty == false ? model.media.activeProfile!.displayName : (model.media.userEmail ?? "U"),
-                    size: 22
+                    size: 24
                 )
                 .clipShape(Circle())
-                .shadow(color: Color.black.opacity(0.35), radius: 2.5, y: 1)
+                .overlay(
+                    Circle()
+                        .stroke(Color.white.opacity(0.28), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(0.25), radius: 2, y: 1)
+                .frame(width: 30, height: 30)
+                .contentShape(Circle())
             } else {
                 HStack(spacing: 4) {
                     Image(systemName: "person.crop.circle.badge.plus")
@@ -4356,10 +4437,11 @@ public struct MorphIslandView: View {
                         .fill(Color.white.opacity(0.12))
                         .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
                 )
+                .frame(height: 30)
+                .contentShape(Capsule())
             }
         }
         .buttonStyle(.plain)
-        .frame(height: 30)
         .help(model.media.isSignedIn ? (model.media.activeProfile?.email.isEmpty == false ? "YouTube Music: \(model.media.activeProfile!.displayName) (\(model.media.activeProfile!.email))" : "YouTube Music Profile") : "Sign In to YouTube Music")
     }
     
@@ -4402,11 +4484,10 @@ public struct MorphIslandView: View {
                 model.media.syncSessionFromBrowser()
             }
         }) {
-            HStack(spacing: 7) {
-                Circle()
-                    .fill(Color(hex: "#ff7ab8"))
-                    .frame(width: 8, height: 8)
-                    .shadow(color: Color(hex: "#ff7ab8"), radius: 4)
+            HStack(spacing: 6) {
+                Image(systemName: "music.note")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.85))
                 
                 Text(model.media.sourceName.isEmpty ? "YouTube Music" : model.media.sourceName)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -4448,28 +4529,141 @@ public struct MorphIslandView: View {
                         
                         Spacer()
                         
-                        GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 16, barColor: Color(hex: "#ff7ab8"))
+                        // Like, Dislike, Mute & Equalizer strip
+                        HStack(spacing: 6) {
+                            Button(action: {
+                                MorphHaptics.levelChange()
+                                model.media.toggleLike()
+                            }) {
+                                Image(systemName: model.media.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(model.media.isLiked ? Color(hex: "#ff7ab8") : Color.white.opacity(0.70))
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        Circle()
+                                            .fill(model.media.isLiked ? Color(hex: "#ff7ab8").opacity(0.18) : Color.white.opacity(0.08))
+                                            .overlay(Circle().stroke(Color.white.opacity(model.media.isLiked ? 0.40 : 0.18), lineWidth: 0.7))
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(model.media.isLiked ? "Unlike" : "Like")
+                            
+                            Button(action: {
+                                MorphHaptics.levelChange()
+                                model.media.toggleDislike()
+                            }) {
+                                Image(systemName: model.media.isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(model.media.isDisliked ? Color(hex: "#ff7ab8") : Color.white.opacity(0.65))
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        Circle()
+                                            .fill(model.media.isDisliked ? Color.white.opacity(0.16) : Color.white.opacity(0.08))
+                                            .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Dislike")
+                            
+                            Button(action: {
+                                MorphHaptics.levelChange()
+                                model.media.toggleMute()
+                            }) {
+                                Image(systemName: model.media.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(model.media.isMuted ? Color(hex: "#ff7ab8") : Color.white.opacity(0.70))
+                                    .frame(width: 26, height: 26)
+                                    .background(
+                                        Circle()
+                                            .fill(Color.white.opacity(0.08))
+                                            .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
+                                    )
+                                    .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .help(model.media.isMuted ? "Unmute" : "Mute")
+                            
+                            GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 16, barColor: Color(hex: "#ff7ab8"))
+                        }
                     }
                     
+                    let totalDur = max(0.0, model.media.duration > 0 ? model.media.duration : Double(model.currentGlassTrack?.duration ?? 0))
+                    let liveSec = model.media.currentTime > 0 || model.media.duration > 0
+                        ? max(0.0, model.media.currentTime)
+                        : Double(max(0, model.glassTrackCurrentSeconds))
+                    let displaySec = glassScrubSeconds ?? liveSec
+                    let clampedProgress = totalDur > 0 ? min(1.0, max(0.0, displaySec / totalDur)) : 0.0
+                    let formattedCurrent: String = {
+                        let s = Int(displaySec.rounded(.down))
+                        return String(format: "%d:%02d", max(0, s) / 60, max(0, s) % 60)
+                    }()
+                    
                     HStack(spacing: 8) {
-                        Text(model.formattedGlassTrackCurrentTime)
+                        Text(formattedCurrent)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color.white.opacity(0.65))
+                            .foregroundColor(Color.white.opacity(0.75))
+                            .frame(minWidth: 34, alignment: .leading)
                         
-                        let currentSec = max(model.media.currentTime, Double(model.glassTrackCurrentSeconds))
-                        let totalDur = max(1, model.media.duration > 0 ? model.media.duration : Double(model.currentGlassTrack?.duration ?? 180))
-                        Slider(
-                            value: Binding(
-                                get: { min(currentSec, totalDur) },
-                                set: { model.seekGlassMusic(to: Int($0)) }
-                            ),
-                            in: 0...totalDur
-                        )
-                        .accentColor(.white)
+                        GeometryReader { geo in
+                            let safeWidth = max(1.0, geo.size.width)
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.white.opacity(0.14))
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                                    .frame(height: glassScrubSeconds != nil ? 7 : 5)
+                                
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [Color.white, Color(hex: "#ff7ab8").opacity(0.90)],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: max(0, safeWidth * CGFloat(clampedProgress)), height: glassScrubSeconds != nil ? 7 : 5)
+                                
+                                if totalDur > 0 {
+                                    Circle()
+                                        .fill(Color.white)
+                                        .frame(width: glassScrubSeconds != nil ? 12 : 9, height: glassScrubSeconds != nil ? 12 : 9)
+                                        .shadow(color: Color(hex: "#ff7ab8").opacity(0.55), radius: 3)
+                                        .offset(x: max(0, min(safeWidth - 10, safeWidth * CGFloat(clampedProgress) - 5)))
+                                }
+                            }
+                            .frame(height: 18)
+                            .contentShape(Rectangle())
+                            .gesture(
+                                DragGesture(minimumDistance: 0)
+                                    .onChanged { value in
+                                        let effectiveDur = totalDur > 0 ? totalDur : 180.0
+                                        let fraction = max(0.0, min(1.0, Double(value.location.x / safeWidth)))
+                                        model.setGlassMusicScrubbing(true)
+                                        glassScrubSeconds = fraction * effectiveDur
+                                    }
+                                    .onEnded { value in
+                                        let effectiveDur = totalDur > 0 ? totalDur : 180.0
+                                        let fraction = max(0.0, min(1.0, Double(value.location.x / safeWidth)))
+                                        let targetSeconds = fraction * effectiveDur
+                                        glassScrubSeconds = nil
+                                        model.seekGlassMusic(toSeconds: targetSeconds)
+                                        model.setGlassMusicScrubbing(false)
+                                    }
+                            )
+                            .onDisappear {
+                                if glassScrubSeconds != nil {
+                                    glassScrubSeconds = nil
+                                    model.setGlassMusicScrubbing(false)
+                                }
+                            }
+                        }
+                        .frame(height: 18)
                         
                         Text(model.formattedGlassTrackDuration)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color.white.opacity(0.65))
+                            .foregroundColor(Color.white.opacity(0.75))
+                            .frame(minWidth: 34, alignment: .trailing)
                     }
                     
                     HStack(spacing: 12) {
@@ -4532,6 +4726,11 @@ public struct MorphIslandView: View {
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(width: 40, height: 40)
+                                .background(
+                                    Circle()
+                                        .fill(Color.white.opacity(0.12))
+                                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
+                                )
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -4568,6 +4767,11 @@ public struct MorphIslandView: View {
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(width: 40, height: 40)
+                                .background(
+                                    Circle()
+                                        .fill(Color.white.opacity(0.12))
+                                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
+                                )
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
@@ -4611,148 +4815,79 @@ public struct MorphIslandView: View {
     }
     
     // MARK: - Redesigned YouTube Music First-Time Sign-In & Direct Connection View
+    // MARK: - Redesigned YouTube Music First-Time Sign-In & Direct Connection View (Obsidian Glass)
     private var glassMusicSignInView: some View {
-        VStack(spacing: 8) {
-            Spacer(minLength: 4)
+        VStack(spacing: 0) {
+            Spacer(minLength: 14)
             
-            // Hero Emblem with elegant liquid glass sphere
+            // Hero Emblem: Monochromatic frosted glass sphere with crisp white music note
             ZStack {
                 Circle()
-                    .fill(
-                        RadialGradient(
-                            colors: [Color.white.opacity(0.12), Color.clear],
-                            center: .center,
-                            startRadius: 0,
-                            endRadius: 36
-                        )
-                    )
-                    .frame(width: 70, height: 70)
-                
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [Color.white.opacity(0.20), Color.white.opacity(0.08)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 46, height: 46)
+                    .fill(Color.white.opacity(0.06))
+                    .frame(width: 60, height: 60)
                     .overlay(
                         Circle()
-                            .stroke(
-                                LinearGradient(
-                                    colors: [Color.white.opacity(0.40), Color.white.opacity(0.12)],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                ),
-                                lineWidth: 1.0
-                            )
+                            .stroke(Color.white.opacity(0.12), lineWidth: 1.0)
                     )
-                    .shadow(color: Color.black.opacity(0.35), radius: 6, y: 2)
+                    .shadow(color: Color.black.opacity(0.40), radius: 10, y: 3)
                 
                 Image(systemName: "music.note")
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(.system(size: 25, weight: .semibold))
                     .foregroundColor(.white)
             }
-            .padding(.top, 2)
+            .padding(.bottom, 16)
             
-            // Text Header
-            VStack(spacing: 3) {
-                Text("Connect YouTube Music")
-                    .font(.system(size: 15.5, weight: .bold, design: .rounded))
+            // Text Header: Clean typography, pure white & neutral-400
+            VStack(spacing: 6) {
+                Text("YouTube Music")
+                    .font(.system(size: 21, weight: .bold, design: .rounded))
                     .foregroundColor(.white)
                 
-                Text("Sign in with Google to access your library, stream music, and control playback directly from Morph.")
-                    .font(.system(size: 11.5, weight: .regular, design: .rounded))
-                    .foregroundColor(Color.white.opacity(0.72))
+                Text("Sign in to access your library and control playback directly from Morph")
+                    .font(.system(size: 13, weight: .regular, design: .rounded))
+                    .foregroundColor(Color.white.opacity(0.65))
                     .multilineTextAlignment(.center)
-                    .lineSpacing(1.5)
-                    .padding(.horizontal, 24)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineSpacing(2)
+                    .frame(maxWidth: 290)
             }
+            .padding(.bottom, 22)
             
-            // Direct Morph Control Highlights (3 feature pills)
-            HStack(spacing: 8) {
-                glassSignInFeaturePill(icon: "slider.horizontal.3", title: "Direct Control")
-                glassSignInFeaturePill(icon: "music.note.list", title: "Your Playlists")
-                glassSignInFeaturePill(icon: "sparkles", title: "Ad-Free Audio")
-            }
-            .padding(.horizontal, 16)
-            
-            Spacer(minLength: 4)
-            
-            // Main Action Button: Diverts user to Google Sign-In directly in Morph UI
+            // Main Action Button: High-contrast pure white pill button with authentic Google 'G' glyph
             Button(action: {
                 MorphHaptics.levelChange()
                 model.media.openSignIn()
             }) {
-                HStack(spacing: 8) {
-                    Image(systemName: "person.crop.circle.badge.plus")
-                        .font(.system(size: 12.5, weight: .bold))
-                    Text("Sign In with Google")
-                        .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                HStack(spacing: 10) {
+                    MorphGoogleGLogo()
+                        .frame(width: 17, height: 17)
+                    Text("Sign in with Google")
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color(white: 0.08))
                 }
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
+                .frame(maxWidth: 280)
+                .frame(height: 40)
                 .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [Color.white.opacity(0.18), Color.white.opacity(0.09)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.35), Color.white.opacity(0.15)],
-                                        startPoint: .topLeading,
-                                        endPoint: .bottomTrailing
-                                    ),
-                                    lineWidth: 1.0
-                                )
-                        )
-                        .shadow(color: Color.black.opacity(0.25), radius: 6, y: 2)
+                    Capsule()
+                        .fill(Color.white)
+                        .shadow(color: Color.black.opacity(0.35), radius: 8, y: 3)
                 )
             }
             .buttonStyle(.plain)
-            .padding(.horizontal, 36)
             
-            // Direct Connection Security Footnote (Plenty of padding ensures no clipping on rounded corners)
-            HStack(spacing: 4) {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 8.5))
-                Text("Direct authenticated session · Controlled locally by Morph")
-                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+            Spacer(minLength: 14)
+            
+            // Minimalist Security Footnote
+            HStack(spacing: 5) {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(Color.white.opacity(0.45))
+                Text("Direct session · Authenticated via Google Accounts")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.45))
             }
-            .foregroundColor(Color.white.opacity(0.48))
             .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-    
-    private func glassSignInFeaturePill(icon: String, title: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.90))
-            Text(title)
-                .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                .foregroundColor(Color.white.opacity(0.85))
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.white.opacity(0.08))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color.white.opacity(0.16), lineWidth: 0.8)
-                )
-        )
     }
     
     // MARK: - Direct In-Morph Google Sign-In View (No separate external window)
@@ -4763,8 +4898,8 @@ public struct MorphIslandView: View {
                 // Back button
                 Button(action: {
                     MorphHaptics.levelChange()
-                    if YouTubeMusicEngine.shared.webView.canGoBack {
-                        YouTubeMusicEngine.shared.webView.goBack()
+                    if YouTubeMusicEngine.shared.effectiveAuthWebView.canGoBack {
+                        YouTubeMusicEngine.shared.effectiveAuthWebView.goBack()
                     } else {
                         withAnimation(MorphUniversalAnimation.stateExpansion) {
                             model.media.isInlineSignInActive = false
@@ -4783,7 +4918,7 @@ public struct MorphIslandView: View {
                 // Reload button
                 Button(action: {
                     MorphHaptics.levelChange()
-                    YouTubeMusicEngine.shared.webView.reload()
+                    YouTubeMusicEngine.shared.effectiveAuthWebView.reload()
                 }) {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .semibold))
@@ -4793,6 +4928,20 @@ public struct MorphIslandView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Reload")
+                
+                // Open in default browser (Safari / Chrome) handoff
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.openInBrowser()
+                }) {
+                    Image(systemName: "safari")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.80))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .help("Open in Safari / Default Browser")
                 
                 Spacer()
                 
@@ -4837,11 +4986,11 @@ public struct MorphIslandView: View {
             
             // Web View Container
             ZStack {
-                MorphYTMInlineWebViewRepresentable(webView: YouTubeMusicEngine.shared.webView)
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                MorphYTMInlineWebViewRepresentable(webView: YouTubeMusicEngine.shared.effectiveAuthWebView)
                     .overlay(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
                             .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                            .allowsHitTesting(false)
                     )
                 
                 if YouTubeMusicEngine.shared.isAuthSuccessShowing {
@@ -4859,11 +5008,124 @@ public struct MorphIslandView: View {
         .padding(.horizontal, 8)
         .padding(.bottom, 8)
         .onAppear {
+            NSApp.activate(ignoringOtherApps: true)
             if let ctrl = MorphController.shared {
                 ctrl.panel?.ignoresMouseEvents = false
                 ctrl.panel?.makeKeyAndOrderFront(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    let wv = YouTubeMusicEngine.shared.effectiveAuthWebView
+                    ctrl.panel?.makeFirstResponder(wv)
+                }
             }
         }
+    }
+}
+
+// MARK: - Authentic Google 4-Color 'G' Logo Glyph
+public struct MorphGoogleGLogo: View {
+    public init() {}
+    
+    public var body: some View {
+        Canvas { context, size in
+            let w = size.width
+            let h = size.height
+            let cx = w / 2
+            let cy = h / 2
+            let r = min(w, h) / 2
+            let strokeW = r * 0.40
+            
+            // Blue right bar and upper right arc
+            var bluePath = Path()
+            bluePath.move(to: CGPoint(x: cx, y: cy))
+            bluePath.addLine(to: CGPoint(x: w, y: cy))
+            bluePath.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: .degrees(0), endAngle: .degrees(-45), clockwise: true)
+            bluePath.closeSubpath()
+            context.fill(bluePath, with: .color(Color(red: 66/255, green: 133/255, blue: 244/255)))
+            
+            // Red top arc
+            var redPath = Path()
+            redPath.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: .degrees(-45), endAngle: .degrees(-140), clockwise: true)
+            redPath.addLine(to: CGPoint(x: cx, y: cy))
+            redPath.closeSubpath()
+            context.fill(redPath, with: .color(Color(red: 234/255, green: 67/255, blue: 53/255)))
+            
+            // Yellow left arc
+            var yellowPath = Path()
+            yellowPath.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: .degrees(-140), endAngle: .degrees(-215), clockwise: true)
+            yellowPath.addLine(to: CGPoint(x: cx, y: cy))
+            yellowPath.closeSubpath()
+            context.fill(yellowPath, with: .color(Color(red: 251/255, green: 188/255, blue: 5/255)))
+            
+            // Green bottom arc
+            var greenPath = Path()
+            greenPath.addArc(center: CGPoint(x: cx, y: cy), radius: r, startAngle: .degrees(-215), endAngle: .degrees(0), clockwise: true)
+            greenPath.addLine(to: CGPoint(x: cx, y: cy))
+            greenPath.closeSubpath()
+            context.fill(greenPath, with: .color(Color(red: 52/255, green: 168/255, blue: 83/255)))
+            
+            // Inner knockout circle
+            let innerR = r - strokeW
+            var innerCircle = Path()
+            innerCircle.addEllipse(in: CGRect(x: cx - innerR, y: cy - innerR, width: innerR * 2, height: innerR * 2))
+            context.fill(innerCircle, with: .color(.white))
+            
+            // Horizontal blue crossbar
+            let barH = strokeW * 0.95
+            let barRect = CGRect(x: cx - 1, y: cy - barH / 2, width: r + 1, height: barH)
+            context.fill(Path(barRect), with: .color(Color(red: 66/255, green: 133/255, blue: 244/255)))
+        }
+    }
+}
+
+// MARK: - Specialized AppKit Container View for Inline WebKit
+public final class MorphInlineWebContainerView: NSView {
+    public weak var webView: WKWebView?
+    
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return true
+    }
+    
+    public override var needsPanelToBecomeKey: Bool {
+        return true
+    }
+    
+    public override var acceptsFirstResponder: Bool {
+        return true
+    }
+    
+    public override func becomeFirstResponder() -> Bool {
+        if let wv = webView {
+            return self.window?.makeFirstResponder(wv) ?? false
+        }
+        return super.becomeFirstResponder()
+    }
+    
+    public override func layout() {
+        super.layout()
+        if let wv = webView, wv.frame != bounds {
+            wv.frame = bounds
+        }
+    }
+    
+    public override func mouseDown(with event: NSEvent) {
+        NSApp.activate(ignoringOtherApps: true)
+        self.window?.makeKeyAndOrderFront(nil)
+        if let wv = webView {
+            self.window?.makeFirstResponder(wv)
+        }
+        super.mouseDown(with: event)
+    }
+    
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let wv = webView else { return super.hitTest(point) }
+        let pointInWv = wv.convert(point, from: self)
+        if wv.bounds.contains(pointInWv) {
+            if let hit = wv.hitTest(pointInWv) {
+                return hit
+            }
+            return wv
+        }
+        return super.hitTest(point)
     }
 }
 
@@ -4875,25 +5137,47 @@ public struct MorphYTMInlineWebViewRepresentable: NSViewRepresentable {
         self.webView = webView
     }
     
-    public func makeNSView(context: Context) -> NSView {
-        let container = NSView()
+    public func makeNSView(context: Context) -> MorphInlineWebContainerView {
+        let container = MorphInlineWebContainerView()
         container.wantsLayer = true
         container.layer?.cornerRadius = 14
         container.layer?.masksToBounds = true
+        container.webView = webView
         
         webView.removeFromSuperview()
         webView.frame = container.bounds
         webView.autoresizingMask = [NSView.AutoresizingMask.width, NSView.AutoresizingMask.height]
+        
+        disableScrollers(in: webView)
         container.addSubview(webView)
         return container
     }
     
-    public func updateNSView(_ nsView: NSView, context: Context) {
+    public func updateNSView(_ nsView: MorphInlineWebContainerView, context: Context) {
+        nsView.webView = webView
         if webView.superview !== nsView {
             webView.removeFromSuperview()
             webView.frame = nsView.bounds
             webView.autoresizingMask = [NSView.AutoresizingMask.width, NSView.AutoresizingMask.height]
+            disableScrollers(in: webView)
             nsView.addSubview(webView)
+        }
+        disableScrollers(in: webView)
+    }
+    
+    private func disableScrollers(in view: NSView) {
+        if let scrollView = view as? NSScrollView {
+            scrollView.hasVerticalScroller = false
+            scrollView.hasHorizontalScroller = false
+            scrollView.verticalScroller?.isHidden = true
+            scrollView.horizontalScroller?.isHidden = true
+            scrollView.verticalScroller?.alphaValue = 0
+            scrollView.horizontalScroller?.alphaValue = 0
+            scrollView.autohidesScrollers = true
+            scrollView.scrollerStyle = .overlay
+        }
+        for subview in view.subviews {
+            disableScrollers(in: subview)
         }
     }
     
@@ -5062,8 +5346,13 @@ extension MorphIslandView {
             
             if let selectedPlaylist = activePlaylist {
                 glassPlaylistDetailView(playlist: selectedPlaylist)
-            } else if !model.media.searchSuggestions.isEmpty && !model.glassMusicSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                // Live autocomplete suggestions take priority while user is typing
+            } else if isGlassMusicSearchFocused
+                        && !model.media.searchSuggestions.isEmpty
+                        && model.media.searchResults.isEmpty
+                        && model.media.catalogSearchError == nil
+                        && !model.media.isSearchingCatalog
+                        && !model.glassMusicSearchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // Live autocomplete suggestions while typing before results arrive
                 ScrollView {
                     LazyVStack(spacing: 4) {
                         ForEach(model.media.searchSuggestions, id: \.self) { suggestion in
@@ -5103,7 +5392,14 @@ extension MorphIslandView {
     
     private var glassLibrarySearchResultsView: some View {
         let trimmed = model.glassMusicSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let localTracks = model.glassFilteredLibraryTracks
+        let localTracks: [YTMPlaylistItem] = {
+            switch model.media.activeSearchCategory {
+            case .all, .songs, .videos:
+                return model.glassFilteredLibraryTracks
+            default:
+                return []
+            }
+        }()
         let catalogGroups = model.media.groupedSearchResults
         
         return Group {
@@ -5386,7 +5682,11 @@ extension MorphIslandView {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.12))
+                                .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
+                        )
                 }
                 .buttonStyle(.plain)
                 .help("Back")
@@ -5423,7 +5723,11 @@ extension MorphIslandView {
                         .font(.system(size: 12, weight: .bold))
                         .foregroundColor(.white)
                         .frame(width: 30, height: 30)
-                        .background(Circle().fill(Color.white.opacity(0.14)))
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.14))
+                                .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
+                        )
                 }
                 .buttonStyle(.plain)
                 .help("Shuffle play")
@@ -5611,6 +5915,7 @@ extension MorphIslandView {
                                         .padding(.vertical, 2)
                                         .background(Capsule().fill(Color.white.opacity(0.12)))
                                     Spacer()
+                                    glassLibrarySortPills
                                 }
                                 .padding(.top, 2)
                                 
@@ -5619,11 +5924,12 @@ extension MorphIslandView {
                                     HStack(spacing: 6) {
                                         Image(systemName: "magnifyingglass")
                                             .font(.system(size: 9.5, weight: .medium))
-                                            .foregroundColor(Color.white.opacity(0.40))
+                                            .foregroundColor(isPlaylistFilterFocused ? Color(hex: "#ff7ab8") : Color.white.opacity(0.45))
                                         TextField("Filter playlists...", text: $playlistFilterText)
                                             .textFieldStyle(.plain)
                                             .font(.system(size: 11, weight: .regular, design: .rounded))
                                             .foregroundColor(.white)
+                                            .focused($isPlaylistFilterFocused)
                                         if !playlistFilterText.isEmpty {
                                             Button(action: { playlistFilterText = "" }) {
                                                 Image(systemName: "xmark.circle.fill")
@@ -5637,9 +5943,17 @@ extension MorphIslandView {
                                     .padding(.vertical, 4.5)
                                     .background(
                                         RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.white.opacity(0.06))
-                                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.10), lineWidth: 0.6))
+                                            .fill(Color.white.opacity(isPlaylistFilterFocused ? 0.12 : 0.06))
+                                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(isPlaylistFilterFocused ? Color(hex: "#ff7ab8").opacity(0.50) : Color.white.opacity(0.14), lineWidth: 0.6))
                                     )
+                                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .onTapGesture {
+                                        isPlaylistFilterFocused = true
+                                        if let ctrl = MorphController.shared, !MorphEnvironment.isTestingEnvironment {
+                                            NSApp.activate(ignoringOtherApps: true)
+                                            ctrl.panel.makeKeyAndOrderFront(nil)
+                                        }
+                                    }
                                 }
                                 
                                 // Top 4 Compact 2x2 Grid (Non-endless layout)
@@ -5655,7 +5969,7 @@ extension MorphIslandView {
                                     glassExpandedPlaylistSongViewer(playlist: expandedPl)
                                 }
                                 
-                                // More Playlists Section (Collapsible & Bounded to prevent endless scrolling)
+                                // More Playlists Section (Collapsible inside outer ScrollView)
                                 if filtered.count > 4 {
                                     let remaining = Array(filtered.dropFirst(4))
                                     VStack(alignment: .leading, spacing: 6) {
@@ -5680,22 +5994,22 @@ extension MorphIslandView {
                                                 .foregroundColor(Color(hex: "#ff7ab8"))
                                                 .padding(.horizontal, 7)
                                                 .padding(.vertical, 3)
-                                                .background(Capsule().fill(Color.white.opacity(0.08)))
+                                                .background(
+                                                    Capsule()
+                                                        .fill(Color.white.opacity(0.08))
+                                                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                                                )
                                             }
                                             .buttonStyle(.plain)
                                         }
                                         .padding(.top, 4)
                                         
                                         if showAllPlaylists || !playlistFilterText.isEmpty {
-                                            ScrollView {
-                                                LazyVStack(spacing: 6) {
-                                                    ForEach(remaining) { pl in
-                                                        glassPlaylistCard(playlist: pl)
-                                                    }
+                                            LazyVStack(spacing: 6) {
+                                                ForEach(remaining) { pl in
+                                                    glassPlaylistCard(playlist: pl)
                                                 }
-                                                .padding(.trailing, 2)
                                             }
-                                            .frame(maxHeight: 220)
                                         }
                                     }
                                 }
@@ -5744,6 +6058,11 @@ extension MorphIslandView {
     
     private func glassCompactPlaylistGridCard(playlist pl: YTMPlaylist) -> some View {
         let isExpanded = (expandedPlaylistId == pl.id)
+        let isLikedMusic = {
+            let id = pl.id.lowercased()
+            let t = pl.title.lowercased()
+            return id == "lm" || id == "vllm" || t == "liked music" || t == "bài hát đã thích"
+        }()
         let displayTracks: [YTMPlaylistItem] = {
             if !pl.tracks.isEmpty { return pl.tracks }
             if let fromList = model.media.playlists.first(where: { $0.id == pl.id }), !fromList.tracks.isEmpty {
@@ -5760,7 +6079,18 @@ extension MorphIslandView {
         
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                glassCoverThumbnail(url: pl.thumbnailURL, size: 36, cornerRadius: 8)
+                ZStack(alignment: .topTrailing) {
+                    glassCoverThumbnail(url: pl.thumbnailURL, size: 36, cornerRadius: 8)
+                    if isLikedMusic {
+                        Image(systemName: "pin.fill")
+                            .font(.system(size: 7, weight: .semibold))
+                            .foregroundColor(Color.white.opacity(0.85))
+                            .padding(2.5)
+                            .background(Circle().fill(.ultraThinMaterial))
+                            .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.5))
+                            .offset(x: 2, y: -2)
+                    }
+                }
                 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(pl.title)
@@ -5807,10 +6137,10 @@ extension MorphIslandView {
         .padding(8)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.white.opacity(isExpanded ? 0.12 : 0.07))
+                .fill(Color.white.opacity(isExpanded ? 0.14 : (isLikedMusic ? 0.10 : 0.07)))
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(isExpanded ? Color(hex: "#ff7ab8").opacity(0.45) : Color.white.opacity(0.14), lineWidth: 0.8)
+                        .stroke(Color.white.opacity(isExpanded ? 0.35 : (isLikedMusic ? 0.22 : 0.14)), lineWidth: 0.8)
                 )
         )
         .contentShape(Rectangle())
@@ -5823,13 +6153,19 @@ extension MorphIslandView {
     }
     
     private func glassExpandedPlaylistSongViewer(playlist pl: YTMPlaylist) -> some View {
+        let cleanId = pl.id.hasPrefix("VL") ? String(pl.id.dropFirst(2)) : pl.id
+        let isPreloading = (model.preloadingPlaylistId == cleanId || model.preloadingPlaylistId == pl.id)
         let displayTracks: [YTMPlaylistItem] = {
             if !pl.tracks.isEmpty { return pl.tracks }
-            if let fromList = model.media.playlists.first(where: { $0.id == pl.id }), !fromList.tracks.isEmpty {
+            if let fromList = model.media.playlists.first(where: {
+                let fClean = $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id
+                return fClean == cleanId || $0.id == pl.id
+            }), !fromList.tracks.isEmpty {
                 return fromList.tracks
             }
             let email = model.media.userEmail ?? model.media.activeProfile?.email
-            return YTMUserOfflineStore.shared.getStoredTracks(forPlaylist: pl.id, email: email)
+            let stored = YTMUserOfflineStore.shared.getStoredTracks(forPlaylist: pl.id, email: email)
+            return stored.isEmpty ? YTMUserOfflineStore.shared.getStoredTracks(forPlaylist: cleanId, email: email) : stored
         }()
         
         return VStack(spacing: 3) {
@@ -5858,7 +6194,7 @@ extension MorphIslandView {
                 .padding(.horizontal, 4)
                 .padding(.bottom, 2)
             
-            if displayTracks.isEmpty && model.media.isLoadingTracks {
+            if displayTracks.isEmpty && (model.media.isLoadingTracks || isPreloading) {
                 HStack(spacing: 6) {
                     ProgressView().scaleEffect(0.6)
                     Text("Loading songs...")
@@ -5913,13 +6249,19 @@ extension MorphIslandView {
     
     private func glassPlaylistCard(playlist pl: YTMPlaylist) -> some View {
         let isExpanded = (expandedPlaylistId == pl.id)
+        let cleanId = pl.id.hasPrefix("VL") ? String(pl.id.dropFirst(2)) : pl.id
+        let isPreloading = (model.preloadingPlaylistId == cleanId || model.preloadingPlaylistId == pl.id)
         let displayTracks: [YTMPlaylistItem] = {
             if !pl.tracks.isEmpty { return pl.tracks }
-            if let fromList = model.media.playlists.first(where: { $0.id == pl.id }), !fromList.tracks.isEmpty {
+            if let fromList = model.media.playlists.first(where: {
+                let fClean = $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id
+                return fClean == cleanId || $0.id == pl.id
+            }), !fromList.tracks.isEmpty {
                 return fromList.tracks
             }
             let email = model.media.userEmail ?? model.media.activeProfile?.email
-            return YTMUserOfflineStore.shared.getStoredTracks(forPlaylist: pl.id, email: email)
+            let stored = YTMUserOfflineStore.shared.getStoredTracks(forPlaylist: pl.id, email: email)
+            return stored.isEmpty ? YTMUserOfflineStore.shared.getStoredTracks(forPlaylist: cleanId, email: email) : stored
         }()
         
         return VStack(spacing: 0) {
@@ -5949,8 +6291,8 @@ extension MorphIslandView {
                             expandedPlaylistId = nil
                         } else {
                             expandedPlaylistId = pl.id
-                            if pl.tracks.isEmpty {
-                                model.selectGlassPlaylist(pl)
+                            if displayTracks.isEmpty {
+                                model.preloadPlaylistTracks(for: pl)
                             }
                         }
                     }
@@ -5959,7 +6301,11 @@ extension MorphIslandView {
                         .font(.system(size: 11, weight: .bold))
                         .foregroundColor(Color.white.opacity(0.70))
                         .frame(width: 26, height: 26)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.12))
+                                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                        )
                 }
                 .buttonStyle(.plain)
                 .help(isExpanded ? "Collapse playlist songs" : "Dropdown playlist songs")
@@ -5982,7 +6328,7 @@ extension MorphIslandView {
                         .padding(.horizontal, 8)
                         .padding(.bottom, 3)
                     
-                    if displayTracks.isEmpty && model.media.isLoadingTracks {
+                    if displayTracks.isEmpty && (model.media.isLoadingTracks || isPreloading) {
                         HStack(spacing: 6) {
                             ProgressView().scaleEffect(0.6)
                             Text("Loading songs...")
@@ -6047,8 +6393,8 @@ extension MorphIslandView {
             // Header row
             HStack(alignment: .center, spacing: 6) {
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Quick Picks")
-                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                    Text("Listen again")
+                        .font(.system(size: 14.5, weight: .bold, design: .rounded))
                         .foregroundColor(.white)
                     Text("Picked for you")
                         .font(.system(size: 11, weight: .regular, design: .rounded))
@@ -6138,13 +6484,39 @@ extension MorphIslandView {
                     model.toggleGlassMusicPlay()
                 }
                 
-                let upcoming = model.media.playlist.filter { !isTrackActive($0) }
+                let upcoming: [YTMPlaylistItem] = {
+                    let queue = model.media.playlist
+                    if let activeIdx = queue.firstIndex(where: { isTrackActive($0) }) {
+                        return Array(queue.dropFirst(activeIdx + 1)).filter { !isTrackActive($0) }
+                    }
+                    return queue.filter { !isTrackActive($0) }
+                }()
                 if !upcoming.isEmpty {
-                    Text("UP NEXT · \(upcoming.count)")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.60))
-                        .padding(.horizontal, 6)
-                        .padding(.top, 6)
+                    HStack {
+                        Text("UP NEXT · \(upcoming.count)")
+                            .font(.system(size: 10.5, weight: .bold, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.60))
+                        Spacer()
+                        Button(action: {
+                            MorphHaptics.generic()
+                            model.media.clearQueue()
+                        }) {
+                            Text("Clear")
+                                .font(.system(size: 10, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.75))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 2.5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.12))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Clear upcoming queue")
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.top, 6)
                     
                     LazyVStack(spacing: 3) {
                         ForEach(upcoming) { track in
@@ -6154,31 +6526,12 @@ extension MorphIslandView {
                             }
                         }
                     }
-                } else if model.media.playlist.isEmpty && model.glassTracks.count > 1 {
-                    let fallbackUpcoming = Array(model.glassTracks.dropFirst())
-                    Text("UP NEXT · \(fallbackUpcoming.count)")
-                        .font(.system(size: 10.5, weight: .bold, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.60))
+                } else {
+                    Text("Queue is clear — play a song or playlist to fill Up Next")
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.55))
                         .padding(.horizontal, 6)
-                        .padding(.top, 6)
-                    
-                    LazyVStack(spacing: 3) {
-                        ForEach(fallbackUpcoming) { track in
-                            let item = YTMPlaylistItem(
-                                id: track.id.uuidString,
-                                title: track.title,
-                                artist: track.artist,
-                                duration: String(format: "%d:%02d", track.duration / 60, track.duration % 60),
-                                isPlaying: false,
-                                videoId: track.videoId,
-                                thumbnailURL: track.thumbnailURL
-                            )
-                            glassTrackRow(track: item, isCurrentlyPlaying: false) {
-                                MorphHaptics.levelChange()
-                                model.media.playQueueTrack(item)
-                            }
-                        }
-                    }
+                        .padding(.top, 10)
                 }
             }
             .padding(.vertical, 2)
@@ -6238,7 +6591,11 @@ extension MorphIslandView {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(.white)
                     .frame(width: 36, height: 36)
-                    .background(Circle().fill(Color.white.opacity(0.12)))
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(0.12))
+                            .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
+                    )
             }
             .buttonStyle(.plain)
         }
@@ -7077,10 +7434,6 @@ extension MorphIslandView {
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(model.theme.textPrimary)
                                 .lineLimit(1)
-                            
-                            Circle()
-                                .fill(Color.green)
-                                .frame(width: 4, height: 4)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3.5)

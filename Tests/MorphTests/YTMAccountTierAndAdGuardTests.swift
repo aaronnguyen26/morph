@@ -262,6 +262,7 @@ final class YTMAccountTierAndAdGuardTests: XCTestCase {
         media.isBrowserConnected = true
         engine.isSignedIn = false
         engine.accountTier = .unknown
+        engine.trackData = YTMTrackData()
         
         let sampleTrack = YTMPlaylistItem(
             id: "trk_101",

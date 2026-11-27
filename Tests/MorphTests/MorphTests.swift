@@ -2500,6 +2500,7 @@ final class MorphTests: XCTestCase {
             shared.libraryError = nil
         }
         YTMUserOfflineStore.shared.clear()
+        YouTubeMusicEngine.shared.userPlaylists = []
         let model = NotchModel()
         model.media.playlists = []
         model.isExpanded = true

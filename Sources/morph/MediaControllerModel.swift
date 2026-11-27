@@ -106,8 +106,10 @@ public final class MediaControllerModel: ObservableObject {
     @Published public var rightDeckSection: YTMRightDeckSection = .home
     @Published public var previousRightDeckSection: YTMRightDeckSection = .home
     private var lastPreviousClickTime: Date?
-    private var lastSeekToZeroTime: Date?
-    private var stalePreSeekTime: TimeInterval?
+    @Published public var isUserScrubbing: Bool = false
+    @Published public var activeSeekTarget: Double? = nil
+    public var activeSeekLockoutUntil: Date = .distantPast
+    private var lastEngineTimeSample: (time: TimeInterval, date: Date)? = nil
     @Published public var isSearchingPlaylists: Bool = false
     @Published public var playlistSearchQuery: String = ""
     @Published public var isSearchingSongs: Bool = false
@@ -122,8 +124,18 @@ public final class MediaControllerModel: ObservableObject {
     @Published public var showShuffleHUD: Bool = false
     private var shuffleHUDWorkItem: DispatchWorkItem?
     private var shuffleLockoutUntil: Date?
+    private var likeLockoutUntil: Date?
     private var playbackHistory: [YTMPlaylistItem] = []
     private var lastProcessedQueueIds: [String] = []
+    private var lastProcessedQueueFingerprint: [String] = []
+    @Published public var activePlaybackPlaylist: YTMPlaylist? = nil
+    private var manualUpNextItems: [YTMPlaylistItem] = []
+    private var isQueueCleared: Bool = false
+    private var clearedQueueTrackKey: String = ""
+    private var suppressedQueueFingerprint: [String]? = nil
+    private var isNavigatingHistory: Bool = false
+    private var shuffledUnplayedIds: [String] = []
+    private var shuffledPoolPlaylistKey: String = ""
     private var lastProcessedTrackSignature: String = ""
     private var lastProcessedTrackTitle: String = ""
     @Published public var userIntentionallyPaused: Bool = false
@@ -246,9 +258,9 @@ public final class MediaControllerModel: ObservableObject {
         
         let initialProfile = YTMProfileManager.shared.activeProfile
         self.activeProfile = initialProfile
-        if let mail = initialProfile?.email, !mail.isEmpty {
+        if let mail = initialProfile?.email, !mail.isEmpty, mail.contains("@") {
             self.userEmail = mail
-        } else if let mail = engine.userEmail, !mail.isEmpty {
+        } else if let mail = engine.userEmail, !mail.isEmpty, mail.contains("@") {
             self.userEmail = mail
         }
         if let tier = initialProfile?.accountTier, tier != .unknown {
@@ -289,7 +301,7 @@ public final class MediaControllerModel: ObservableObject {
             startPlaybackTicker()
             startBrowserPolling()
             systemAudio.startMonitoring()
-            if isDirectEngineActive {
+            if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
                 engine.setVolume(self.volume)
                 if self.isMuted {
                     engine.setMuted(true)
@@ -303,11 +315,30 @@ public final class MediaControllerModel: ObservableObject {
             .autoconnect()
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self = self, (self.isPlaying || self.isEffectivelyPlaying), !self.userIntentionallyPaused else { return }
-                    // Smoothly advance progress bar hand-in-hand with playback
+                    guard let self = self,
+                          !self.isUserScrubbing,
+                          !self.isAdPlaying,
+                          !self.engine.trackData.isAdPlaying,
+                          Date() >= self.activeSeekLockoutUntil,
+                          (self.isPlaying || self.isEffectivelyPlaying),
+                          !self.userIntentionallyPaused else { return }
                     let dur = self.duration > 0 ? self.duration : 180.0
-                    if self.currentTime < dur {
-                        self.currentTime += 1.0
+                    if self.isDirectEngineActive || self.isDirectEngineConnected {
+                        // Never blindly tick while WebKit is paused or buffering
+                        guard self.engine.trackData.isPlaying else { return }
+                        if let sample = self.lastEngineTimeSample {
+                            let projected = sample.time + Date().timeIntervalSince(sample.date)
+                            let capped = min(projected, sample.time + 1.5)
+                            if capped > self.currentTime && self.currentTime < dur {
+                                self.currentTime = min(dur, capped)
+                            }
+                        } else if self.currentTime < min(dur, self.engine.trackData.currentTime + 1.5) {
+                            self.currentTime = min(dur, self.currentTime + 1.0)
+                        }
+                    } else if self.isBrowserConnected || self.isTestingSimulation {
+                        if self.currentTime < dur {
+                            self.currentTime = min(dur, self.currentTime + 1.0)
+                        }
                     }
                 }
             }
@@ -365,17 +396,19 @@ public final class MediaControllerModel: ObservableObject {
                     let dataTitleNorm = Self.normalizeTitle(data.title)
                     
                     // Exact Track Starting Lockout: prevent stale WebKit updates from previous song from overwriting new track
-                    if let lockout = self.trackTransitionLockoutUntil, Date() < lockout {
+                    let now = Date()
+                    if let lockout = self.trackTransitionLockoutUntil, now < lockout {
                         if !self.stalePreviousTitle.isEmpty && dataTitleNorm == self.stalePreviousTitle {
                             // Stale update from prior track: ignore
                             return
                         }
                     }
+                    let wasInTransitionLockout = (self.trackTransitionLockoutUntil.map { now < $0 } ?? false)
                     self.trackTransitionLockoutUntil = nil
                     self.stalePreviousTitle = ""
                     self.pendingTargetTrack = nil
                     
-                    let wasPlaying = self.isPlaying
+                    let trackTitleChanged = (!self.lastProcessedTrackTitle.isEmpty && data.title != self.lastProcessedTrackTitle)
                     self.trackTitle = data.title
                     self.artistName = data.artist.isEmpty ? "YouTube Music" : data.artist
                     if let art = data.albumArtURL, !art.isEmpty {
@@ -393,7 +426,7 @@ public final class MediaControllerModel: ObservableObject {
                         }
                     } else if data.isPlaying {
                         self.isPlaying = true
-                    } else if let lockout = self.playResumeLockoutUntil, Date() < lockout {
+                    } else if let lockout = self.playResumeLockoutUntil, now < lockout {
                         // Hold resumed UI state and nudge WebKit out of offscreen buffering/suspension while unpausing settles
                         self.isPlaying = true
                         if !self.isTestingEnvironment || self.isTestingSimulation {
@@ -403,8 +436,8 @@ public final class MediaControllerModel: ObservableObject {
                                 eng.ensurePlayback()
                             }
                         }
-                    } else if wasPlaying && !self.userIntentionallyPaused && data.duration > 0 {
-                        // Keep playing state active while WebKit is buffering or loading between tracks
+                    } else if wasInTransitionLockout && !self.userIntentionallyPaused && data.duration > 0 {
+                        // Keep playing state active while WebKit finishes loading the newly requested track
                         self.isPlaying = true
                         if !self.isTestingEnvironment || self.isTestingSimulation {
                             let eng = self.engine
@@ -417,24 +450,30 @@ public final class MediaControllerModel: ObservableObject {
                         self.playResumeLockoutUntil = nil
                         self.isPlaying = false
                     }
-                    if self.userIntentionallyPaused && !self.isPlaying && !data.isPlaying {
-                        // Player is paused or stopped by the user; do not overwrite current position with stale idle updates!
-                    } else if let seekTime = self.lastSeekToZeroTime, Date().timeIntervalSince(seekTime) < 1.5, let preSeek = self.stalePreSeekTime, preSeek > 3.0 {
-                        // In-flight seek-to-zero lockout: protect against stale updates
-                        if data.currentTime > (preSeek - 3.0) || data.currentTime > 5.0 {
-                            // ignore stale pre-seek currentTime
-                        } else {
-                            if data.currentTime > 0 {
-                                self.currentTime = data.currentTime
-                            }
-                            if data.currentTime > 0.05 {
-                                self.lastSeekToZeroTime = nil
-                                self.stalePreSeekTime = nil
-                            }
+
+                    if self.isUserScrubbing {
+                        // Preserve user's active drag position while scrubbing
+                    } else if let seekTarget = self.activeSeekTarget, now < self.activeSeekLockoutUntil {
+                        // Active seek lockout: reject stale pre-seek positions; accept & clear once WebKit confirms near target (including 0.0 and paused seeks)
+                        if abs(data.currentTime - seekTarget) <= 2.5 {
+                            self.currentTime = max(0, data.currentTime)
+                            self.lastEngineTimeSample = (time: self.currentTime, date: now)
+                            self.activeSeekTarget = nil
+                            self.activeSeekLockoutUntil = .distantPast
                         }
                     } else {
-                        if data.currentTime > 0 {
-                            self.currentTime = data.currentTime
+                        if self.activeSeekTarget != nil && now >= self.activeSeekLockoutUntil {
+                            self.activeSeekTarget = nil
+                        }
+                        if self.userIntentionallyPaused && !self.isPlaying && !data.isPlaying {
+                            // Allow paused updates when track changed, reset to 0.0, or sought externally/in player window
+                            if trackTitleChanged || (data.currentTime == 0 && self.currentTime > 0) || abs(data.currentTime - self.currentTime) > 1.5 {
+                                self.currentTime = max(0, data.currentTime)
+                                self.lastEngineTimeSample = (time: self.currentTime, date: now)
+                            }
+                        } else {
+                            self.currentTime = max(0, data.currentTime)
+                            self.lastEngineTimeSample = (time: self.currentTime, date: now)
                         }
                     }
                     if data.duration > 0 {
@@ -457,7 +496,7 @@ public final class MediaControllerModel: ObservableObject {
                         self.lastObservedPlaybackTime = nil
                     }
                     
-                    // Auto-correct YouTube Music player if web player drifted from the correlated volume
+                    // Auto-correct YouTube Music player if web player drifted from the correlated volume (never overwrite user mute state during ads)
                     let isIncomingDirectActive = !data.title.isEmpty && data.title != "YouTube Music" && data.duration > 0
                     if abs(data.volume - self.volume) > 0.08 && !self.isTestingEnvironment && data.duration > 0 {
                         if isIncomingDirectActive {
@@ -469,30 +508,64 @@ public final class MediaControllerModel: ObservableObject {
                             self.engine.setMuted(self.isMuted)
                         }
                     }
-                    self.isLiked = data.isLiked
-                    self.isDisliked = data.isDisliked
-                    if let lockout = self.shuffleLockoutUntil, Date() < lockout {
+                    if trackTitleChanged {
+                        self.likeLockoutUntil = nil
+                    }
+                    if let lockout = self.likeLockoutUntil, now < lockout {
+                        // Preserve optimistic isLiked / isDisliked state
+                    } else {
+                        self.isLiked = data.isLiked
+                        self.isDisliked = data.isDisliked
+                    }
+                    if let lockout = self.shuffleLockoutUntil, now < lockout {
                         // Preserve optimistic isShuffle state
                     } else {
                         self.isShuffle = data.isShuffle
                     }
-                    if let lockout = self.repeatModeLockoutUntil, Date() < lockout {
+                    if let lockout = self.repeatModeLockoutUntil, now < lockout {
                         // Preserve optimistic repeatMode state
                     } else {
                         self.repeatMode = data.repeatMode
                     }
                     
-                    let newQueueIds = data.queue.map(\.id)
-                    let queueChanged = (newQueueIds != self.lastProcessedQueueIds)
-                    if queueChanged {
-                        self.lastProcessedQueueIds = newQueueIds
-                        self.playlist = YTMPlaylistItem.deduplicate(data.queue)
-                        YTMUserOfflineStore.shared.recordTracks(self.playlist)
+                    // Consume any manual playNext item once it becomes the active playing track
+                    if !self.manualUpNextItems.isEmpty {
+                        self.manualUpNextItems.removeAll { item in
+                            if let vid = item.videoId, !vid.isEmpty, let dVid = data.videoId, !dVid.isEmpty, vid == dVid {
+                                return true
+                            }
+                            return Self.normalizeTitle(item.title) == dataTitleNorm
+                        }
+                    }
+                    
+                    let newFingerprint = Self.queueFingerprint(for: data.queue)
+                    let currentTrackKey = "\(dataTitleNorm)|\(data.videoId ?? "")"
+                    if self.isQueueCleared {
+                        if trackTitleChanged && currentTrackKey != self.clearedQueueTrackKey && !newFingerprint.isEmpty && newFingerprint != self.suppressedQueueFingerprint {
+                            self.isQueueCleared = false
+                            self.suppressedQueueFingerprint = nil
+                        }
+                    }
+                    
+                    var queueChanged = false
+                    if !self.isQueueCleared {
+                        if data.queue.isEmpty && !self.playlist.isEmpty && self.activePlaybackPlaylist != nil {
+                            // Keep playlist-seeded queue intact when WebKit DOM queue is empty
+                        } else if newFingerprint != self.lastProcessedQueueFingerprint {
+                            queueChanged = true
+                            self.lastProcessedQueueFingerprint = newFingerprint
+                            self.lastProcessedQueueIds = data.queue.map(\.id)
+                            var mergedQueue = YTMPlaylistItem.deduplicate(data.queue)
+                            if !self.manualUpNextItems.isEmpty {
+                                mergedQueue = self.applyingManualUpNext(self.manualUpNextItems, to: mergedQueue, activeTitleNorm: dataTitleNorm, activeVideoId: data.videoId)
+                            }
+                            self.playlist = mergedQueue
+                            YTMUserOfflineStore.shared.recordTracks(self.playlist)
+                        }
                     }
                     self.sourceName = "YouTube Music Direct"
                     self.isDirectEngineConnected = self.engine.isSignedIn || (!data.title.isEmpty && data.title != "YouTube Music" && data.duration > 0) || data.isPlaying
                     
-                    let trackTitleChanged = (!self.lastProcessedTrackTitle.isEmpty && data.title != self.lastProcessedTrackTitle)
                     self.lastProcessedTrackTitle = data.title
                     
                     // Reset stall counter when the track title changes so the new song gets a fresh window
@@ -507,7 +580,7 @@ public final class MediaControllerModel: ObservableObject {
                         // Watchdog: If previous state was playing and new track loaded in paused state at 0s, nudge playback.
                         // Guarded: Must be an actual track change (not a play/pause toggle), currentTime <= 1.0, and user did NOT intentionally pause!
                         // We defer by 0.8s to give YTM's own player a chance to auto-advance before Morph intervenes.
-                        if wasPlaying && !data.isPlaying && data.currentTime <= 1.0 && data.duration > 0 && trackTitleChanged && !self.userIntentionallyPaused && !self.isTestingEnvironment {
+                        if wasInTransitionLockout && !data.isPlaying && data.currentTime <= 1.0 && data.duration > 0 && trackTitleChanged && !self.userIntentionallyPaused && !self.isTestingEnvironment {
                             let eng = self.engine
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
                                 guard let self = self, !self.userIntentionallyPaused, !eng.trackData.isPlaying else { return }
@@ -545,9 +618,10 @@ public final class MediaControllerModel: ObservableObject {
                 
                 // Only the live "Now Playing Queue" mirrors the player's queue. Real playlists, albums and
                 // artists get their tracks from InnerTube (previously the queue overwrote every opened playlist).
-                if let sel = self.selectedPlaylist, sel.id == "pl_queue", !data.queue.isEmpty {
+                if let sel = self.selectedPlaylist, sel.id == "pl_queue", !self.isQueueCleared, !self.playlist.isEmpty {
                     var updated = sel
                     updated.tracks = self.playlist
+                    updated.trackCount = self.playlist.count
                     self.selectedPlaylist = updated
                     self.syncPlayingTrackWithPlaylists()
                 }
@@ -560,6 +634,7 @@ public final class MediaControllerModel: ObservableObject {
                 let prev = self.isSignedIn
                 self.isSignedIn = signedIn
                 if signedIn && !prev {
+                    self.isDirectEngineConnected = true
                     self.isWaitingForBrowserSignIn = false
                     self.isInlineSignInActive = false
                     self.browserAuthStatusMessage = nil
@@ -568,7 +643,23 @@ public final class MediaControllerModel: ObservableObject {
                     self.refreshQuickPicks()
                 } else if !signedIn {
                     self.userEmail = nil
+                    if !self.isDirectEngineActive {
+                        self.isDirectEngineConnected = false
+                    }
                 }
+            }
+            .store(in: &cancellables)
+            
+        NotificationCenter.default.publisher(for: Notification.Name("MorphYTMAuthDidComplete"))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                withAnimation(MorphUniversalAnimation.stateExpansion) {
+                    self.isInlineSignInActive = false
+                    self.isWaitingForBrowserSignIn = false
+                }
+                self.refreshPlaylists()
+                self.refreshQuickPicks()
             }
             .store(in: &cancellables)
             
@@ -577,15 +668,19 @@ public final class MediaControllerModel: ObservableObject {
             .sink { [weak self] email in
                 guard let self = self else { return }
                 let oldEmail = self.userEmail
-                self.userEmail = email
-                if let email = email, !email.isEmpty, email != oldEmail {
-                    let cached = YTMUserOfflineStore.shared.getStoredPlaylists(for: email)
-                    if !cached.isEmpty {
-                        self.playlists = cached
+                if let email = email, email.contains("@") {
+                    self.userEmail = email
+                    if email != oldEmail {
+                        let cached = YTMUserOfflineStore.shared.getStoredPlaylists(for: email)
+                        if !cached.isEmpty {
+                            self.playlists = cached
+                        }
+                        if self.isSignedIn {
+                            self.refreshPlaylists()
+                        }
                     }
-                    if self.isSignedIn {
-                        self.refreshPlaylists()
-                    }
+                } else if email == nil {
+                    self.userEmail = nil
                 }
             }
             .store(in: &cancellables)
@@ -623,15 +718,19 @@ public final class MediaControllerModel: ObservableObject {
             .sink { [weak self] profs in
                 guard let self = self else { return }
                 self.profiles = profs
-                self.activeProfile = YTMProfileManager.shared.activeProfile
+                let activeId = YTMProfileManager.shared.activeProfileId
+                self.activeProfile = profs.first { $0.id == activeId } ?? profs.first { $0.isDefault } ?? profs.first
             }
             .store(in: &cancellables)
             
         YTMProfileManager.shared.$activeProfileId
-            .sink { [weak self] _ in
+            .sink { [weak self] newId in
                 guard let self = self else { return }
-                self.activeProfile = YTMProfileManager.shared.activeProfile
-                if let email = self.activeProfile?.email, !email.isEmpty {
+                let resolved = YTMProfileManager.shared.profiles.first { $0.id == newId }
+                    ?? YTMProfileManager.shared.profiles.first { $0.isDefault }
+                    ?? YTMProfileManager.shared.profiles.first
+                self.activeProfile = resolved
+                if let email = resolved?.email, !email.isEmpty, email.contains("@") {
                     let oldEmail = self.userEmail
                     self.userEmail = email
                     if email != oldEmail {
@@ -642,6 +741,19 @@ public final class MediaControllerModel: ObservableObject {
                         if self.isSignedIn {
                             self.refreshPlaylists()
                         }
+                    }
+                }
+            }
+            .store(in: &cancellables)
+            
+        engine.$activeProfile
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] engProfile in
+                guard let self = self else { return }
+                if let prof = engProfile {
+                    self.activeProfile = prof
+                    if self.profiles.isEmpty {
+                        self.profiles = [prof]
                     }
                 }
             }
@@ -679,13 +791,13 @@ public final class MediaControllerModel: ObservableObject {
             .sink { [weak self] err in self?.libraryError = err }
             .store(in: &cancellables)
         
-        // Debounced YouTube Music catalog search driven by the playlist search field.
+        // Debounced YouTube Music catalog search driven by the playlist search field (also handles pasted URLs).
         $playlistSearchQuery
             .dropFirst()
             .removeDuplicates()
             .debounce(for: .milliseconds(350), scheduler: DispatchQueue.main)
             .sink { [weak self] query in
-                self?.runCatalogSearch(query)
+                self?.handleSmartSearchInput(query)
             }
             .store(in: &cancellables)
             
@@ -697,6 +809,40 @@ public final class MediaControllerModel: ObservableObject {
                 }
             }
             .store(in: &cancellables)
+    }
+    
+    private static func queueFingerprint(for items: [YTMPlaylistItem]) -> [String] {
+        items.map { "\($0.id)|\($0.videoId ?? "")|\($0.title)|\($0.artist)" }
+    }
+    
+    private func applyingManualUpNext(
+        _ upNext: [YTMPlaylistItem],
+        to queue: [YTMPlaylistItem],
+        activeTitleNorm: String,
+        activeVideoId: String?
+    ) -> [YTMPlaylistItem] {
+        guard !upNext.isEmpty else { return queue }
+        var result = queue
+        for item in upNext {
+            let itemNorm = Self.normalizeTitle(item.title)
+            result.removeAll { q in
+                q.id == item.id ||
+                (item.videoId?.isEmpty == false && q.videoId == item.videoId) ||
+                (!itemNorm.isEmpty && Self.normalizeTitle(q.title) == itemNorm && q.artist.caseInsensitiveCompare(item.artist) == .orderedSame)
+            }
+        }
+        let activeIdx = result.firstIndex(where: { q in
+            q.isPlaying ||
+            (activeVideoId?.isEmpty == false && q.videoId == activeVideoId) ||
+            (!activeTitleNorm.isEmpty && Self.normalizeTitle(q.title) == activeTitleNorm)
+        })
+        let insertBase = activeIdx.map { min($0 + 1, result.count) } ?? 0
+        for (offset, item) in upNext.enumerated() {
+            var clean = item
+            clean.isPlaying = false
+            result.insert(clean, at: min(insertBase + offset, result.count))
+        }
+        return result
     }
     
     /// Returns strictly user-owned or saved playlists (excluding individual songs, radios, or albums)
@@ -711,13 +857,20 @@ public final class MediaControllerModel: ObservableObject {
     
     /// Records an interaction or play of a playlist to keep recent activity and play counts accurate.
     public func recordPlaylistUsage(for playlistId: String) {
-        if let idx = playlists.firstIndex(where: { $0.id == playlistId }) {
+        let cleanTarget = playlistId.hasPrefix("VL") ? String(playlistId.dropFirst(2)) : playlistId
+        if let idx = playlists.firstIndex(where: {
+            let pClean = $0.id.hasPrefix("VL") ? String($0.id.dropFirst(2)) : $0.id
+            return $0.id == playlistId || pClean == cleanTarget
+        }) {
             playlists[idx].playCount += 1
             playlists[idx].lastPlayedDate = Date()
         }
-        if selectedPlaylist?.id == playlistId {
-            selectedPlaylist?.playCount = (selectedPlaylist?.playCount ?? 0) + 1
-            selectedPlaylist?.lastPlayedDate = Date()
+        if let sel = selectedPlaylist {
+            let selClean = sel.id.hasPrefix("VL") ? String(sel.id.dropFirst(2)) : sel.id
+            if sel.id == playlistId || selClean == cleanTarget {
+                selectedPlaylist?.playCount = (selectedPlaylist?.playCount ?? 0) + 1
+                selectedPlaylist?.lastPlayedDate = Date()
+            }
         }
         YTMUserOfflineStore.shared.recordPlaylistUsage(id: playlistId, email: userEmail ?? activeProfile?.email)
     }
@@ -786,15 +939,45 @@ public final class MediaControllerModel: ObservableObject {
     public var forceDebounceInTests: Bool = false
     
     public func play() {
+        let trimmedTitle = trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasNoTrack = trimmedTitle.isEmpty || trimmedTitle == "YouTube Music" || trimmedTitle == "YouTube Music Connected"
+        if hasNoTrack && !isDirectEngineActive && !(isBrowserConnected && !isDirectEngineConnected) {
+            if !playlist.isEmpty {
+                let target = playlist.first(where: { $0.isPlaying }) ?? playlist[0]
+                playQueueTrack(target)
+                return
+            }
+            if let sel = selectedPlaylist, sel.id != "pl_queue", !sel.tracks.isEmpty {
+                playEntireSelectedPlaylist()
+                return
+            }
+            if let firstPick = quickPicks.first {
+                playQuickPick(firstPick, startRadio: true)
+                return
+            }
+            if let firstPl = playlists.first(where: { !$0.tracks.isEmpty }), let firstTrack = firstPl.tracks.first {
+                activePlaybackPlaylist = firstPl
+                seedQueueFromPlaylist(firstPl, activeItem: firstTrack)
+                let cleanListId = firstPl.playbackListId ?? (firstPl.id.hasPrefix("VL") ? String(firstPl.id.dropFirst(2)) : firstPl.id)
+                startExactTrack(firstTrack, listId: cleanListId, preserveActivePlaylist: true)
+                return
+            }
+            if isSignedIn || engine.isSignedIn {
+                playQuickVibe("supermix")
+                return
+            }
+        }
         userIntentionallyPaused = false
         playResumeLockoutUntil = Date().addingTimeInterval(1.8)
         isPlaying = true
         engine.play()
-        engine.setVolume(volume)
-        if isMuted {
-            engine.setMuted(true)
+        if !isAdPlaying && !engine.trackData.isAdPlaying {
+            engine.setVolume(volume)
+            if isMuted {
+                engine.setMuted(true)
+            }
         }
-        if isBrowserConnected && !isDirectEngineActive {
+        if isBrowserConnected && !isDirectEngineActive && !isDirectEngineConnected {
             executeBrowserPlay()
         }
         if !isTestingEnvironment {
@@ -807,7 +990,7 @@ public final class MediaControllerModel: ObservableObject {
         userIntentionallyPaused = true
         isPlaying = false
         engine.pause()
-        if isBrowserConnected && !isDirectEngineActive {
+        if isBrowserConnected && !isDirectEngineActive && !isDirectEngineConnected {
             executeBrowserPause()
         }
         if !isTestingEnvironment {
@@ -820,9 +1003,12 @@ public final class MediaControllerModel: ObservableObject {
         userIntentionallyPaused = true
         isPlaying = false
         currentTime = 0
-        lastSeekToZeroTime = Date()
+        activeSeekTarget = 0.0
+        activeSeekLockoutUntil = Date().addingTimeInterval(1.8)
+        lastEngineTimeSample = (time: 0.0, date: Date())
+        activePlaybackPlaylist = nil
         engine.stop()
-        if isBrowserConnected && !isDirectEngineActive {
+        if isBrowserConnected && !isDirectEngineActive && !isDirectEngineConnected {
             executeBrowserStop()
         }
         if !isTestingEnvironment {
@@ -852,6 +1038,11 @@ public final class MediaControllerModel: ObservableObject {
     public func handleTrackEnded(force: Bool = false) {
         guard (!isTestingEnvironment && !isTestingSimulation) || force else { return }
         
+        // Never treat an ad fast-forward end as song completion
+        if !force && (isAdPlaying || engine.trackData.isAdPlaying) {
+            return
+        }
+        
         // Exact Track Guarantee: If a new song was just started, ignore any stale ended event from the previous song!
         if !force, let lockout = trackTransitionLockoutUntil, Date() < lockout {
             return
@@ -865,51 +1056,110 @@ public final class MediaControllerModel: ObservableObject {
         lastTrackEndedTime = now
         
         if repeatMode == .one {
-            currentTime = 0
-            lastSeekToZeroTime = Date()
-            seek(to: 0)
+            seek(toSeconds: 0.0)
             play()
+            return
+        }
+        if isQueueCleared && playlist.isEmpty && activePlaybackPlaylist == nil && repeatMode == .off {
+            stop()
             return
         }
         nextTrack()
     }
     
+    private func pickShuffledIndex(in tracks: [YTMPlaylistItem], excluding currentIdx: Int, poolKey: String) -> Int {
+        let count = tracks.count
+        guard count > 1 else { return 0 }
+        if shuffledPoolPlaylistKey != poolKey {
+            shuffledPoolPlaylistKey = poolKey
+            shuffledUnplayedIds = []
+        }
+        let currentId = tracks[currentIdx].id
+        let validIds = Set(tracks.map(\.id))
+        shuffledUnplayedIds.removeAll { $0 == currentId || !validIds.contains($0) }
+        if shuffledUnplayedIds.isEmpty {
+            shuffledUnplayedIds = tracks.indices.filter { $0 != currentIdx }.map { tracks[$0].id }
+        }
+        if let pickedId = shuffledUnplayedIds.randomElement(),
+           let pickedIdx = tracks.firstIndex(where: { $0.id == pickedId }) {
+            shuffledUnplayedIds.removeAll { $0 == pickedId }
+            return pickedIdx
+        }
+        return (currentIdx + 1) % count
+    }
+    
+    private func recordCurrentTrackInHistoryIfNeeded(beforeSwitchingTo targetTitle: String? = nil) {
+        guard !isNavigatingHistory else { return }
+        let trimmed = trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != "YouTube Music", trimmed != "YouTube Music Connected" else { return }
+        if let target = targetTitle, Self.normalizeTitle(trimmed) == Self.normalizeTitle(target) {
+            return
+        }
+        let item = YTMPlaylistItem(
+            id: activeTrackVideoId ?? "hist_\(trimmed)_\(artistName)",
+            title: trimmed,
+            artist: artistName,
+            duration: formatTime(duration),
+            isPlaying: false,
+            videoId: activeTrackVideoId,
+            thumbnailURL: albumArtURL
+        )
+        if let last = playbackHistory.last,
+           Self.normalizeTitle(last.title) == Self.normalizeTitle(item.title),
+           last.videoId == item.videoId {
+            return
+        }
+        playbackHistory.append(item)
+        if playbackHistory.count > 50 {
+            playbackHistory.removeFirst(playbackHistory.count - 50)
+        }
+    }
+    
     public func nextTrack() {
         currentTime = 0.0
-        lastSeekToZeroTime = Date()
+        activeSeekTarget = nil
+        activeSeekLockoutUntil = .distantPast
+        lastEngineTimeSample = (time: 0.0, date: Date())
         engine.trackData.currentTime = 0.0
         
-        // 1. If currently inside an active playlist (and not pl_queue), advance sequentially or randomly through the playlist!
-        if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
+        // 1. If playing inside an active playlist (preferring activePlaybackPlaylist so browsing another playlist never hijacks playback), advance through it
+        let playbackContainer: YTMPlaylist? = {
+            if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
+                return active
+            }
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
+                return sel
+            }
+            return nil
+        }()
+        if let sel = playbackContainer {
             let activeId = activeTrackId(in: sel.tracks)
             let count = sel.tracks.count
             if let currentIdx = sel.tracks.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
-                // Record current track into playback history for previousTrack navigation
-                if currentIdx < count {
-                    playbackHistory.append(sel.tracks[currentIdx])
-                }
+                isNavigatingHistory = true
+                playbackHistory.append(sel.tracks[currentIdx])
                 
-                // Random Next (Shuffle Mode)
                 if isShuffle && count > 1 {
-                    var randomIdx = Int.random(in: 0..<count)
-                    if randomIdx == currentIdx {
-                        randomIdx = (randomIdx + 1) % count
-                    }
+                    let randomIdx = pickShuffledIndex(in: sel.tracks, excluding: currentIdx, poolKey: "pl:\(sel.id)")
                     let nextItem = sel.tracks[randomIdx]
-                    playSongInSelectedPlaylist(nextItem)
+                    playSongInContainer(nextItem, container: sel)
+                    isNavigatingHistory = false
                     return
                 }
                 
                 let nextIdx = currentIdx + 1
                 if nextIdx < count {
                     let nextItem = sel.tracks[nextIdx]
-                    playSongInSelectedPlaylist(nextItem)
+                    playSongInContainer(nextItem, container: sel)
+                    isNavigatingHistory = false
                     return
                 } else if repeatMode == .all {
                     let firstItem = sel.tracks[0]
-                    playSongInSelectedPlaylist(firstItem)
+                    playSongInContainer(firstItem, container: sel)
+                    isNavigatingHistory = false
                     return
                 } else {
+                    isNavigatingHistory = false
                     stop()
                     return
                 }
@@ -920,60 +1170,76 @@ public final class MediaControllerModel: ObservableObject {
         if !playlist.isEmpty {
             let activeId = activeTrackId(in: playlist)
             let count = playlist.count
-            let currentIdx = playlist.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) ?? 0
-            
-            if currentIdx < count {
+            if let currentIdx = playlist.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
+                isNavigatingHistory = true
                 playbackHistory.append(playlist[currentIdx])
-            }
-            
-            // Random Next (Shuffle Mode)
-            if isShuffle && count > 1 {
-                var randomIdx = Int.random(in: 0..<count)
-                if randomIdx == currentIdx {
-                    randomIdx = (randomIdx + 1) % count
+                
+                if isShuffle && count > 1 {
+                    let randomIdx = pickShuffledIndex(in: playlist, excluding: currentIdx, poolKey: "queue")
+                    let nextItem = playlist[randomIdx]
+                    advanceToQueueItem(nextItem, index: randomIdx)
+                    isNavigatingHistory = false
+                    return
                 }
-                let nextItem = playlist[randomIdx]
-                if isDirectEngineActive {
-                    markPlaying(nextItem)
-                    let qIdx = Int(nextItem.id) ?? randomIdx
-                    engine.playQueueIndex(qIdx, videoId: nextItem.videoId, title: nextItem.title, artist: nextItem.artist)
+                
+                let nextIdx = currentIdx + 1
+                if nextIdx < count {
+                    let nextItem = playlist[nextIdx]
+                    advanceToQueueItem(nextItem, index: nextIdx)
+                    isNavigatingHistory = false
+                    return
+                } else if repeatMode == .all {
+                    let firstItem = playlist[0]
+                    advanceToQueueItem(firstItem, index: 0)
+                    isNavigatingHistory = false
+                    return
                 } else {
-                    playQueueTrack(nextItem)
+                    isNavigatingHistory = false
+                    stop()
+                    return
                 }
-                return
-            }
-            
-            let nextIdx = currentIdx + 1
-            if nextIdx < count {
-                let nextItem = playlist[nextIdx]
-                if isDirectEngineActive {
-                    markPlaying(nextItem)
-                    let qIdx = Int(nextItem.id) ?? nextIdx
-                    engine.playQueueIndex(qIdx, videoId: nextItem.videoId, title: nextItem.title, artist: nextItem.artist)
-                } else {
-                    playQueueTrack(nextItem)
-                }
-                return
-            } else if repeatMode == .all {
+            } else if !isDirectEngineActive && !isDirectEngineConnected {
                 let firstItem = playlist[0]
-                if isDirectEngineActive {
-                    markPlaying(firstItem)
-                    let qIdx = Int(firstItem.id) ?? 0
-                    engine.playQueueIndex(qIdx, videoId: firstItem.videoId, title: firstItem.title, artist: firstItem.artist)
-                } else {
-                    playQueueTrack(firstItem)
-                }
-                return
-            } else {
-                stop()
+                isNavigatingHistory = true
+                advanceToQueueItem(firstItem, index: 0)
+                isNavigatingHistory = false
                 return
             }
         }
 
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
+        if !trackTitle.isEmpty && trackTitle != "YouTube Music" {
+            stalePreviousTitle = Self.normalizeTitle(trackTitle)
+            trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
+        }
         if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
             engine.nextTrack()
         } else {
             executeBrowserNextTrack()
+        }
+    }
+    
+    private func advanceToQueueItem(_ item: YTMPlaylistItem, index: Int) {
+        let isManualUpNext = manualUpNextItems.contains(where: {
+            $0.id == item.id || (item.videoId?.isEmpty == false && $0.videoId == item.videoId)
+        })
+        if isManualUpNext {
+            manualUpNextItems.removeAll {
+                $0.id == item.id || (item.videoId?.isEmpty == false && $0.videoId == item.videoId)
+            }
+            if let vid = item.videoId, !vid.isEmpty {
+                markPlaying(item)
+                startExactTrack(item, listId: nil)
+                return
+            }
+        }
+        if isDirectEngineActive || isDirectEngineConnected {
+            markPlaying(item)
+            let qIdx = Int(item.id) ?? index
+            engine.playQueueIndex(qIdx, videoId: item.videoId, title: item.title, artist: item.artist)
+        } else {
+            playQueueTrack(item)
         }
     }
     
@@ -984,70 +1250,87 @@ public final class MediaControllerModel: ObservableObject {
         
         // If track has been playing for more than 3 seconds and this is not an intentional double-click skip, restart current track
         if !isRapidClick && currentTime > 3.0 {
-            stalePreSeekTime = currentTime
-            currentTime = 0.0
-            lastSeekToZeroTime = now
-            seek(to: 0.0)
+            seek(toSeconds: 0.0)
             return
         }
+        
+        let playbackContainer: YTMPlaylist? = {
+            if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
+                return active
+            }
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
+                return sel
+            }
+            return nil
+        }()
         
         // If shuffle is active and history exists, go back to previously played track
         if isShuffle && !playbackHistory.isEmpty {
             let lastTrack = playbackHistory.removeLast()
-            if let sel = selectedPlaylist, sel.tracks.contains(where: { $0.id == lastTrack.id }) {
-                playSongInSelectedPlaylist(lastTrack)
+            if let sel = playbackContainer, sel.tracks.contains(where: {
+                $0.id == lastTrack.id ||
+                (lastTrack.videoId?.isEmpty == false && $0.videoId == lastTrack.videoId) ||
+                Self.normalizeTitle($0.title) == Self.normalizeTitle(lastTrack.title)
+            }) {
+                isNavigatingHistory = true
+                playSongInContainer(lastTrack, container: sel)
+                isNavigatingHistory = false
                 return
-            } else if playlist.contains(where: { $0.id == lastTrack.id }) {
-                markPlaying(lastTrack)
-                if isDirectEngineActive {
-                    let qIdx = Int(lastTrack.id) ?? 0
-                    engine.playQueueIndex(qIdx, videoId: lastTrack.videoId, title: lastTrack.title, artist: lastTrack.artist)
-                } else {
-                    playQueueTrack(lastTrack)
-                }
+            } else if let qIdxMatch = playlist.firstIndex(where: {
+                $0.id == lastTrack.id ||
+                (lastTrack.videoId?.isEmpty == false && $0.videoId == lastTrack.videoId) ||
+                Self.normalizeTitle($0.title) == Self.normalizeTitle(lastTrack.title)
+            }) {
+                isNavigatingHistory = true
+                advanceToQueueItem(playlist[qIdxMatch], index: qIdxMatch)
+                isNavigatingHistory = false
                 return
             }
         }
         
-        // Continuous Playback / Direct Queue Backward Advance:
-        if let sel = selectedPlaylist, !sel.tracks.isEmpty {
+        // Continuous Playback / Direct Queue Backward Advance (excluding pl_queue so Queue view falls through to playlist):
+        if let sel = playbackContainer {
             let activeId = activeTrackId(in: sel.tracks)
             if let currentIdx = sel.tracks.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
                 let prevIdx = currentIdx - 1
                 if prevIdx >= 0 {
                     let prevItem = sel.tracks[prevIdx]
-                    playSongInSelectedPlaylist(prevItem)
+                    isNavigatingHistory = true
+                    playSongInContainer(prevItem, container: sel)
+                    isNavigatingHistory = false
                     return
                 } else if repeatMode == .all {
                     let lastItem = sel.tracks[sel.tracks.count - 1]
-                    playSongInSelectedPlaylist(lastItem)
+                    isNavigatingHistory = true
+                    playSongInContainer(lastItem, container: sel)
+                    isNavigatingHistory = false
+                    return
+                } else {
+                    seek(toSeconds: 0.0)
                     return
                 }
             }
-        } else if !playlist.isEmpty {
+        }
+        
+        if !playlist.isEmpty {
             let activeId = activeTrackId(in: playlist)
             if let currentIdx = playlist.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
                 let prevIdx = currentIdx - 1
                 if prevIdx >= 0 {
                     let prevItem = playlist[prevIdx]
-                    markPlaying(prevItem)
-                    if isDirectEngineActive {
-                        let qIdx = Int(prevItem.id) ?? prevIdx
-                        engine.playQueueIndex(qIdx, videoId: prevItem.videoId, title: prevItem.title, artist: prevItem.artist)
-                    } else {
-                        playQueueTrack(prevItem)
-                    }
+                    isNavigatingHistory = true
+                    advanceToQueueItem(prevItem, index: prevIdx)
+                    isNavigatingHistory = false
                     return
                 } else if repeatMode == .all {
                     let lastIdx = playlist.count - 1
                     let lastItem = playlist[lastIdx]
-                    markPlaying(lastItem)
-                    if isDirectEngineActive {
-                        let qIdx = Int(lastItem.id) ?? lastIdx
-                        engine.playQueueIndex(qIdx, videoId: lastItem.videoId, title: lastItem.title, artist: lastItem.artist)
-                    } else {
-                        playQueueTrack(lastItem)
-                    }
+                    isNavigatingHistory = true
+                    advanceToQueueItem(lastItem, index: lastIdx)
+                    isNavigatingHistory = false
+                    return
+                } else {
+                    seek(toSeconds: 0.0)
                     return
                 }
             }
@@ -1066,6 +1349,9 @@ public final class MediaControllerModel: ObservableObject {
             triggerOfflineHandling(for: vibe)
             return
         }
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
+        activePlaybackPlaylist = nil
         userIntentionallyPaused = false
         isPlaying = true
         engine.playVibe(vibe)
@@ -1080,32 +1366,48 @@ public final class MediaControllerModel: ObservableObject {
             triggerOfflineHandling(for: query)
             return
         }
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
+        activePlaybackPlaylist = nil
         userIntentionallyPaused = false
         isPlaying = true
         engine.playSearch(query: query)
     }
     
     public func seek(to progressFraction: Double) {
+        guard !progressFraction.isNaN, !progressFraction.isInfinite else { return }
         let clamped = max(0, min(1, progressFraction))
-        currentTime = clamped * duration
-        if isDirectEngineActive {
-            engine.seek(to: currentTime)
-        }
-        executeBrowserSeek(to: currentTime)
+        let targetSeconds = duration > 0 ? clamped * duration : 0.0
+        applySeek(toSeconds: targetSeconds)
     }
     
     public func seek(toSeconds seconds: Double) {
-        guard duration > 0 else {
-            currentTime = max(0, seconds)
-            return
-        }
-        let clamped = max(0, min(duration, seconds))
-        seek(to: clamped / duration)
+        guard !seconds.isNaN, !seconds.isInfinite else { return }
+        let targetSeconds = duration > 0 ? max(0, min(duration, seconds)) : max(0, seconds)
+        applySeek(toSeconds: targetSeconds)
     }
     
     public func seekRelative(deltaSeconds: Double) {
-        guard duration > 0 else { return }
-        seek(toSeconds: currentTime + deltaSeconds)
+        guard !deltaSeconds.isNaN, !deltaSeconds.isInfinite else { return }
+        let base = activeSeekTarget ?? currentTime
+        let rawTarget = max(0, base + deltaSeconds)
+        let targetSeconds = duration > 0 ? min(duration, rawTarget) : rawTarget
+        applySeek(toSeconds: targetSeconds)
+    }
+    
+    private func applySeek(toSeconds targetSeconds: Double) {
+        currentTime = targetSeconds
+        activeSeekTarget = targetSeconds
+        activeSeekLockoutUntil = Date().addingTimeInterval(1.8)
+        lastEngineTimeSample = (time: targetSeconds, date: Date())
+        if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
+            engine.seek(to: targetSeconds)
+        } else {
+            executeBrowserSeek(to: targetSeconds)
+        }
+        if !isTestingEnvironment {
+            NowPlayingManager.shared.updateNowPlayingInfo()
+        }
     }
     
     public func triggerVolumeHUD() {
@@ -1151,20 +1453,31 @@ public final class MediaControllerModel: ObservableObject {
             isMuted = false
             systemAudio.setMuted(false)
         }
-        if isDirectEngineActive {
-            engine.setVolume(volume)
+        let adActive = isAdPlaying || engine.trackData.isAdPlaying
+        if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
+            if !adActive {
+                engine.setVolume(volume)
+                if volume > 0 && !isMuted {
+                    engine.setMuted(false)
+                }
+            }
+        } else if !adActive {
+            executeBrowserVolume(volume)
         }
-        executeBrowserVolume(volume)
         systemAudio.setSystemVolume(volume)
         triggerVolumeHUD()
     }
     
     public func toggleMute() {
         isMuted.toggle()
-        if isDirectEngineActive {
-            engine.setMuted(isMuted)
+        let adActive = isAdPlaying || engine.trackData.isAdPlaying
+        if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
+            if !adActive {
+                engine.setMuted(isMuted)
+            }
+        } else if !adActive {
+            executeBrowserMute(isMuted)
         }
-        executeBrowserMute(isMuted)
         systemAudio.setMuted(isMuted)
         triggerVolumeHUD()
     }
@@ -1225,13 +1538,17 @@ public final class MediaControllerModel: ObservableObject {
         self.volume = clamped
         self.isMuted = newMuted
         
-        // Auto-correct YouTube Music player
-        if isDirectEngineActive {
-            engine.setVolume(clamped)
-            engine.setMuted(newMuted)
+        // Auto-correct YouTube Music player (never unmute an active ad)
+        let adActive = isAdPlaying || engine.trackData.isAdPlaying
+        if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
+            if !adActive {
+                engine.setVolume(clamped)
+                engine.setMuted(newMuted)
+            }
+        } else if !adActive {
+            executeBrowserVolume(clamped)
+            executeBrowserMute(newMuted)
         }
-        executeBrowserVolume(clamped)
-        executeBrowserMute(newMuted)
         triggerVolumeHUD()
     }
     
@@ -1395,7 +1712,21 @@ public final class MediaControllerModel: ObservableObject {
     
     public func refreshQuickPicks() {
         let eng = engine
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            if self.isSignedIn || eng.isSignedIn {
+                await eng.refreshQuickPicks()
+                if !eng.quickPicks.isEmpty {
+                    self.quickPicks = eng.quickPicks
+                    return
+                }
+            }
+            let browserPicks = await self.scrapeQuickPicksFromBrowsers()
+            if !browserPicks.isEmpty {
+                self.quickPicks = browserPicks
+                self.engine.quickPicks = browserPicks
+                return
+            }
             await eng.refreshQuickPicks()
         }
     }
@@ -1406,7 +1737,14 @@ public final class MediaControllerModel: ObservableObject {
     /// 2. Stale WebKit updates from previous tracks are ignored.
     /// 3. In-flight ended events from previous tracks cannot skip to another track.
     /// 4. Radio automix queues (RDAMVM) are NEVER used to hijack direct playback.
-    public func startExactTrack(_ track: YTMPlaylistItem, listId: String? = nil) {
+    public func startExactTrack(_ track: YTMPlaylistItem, listId: String? = nil, preserveActivePlaylist: Bool = false) {
+        recordCurrentTrackInHistoryIfNeeded(beforeSwitchingTo: track.title)
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
+        if !preserveActivePlaylist {
+            activePlaybackPlaylist = nil
+        }
+        
         if !trackTitle.isEmpty && trackTitle != "YouTube Music" && Self.normalizeTitle(trackTitle) != Self.normalizeTitle(track.title) {
             stalePreviousTitle = Self.normalizeTitle(trackTitle)
             trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
@@ -1421,7 +1759,9 @@ public final class MediaControllerModel: ObservableObject {
             albumArtURL = thumb
         }
         currentTime = 0
-        lastSeekToZeroTime = Date()
+        activeSeekTarget = nil
+        activeSeekLockoutUntil = .distantPast
+        lastEngineTimeSample = (time: 0.0, date: Date())
         duration = track.durationSeconds > 0 ? Double(track.durationSeconds) : 180.0
         isPlaying = true
         userIntentionallyPaused = false
@@ -1440,6 +1780,14 @@ public final class MediaControllerModel: ObservableObject {
         // Route to external browser session when internal engine is completely unauthenticated and browser is connected
         if isBrowserConnected && !engine.isSignedIn && engine.accountTier == .unknown {
             sourceName = "YouTube Music • Browser"
+            if let vid = track.videoId, !vid.isEmpty {
+                executeBrowserPlayTrack(videoId: vid, listId: listId)
+            } else {
+                let query = "\(track.title) \(track.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+                if !query.isEmpty {
+                    executeBrowserSearch(query: query)
+                }
+            }
         } else {
             sourceName = "YouTube Music Direct"
             if let vid = track.videoId, !vid.isEmpty {
@@ -1459,6 +1807,8 @@ public final class MediaControllerModel: ObservableObject {
             triggerOfflineHandling(for: track.title)
             return
         }
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
         guard let vid = track.videoId, !vid.isEmpty else {
             let query = "\(track.title) \(track.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
             if !query.isEmpty {
@@ -1606,6 +1956,9 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     private func markPlaying(_ item: YTMPlaylistItem) {
+        recordCurrentTrackInHistoryIfNeeded()
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
         userIntentionallyPaused = false
         if !trackTitle.isEmpty && trackTitle != "YouTube Music" && Self.normalizeTitle(trackTitle) != Self.normalizeTitle(item.title) {
             stalePreviousTitle = Self.normalizeTitle(trackTitle)
@@ -1619,7 +1972,9 @@ public final class MediaControllerModel: ObservableObject {
             albumArtURL = thumb
         }
         currentTime = 0
-        lastSeekToZeroTime = Date()
+        activeSeekTarget = nil
+        activeSeekLockoutUntil = .distantPast
+        lastEngineTimeSample = (time: 0.0, date: Date())
         if item.durationSeconds > 0 {
             duration = Double(item.durationSeconds)
         }
@@ -1638,6 +1993,12 @@ public final class MediaControllerModel: ObservableObject {
                 sel.tracks[i].isPlaying = (sel.tracks[i].id == item.id || (item.videoId != nil && sel.tracks[i].videoId == item.videoId) || (sel.tracks[i].title == item.title && sel.tracks[i].artist == item.artist))
             }
             selectedPlaylist = sel
+        }
+        if var active = activePlaybackPlaylist {
+            for i in 0..<active.tracks.count {
+                active.tracks[i].isPlaying = (active.tracks[i].id == item.id || (item.videoId != nil && active.tracks[i].videoId == item.videoId) || (active.tracks[i].title == item.title && active.tracks[i].artist == item.artist))
+            }
+            activePlaybackPlaylist = active
         }
         syncPlayingTrackWithPlaylists()
         YTMUserOfflineStore.shared.recordTrack(item)
@@ -1680,20 +2041,29 @@ public final class MediaControllerModel: ObservableObject {
     
     /// The currently active videoId resolved from engine trackData or playing queue item.
     public var activeTrackVideoId: String? {
+        if let lockout = trackTransitionLockoutUntil, Date() < lockout,
+           let pending = pendingTargetTrack?.videoId, !pending.isEmpty {
+            return pending
+        }
+        let currentTitleClean = Self.normalizeTitle(trackTitle)
         if let vid = engine.trackData.videoId, !vid.isEmpty {
             return vid
         }
         if let pending = pendingTargetTrack?.videoId, !pending.isEmpty {
-            return pending
+            let pendingClean = Self.normalizeTitle(pendingTargetTrack?.title ?? "")
+            if pendingClean.isEmpty || pendingClean == currentTitleClean || currentTitleClean.isEmpty {
+                return pending
+            }
         }
-        if let qItem = playlist.first(where: { $0.isPlaying }), let vid = qItem.videoId, !vid.isEmpty {
-            return vid
-        }
-        let currentTitleClean = Self.normalizeTitle(trackTitle)
         if !currentTitleClean.isEmpty,
            let match = playlist.first(where: { Self.normalizeTitle($0.title) == currentTitleClean }),
            let vid = match.videoId, !vid.isEmpty {
             return vid
+        }
+        if let qItem = playlist.first(where: { $0.isPlaying }), let vid = qItem.videoId, !vid.isEmpty {
+            if currentTitleClean.isEmpty || Self.normalizeTitle(qItem.title) == currentTitleClean {
+                return vid
+            }
         }
         return nil
     }
@@ -1824,19 +2194,52 @@ public final class MediaControllerModel: ObservableObject {
         }
     }
     
-    public func playSongInSelectedPlaylist(_ item: YTMPlaylistItem) {
+    private func playbackListId(for pl: YTMPlaylist?) -> String? {
+        guard let sel = pl, sel.kind != .artist, sel.kind != .queue, sel.id != "pl_queue", sel.id != "pl_quickpicks" else { return nil }
+        let raw = sel.playbackListId ?? (sel.kind == .playlist ? sel.id : nil)
+        guard let r = raw else { return nil }
+        return r.hasPrefix("VL") ? String(r.dropFirst(2)) : r
+    }
+    
+    private func seedQueueFromPlaylist(_ pl: YTMPlaylist, activeItem: YTMPlaylistItem) {
+        let deduped = YTMPlaylistItem.deduplicate(pl.tracks)
+        guard !deduped.isEmpty else { return }
+        var seeded = deduped
+        for i in 0..<seeded.count {
+            seeded[i].isPlaying = (seeded[i].id == activeItem.id ||
+                (activeItem.videoId?.isEmpty == false && seeded[i].videoId == activeItem.videoId) ||
+                (seeded[i].title == activeItem.title && seeded[i].artist == activeItem.artist))
+        }
+        if !manualUpNextItems.isEmpty {
+            seeded = applyingManualUpNext(
+                manualUpNextItems,
+                to: seeded,
+                activeTitleNorm: Self.normalizeTitle(activeItem.title),
+                activeVideoId: activeItem.videoId
+            )
+        }
+        self.playlist = seeded
+        self.lastProcessedQueueIds = seeded.map(\.id)
+        self.lastProcessedQueueFingerprint = Self.queueFingerprint(for: seeded)
+    }
+    
+    private func playSongInContainer(_ item: YTMPlaylistItem, container: YTMPlaylist?) {
         currentTime = 0.0
-        lastSeekToZeroTime = Date()
+        activeSeekTarget = nil
+        activeSeekLockoutUntil = .distantPast
+        lastEngineTimeSample = (time: 0.0, date: Date())
         engine.trackData.currentTime = 0.0
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
         
-        if let sel = selectedPlaylist {
+        if let sel = container {
             recordPlaylistUsage(for: sel.id)
         }
-        if selectedPlaylist?.id == "pl_quickpicks" {
+        if container?.id == "pl_quickpicks" {
             playQuickPick(item, startRadio: true)
             return
         }
-        if selectedPlaylist?.id == "pl_downloads" {
+        if container?.id == "pl_downloads" {
             playDownloadedTrack(item)
             return
         }
@@ -1854,7 +2257,7 @@ public final class MediaControllerModel: ObservableObject {
         }
         markPlaying(item)
         
-        if selectedPlaylist?.id == "pl_queue" || rightDeckSection == .queue {
+        if container?.id == "pl_queue" || (container == nil && rightDeckSection == .queue) {
             // Live queue: play by exact queue index or fallback to direct videoId
             if let idx = Int(item.id) {
                 engine.playQueueIndex(idx, videoId: item.videoId, title: item.title, artist: item.artist)
@@ -1867,43 +2270,61 @@ public final class MediaControllerModel: ObservableObject {
             } else {
                 playSearch("\(item.title) \(item.artist)")
             }
+            return
+        }
+        
+        if let sel = container, sel.id != "pl_queue" {
+            var updatedContainer = sel
+            for i in 0..<updatedContainer.tracks.count {
+                updatedContainer.tracks[i].isPlaying = (
+                    updatedContainer.tracks[i].id == item.id ||
+                    (item.videoId != nil && updatedContainer.tracks[i].videoId == item.videoId) ||
+                    (updatedContainer.tracks[i].title == item.title && updatedContainer.tracks[i].artist == item.artist)
+                )
+            }
+            seedQueueFromPlaylist(updatedContainer, activeItem: item)
+            let listId = playbackListId(for: updatedContainer)
+            if let vid = item.videoId, !vid.isEmpty {
+                startExactTrack(item, listId: listId)
+            } else {
+                playSearch("\(item.title) \(item.artist)")
+            }
+            // Restore activePlaybackPlaylist after startExactTrack/playSearch clears it
+            activePlaybackPlaylist = updatedContainer
+            syncPlayingTrackWithPlaylists()
         } else if let vid = item.videoId, !vid.isEmpty {
-            // Direct playback of the exact clicked track in the playlist container (without radio hijack)
-            startExactTrack(item, listId: selectedPlaybackListId)
+            startExactTrack(item, listId: nil)
         } else {
-            // Never blindly click random DOM list items on unrelated pages; search and play exact track
             playSearch("\(item.title) \(item.artist)")
         }
     }
     
+    public func playSongInSelectedPlaylist(_ item: YTMPlaylistItem) {
+        playSongInContainer(item, container: selectedPlaylist)
+    }
+    
     public func playEntireSelectedPlaylist() {
         guard let sel = selectedPlaylist, let first = sel.tracks.first else { return }
-        recordPlaylistUsage(for: sel.id)
-        if sel.id == "pl_quickpicks" {
-            playQuickPick(first, startRadio: true)
-            return
-        }
-        if sel.id == "pl_downloads" {
-            playDownloadedTrack(first)
-            return
-        }
-        if isOffline {
-            triggerOfflineHandling(for: sel.title)
-            return
-        }
-        if first.videoId != nil, sel.id != "pl_queue" {
-            markPlaying(first)
-            startExactTrack(first, listId: selectedPlaybackListId)
-            return
-        }
-        playSongInSelectedPlaylist(first)
-        engine.playEntirePlaylist()
+        let startTrack: YTMPlaylistItem = (isShuffle && sel.tracks.count > 1 && sel.id != "pl_queue")
+            ? (sel.tracks.randomElement() ?? first)
+            : first
+        playSongInContainer(startTrack, container: sel)
     }
     
     /// Inserts a song into the live queue immediately after the currently active playing song.
     public func playNext(_ track: YTMPlaylistItem) {
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
+        
         var cleanTrack = track
         cleanTrack.isPlaying = false
+        
+        manualUpNextItems.removeAll(where: {
+            $0.id == track.id ||
+            (track.videoId?.isEmpty == false && $0.videoId == track.videoId) ||
+            (Self.normalizeTitle($0.title) == Self.normalizeTitle(track.title) && $0.artist.caseInsensitiveCompare(track.artist) == .orderedSame)
+        })
+        manualUpNextItems.append(cleanTrack)
         
         let activeId = activeTrackId(in: playlist)
         // Remove prior occurrence to prevent duplicates in queue
@@ -1916,6 +2337,9 @@ public final class MediaControllerModel: ObservableObject {
             playlist.insert(cleanTrack, at: 0)
         }
         
+        lastProcessedQueueIds = playlist.map(\.id)
+        lastProcessedQueueFingerprint = Self.queueFingerprint(for: playlist)
+        
         // Persist offline queue snapshot
         YTMUserOfflineStore.shared.recordTracks(playlist)
         
@@ -1923,13 +2347,15 @@ public final class MediaControllerModel: ObservableObject {
         if let sel = selectedPlaylist, sel.id == "pl_queue" {
             var updated = sel
             updated.tracks = playlist
+            updated.trackCount = playlist.count
             selectedPlaylist = updated
         }
     }
     // MARK: - Browser playlist scraping (ground truth from user's actual signed-in browser)
 
     /// JS that scrapes all playlists from the YouTube Music library page.
-    /// Covers library grid cards, responsive list items, and sidebar nav entries.
+    /// Covers sidebar nav entries, responsive list items, and library grid cards.
+    /// Excludes video playlists and prioritizes authentic YouTube Music playlists.
     nonisolated private static func buildLibraryPlaylistJS() -> String {
         return """
         (function() {
@@ -1956,17 +2382,65 @@ public final class MediaControllerModel: ObservableObject {
                 if (!id) return true;
                 return id.indexOf('RD') === 0 || id.indexOf('MPRE') === 0 || id.indexOf('OLAK') === 0 || id.indexOf('RDEM') === 0;
             }
+            function isVideoPlaylist(title, subtitle) {
+                var t = (title || '').toLowerCase().trim();
+                var s = (subtitle || '').toLowerCase().trim();
+                if (t === 'liked music' || t === 'bài hát đã thích' || t === 'episodes for later' || t === 'tập để xem sau' || t.indexOf('recap') !== -1) {
+                    return false;
+                }
+                var videoKeywords = [
+                    'bản tin bóng đá', 'bản tin thể thao', 'bóng đá', 'football', 'soccer',
+                    'premier league', 'v-league', 'champions league', 'tvh sports', 'hoàng trí công',
+                    'highlight bóng đá', 'highlights', 'nhận định', 'bình luận',
+                    'bản tin', 'tin tức', 'thời sự', 'tin nóng', 'breaking news',
+                    'aprende inglés', 'media hora de inglés', 'tiếng anh', 'học tiếng',
+                    'bài giảng', 'khóa học', 'khoá học', 'tutorial', 'tutorials', 'how to',
+                    'course', 'lecture', 'lesson', 'grammar',
+                    'khám phá vùng tối', 'khám phá', 'trùm cuối tv', 'trùm cuối', 'vùng tối',
+                    'kể chuyện', 'vụ án', 'bí ẩn', 'documentary', 'true crime',
+                    'tóm tắt phim', 'review phim', 'phimmoi', 'gameplay', 'walkthrough',
+                    'playthrough', 'vlog', 'unboxing', 'reaction'
+                ];
+                for (var v = 0; v < videoKeywords.length; v++) {
+                    if (t.indexOf(videoKeywords[v]) !== -1 || s.indexOf(videoKeywords[v]) !== -1) return true;
+                }
+                if (s.indexOf(' tv') !== -1 || s.indexOf(' sports') !== -1 || s.indexOf(' channel') !== -1 || s.indexOf(' official') !== -1) return true;
+                if (s.indexOf('video') !== -1 || s.indexOf('videos') !== -1) return true;
+                var musicWords = ['music', 'song', 'songs', 'track', 'tracks', 'bài hát', 'ca khúc', 'nhạc', 'soundtrack', 'ost', 'album', 'recap', 'remix', 'audio'];
+                for (var m = 0; m < musicWords.length; m++) {
+                    if (t.indexOf(musicWords[m]) !== -1 || (s.indexOf(musicWords[m]) !== -1 && s !== 'playlist')) return false;
+                }
+                return false;
+            }
             function push(id, title, subtitle, thumb, browseId, playId) {
                 var clean = id;
                 if (clean.indexOf('VL') === 0) clean = clean.substring(2);
                 if (!clean || !title || isExcluded(clean) || !isUserPlaylist(clean)) return;
+                if (isVideoPlaylist(title, subtitle)) return;
                 if (seen[clean]) return;
                 seen[clean] = true;
                 var bId = browseId || (clean === 'LM' || clean === 'LL' || clean === 'WL' ? 'VL' + clean : 'VL' + clean);
                 out.push({ id: clean, title: title.trim(), subtitle: (subtitle || 'Playlist').trim(), thumbnailURL: thumb || null, browseId: bId, playbackListId: playId || clean });
             }
 
-            // --- Strategy 1: Library grid (ytmusic-two-row-item-renderer on /library/playlists page) ---
+            // --- Strategy 1: Sidebar nav guide entries (ground truth user music playlists on music.youtube.com) ---
+            var guideItems = document.querySelectorAll('ytmusic-guide-entry-renderer');
+            for (var g = 0; g < guideItems.length; g++) {
+                var ge = guideItems[g];
+                var ga = ge.querySelector('a[href]');
+                if (!ga) continue;
+                var ghref = ga.getAttribute('href') || '';
+                var gid = cleanId(ghref);
+                if (!gid) continue;
+                var gtitleEl = ge.querySelector('yt-formatted-string') || ge.querySelector('.title') || ga;
+                var gtitle = gtitleEl ? (gtitleEl.innerText || gtitleEl.textContent || '').trim() : '';
+                var gImg = ge.querySelector('img[src]');
+                var gThumb = gImg ? gImg.getAttribute('src') : null;
+                if (gThumb && gThumb.indexOf('data:') === 0) gThumb = null;
+                push(gid, gtitle, 'Playlist', gThumb, null, null);
+            }
+
+            // --- Strategy 2: Library grid (ytmusic-two-row-item-renderer on /library/playlists page) ---
             var gridCards = document.querySelectorAll('ytmusic-two-row-item-renderer');
             for (var i = 0; i < gridCards.length; i++) {
                 var c = gridCards[i];
@@ -1992,7 +2466,7 @@ public final class MediaControllerModel: ObservableObject {
                 push(id, title, sub, thumb, null, null);
             }
 
-            // --- Strategy 2: Responsive list items ---
+            // --- Strategy 3: Responsive list items ---
             var listItems = document.querySelectorAll('ytmusic-responsive-list-item-renderer');
             for (var j = 0; j < listItems.length; j++) {
                 var item = listItems[j];
@@ -2009,20 +2483,6 @@ public final class MediaControllerModel: ObservableObject {
                 if (cols.length > 0) iTitle = (cols[0].innerText || cols[0].textContent || '').trim();
                 var iSub = cols.length > 1 ? (cols[1].innerText || cols[1].textContent || '').trim() : 'Playlist';
                 push(iid, iTitle, iSub, null, null, null);
-            }
-
-            // --- Strategy 3: Sidebar nav guide entries (recently used playlists) ---
-            var guideItems = document.querySelectorAll('ytmusic-guide-entry-renderer');
-            for (var g = 0; g < guideItems.length; g++) {
-                var ge = guideItems[g];
-                var ga = ge.querySelector('a[href]');
-                if (!ga) continue;
-                var ghref = ga.getAttribute('href') || '';
-                var gid = cleanId(ghref);
-                if (!gid) continue;
-                var gtitleEl = ge.querySelector('yt-formatted-string') || ge.querySelector('.title');
-                var gtitle = gtitleEl ? (gtitleEl.innerText || gtitleEl.textContent || '').trim() : '';
-                push(gid, gtitle, 'Playlist', null, null, null);
             }
 
             console.log('[Morph] library scrape found ' + out.length + ' playlists');
@@ -2131,6 +2591,271 @@ public final class MediaControllerModel: ObservableObject {
         }
     }
 
+    /// JS that scrapes personalized recommendations ("Listen again", "Song mixes", "Quick picks") from the YouTube Music home page,
+    /// with fallback to currently playing track and Up Next queue if the user is on a /watch?v= player tab.
+    nonisolated private static func buildHomeQuickPicksJS() -> String {
+        return """
+        (function() {
+            var out = [];
+            var seen = {};
+            function cleanText(el) {
+                return el ? (el.innerText || el.textContent || '').trim() : '';
+            }
+            function extractVideoId(el) {
+                if (!el) return null;
+                if (el.data && el.data.playlistItemData && el.data.playlistItemData.videoId) {
+                    return el.data.playlistItemData.videoId;
+                }
+                var a = el.querySelector('a[href*="watch?v="], ytmusic-play-button-renderer [href*="watch?v="]');
+                if (a) {
+                    var m = (a.getAttribute('href') || '').match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                    if (m) return m[1];
+                }
+                var nav = el.getAttribute('data-video-id') || el.getAttribute('video-id');
+                if (nav) return nav;
+                return null;
+            }
+            function cleanArtist(sub) {
+                if (!sub) return 'YouTube Music';
+                var segs = sub.split('•');
+                var good = [];
+                for (var i = 0; i < segs.length; i++) {
+                    var s = segs[i].trim();
+                    var lower = s.toLowerCase();
+                    if (lower === 'song' || lower === 'bài hát' || lower === 'video' || lower === 'single' || lower === 'album' || lower === 'episode' || lower === 'podcast') continue;
+                    if (/^[0-9.,]+\\s*[kmbtr.]*\\s*(views|plays|lượt xem|lượt nghe|lượt phát|người đăng ký|subscribers|listeners)/i.test(lower)) continue;
+                    if (/^[0-9.,]+\\s*(triệu|tr\\.|k|m|b)/i.test(lower)) continue;
+                    if (/^[0-9.,]+[kmb]$/i.test(lower)) continue;
+                    if (/^\\d{1,2}(:\\d{2}){1,2}$/.test(s)) continue;
+                    if (/^(19|20)\\d{2}$/.test(s)) continue;
+                    good.push(s);
+                }
+                return good.length > 0 ? good[0] : 'YouTube Music';
+            }
+
+            // Strategy 1: Home page shelves (priority shelves first: "Listen again", "Quick picks", "Song mixes")
+            var shelves = Array.from(document.querySelectorAll('ytmusic-carousel-shelf-renderer, ytmusic-shelf-renderer'));
+            function shelfScore(shelf) {
+                var headerEl = shelf.querySelector('.header, yt-formatted-string.title, .title, .title-text');
+                var hText = (cleanText(headerEl)).toLowerCase();
+                if (hText.indexOf('listen again') !== -1 || hText.indexOf('nghe lại') !== -1) return 100;
+                if (hText.indexOf('quick pick') !== -1 || hText.indexOf('lựa chọn nhanh') !== -1) return 90;
+                if (hText.indexOf('song mixes') !== -1 || hText.indexOf('danh sách bài hát kết hợp') !== -1 || hText.indexOf('danh sách bài hát') !== -1) return 85;
+                if (hText.indexOf('mixed for') !== -1 || hText.indexOf('dành cho bạn') !== -1 || hText.indexOf('favorites') !== -1) return 70;
+                if (hText.indexOf('recommend') !== -1 || hText.indexOf('start radio') !== -1 || hText.indexOf('similar to') !== -1) return 60;
+                return 10;
+            }
+
+            shelves.sort(function(a, b) {
+                return shelfScore(b) - shelfScore(a);
+            });
+
+            for (var s = 0; s < shelves.length; s++) {
+                var shelf = shelves[s];
+                var items = shelf.querySelectorAll('ytmusic-responsive-list-item-renderer, ytmusic-two-row-item-renderer');
+                for (var i = 0; i < items.length; i++) {
+                    var item = items[i];
+                    var titleEl = item.querySelector('.title a, .title, yt-formatted-string.title');
+                    var title = cleanText(titleEl);
+                    if (!title || title.toLowerCase() === 'advertisement') continue;
+                    
+                    var subEl = item.querySelector('.subtitle, .byline, yt-formatted-string.byline');
+                    var subtitle = cleanText(subEl);
+                    var artist = cleanArtist(subtitle);
+                    
+                    var vid = extractVideoId(item);
+                    var img = item.querySelector('img');
+                    var thumb = img ? (img.getAttribute('src') || img.src) : null;
+                    if (thumb && thumb.indexOf('data:') === 0) thumb = null;
+                    
+                    var key = (vid || (title + '_' + artist)).toLowerCase();
+                    if (!seen[key]) {
+                        seen[key] = true;
+                        out.push({
+                            id: vid ? ('browser_' + vid) : ('browser_item_' + out.length),
+                            title: title,
+                            artist: artist,
+                            duration: '3:30',
+                            videoId: vid,
+                            thumbnailURL: thumb
+                        });
+                    }
+                }
+                if (out.length >= 15) break;
+            }
+
+            // Strategy 2: If on a /watch?v= player tab or if home shelves returned empty, extract from player queue & playing track
+            if (out.length === 0) {
+                // Check currently playing track in ytmusic-player-bar
+                var playerBar = document.querySelector('ytmusic-player-bar');
+                if (playerBar) {
+                    var pbTitleEl = playerBar.querySelector('.title, yt-formatted-string.title');
+                    var pbTitle = cleanText(pbTitleEl);
+                    var pbBylineEl = playerBar.querySelector('.byline, yt-formatted-string.byline');
+                    var pbArtist = cleanArtist(cleanText(pbBylineEl));
+                    var pbImg = playerBar.querySelector('img.image, .thumbnail img');
+                    var pbThumb = pbImg ? (pbImg.getAttribute('src') || pbImg.src) : null;
+                    if (pbThumb && pbThumb.indexOf('data:') === 0) pbThumb = null;
+                    
+                    var pbVid = null;
+                    var pbMatch = window.location.href.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+                    if (pbMatch) pbVid = pbMatch[1];
+                    
+                    if (pbTitle && pbTitle.toLowerCase() !== 'youtube music') {
+                        var pbKey = (pbVid || (pbTitle + '_' + pbArtist)).toLowerCase();
+                        seen[pbKey] = true;
+                        out.push({
+                            id: pbVid ? ('browser_' + pbVid) : ('browser_item_' + out.length),
+                            title: pbTitle,
+                            artist: pbArtist,
+                            duration: '3:30',
+                            videoId: pbVid,
+                            thumbnailURL: pbThumb
+                        });
+                    }
+                }
+
+                // Check Up Next queue items (ytmusic-player-queue-item)
+                var queueItems = document.querySelectorAll('ytmusic-player-queue-item, ytmusic-playlist-panel-video-renderer');
+                for (var q = 0; q < queueItems.length; q++) {
+                    var qItem = queueItems[q];
+                    var qTitleEl = qItem.querySelector('.song-title, .title, yt-formatted-string.title');
+                    var qTitle = cleanText(qTitleEl);
+                    if (!qTitle) continue;
+                    
+                    var qBylineEl = qItem.querySelector('.byline, yt-formatted-string.byline, .author');
+                    var qArtist = cleanArtist(cleanText(qBylineEl));
+                    var qVid = extractVideoId(qItem);
+                    var qImg = qItem.querySelector('img');
+                    var qThumb = qImg ? (qImg.getAttribute('src') || qImg.src) : null;
+                    if (qThumb && qThumb.indexOf('data:') === 0) qThumb = null;
+                    
+                    var qKey = (qVid || (qTitle + '_' + qArtist)).toLowerCase();
+                    if (!seen[qKey]) {
+                        seen[qKey] = true;
+                        out.push({
+                            id: qVid ? ('browser_' + qVid) : ('browser_item_' + out.length),
+                            title: qTitle,
+                            artist: qArtist,
+                            duration: '3:30',
+                            videoId: qVid,
+                            thumbnailURL: qThumb
+                        });
+                    }
+                    if (out.length >= 15) break;
+                }
+            }
+
+            return JSON.stringify(out);
+        })()
+        """
+    }
+
+    /// Scrapes personalized Home Quick Picks / "Listen again" / "Song mixes" directly from open YouTube Music browser tabs.
+    public func scrapeQuickPicksFromBrowsers() async -> [YTMPlaylistItem] {
+        guard !isTestingEnvironment else { return [] }
+
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let jsExtract = Self.buildHomeQuickPicksJS()
+                let escapedJS = jsExtract
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+
+                let chromiumApps: [(bundleId: String, appName: String)] = [
+                    ("com.google.Chrome", "Google Chrome"),
+                    ("com.brave.Browser", "Brave Browser"),
+                    ("com.microsoft.edgemac", "Microsoft Edge"),
+                    ("company.thebrowser.Browser", "Arc")
+                ]
+
+                func parseResult(_ res: String?) -> [YTMPlaylistItem]? {
+                    guard let r = res, !r.isEmpty,
+                          let data = r.data(using: .utf8),
+                          let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+                          !arr.isEmpty else { return nil }
+                    var parsed: [YTMPlaylistItem] = []
+                    for d in arr {
+                        guard let t = d["title"] as? String, !t.isEmpty else { continue }
+                        let id = (d["id"] as? String) ?? UUID().uuidString
+                        let a = (d["artist"] as? String) ?? "YouTube Music"
+                        let dur = (d["duration"] as? String) ?? "3:30"
+                        let v = d["videoId"] as? String
+                        let thumb = d["thumbnailURL"] as? String
+                        parsed.append(YTMPlaylistItem(
+                            id: id,
+                            title: t,
+                            artist: a,
+                            duration: dur,
+                            isPlaying: false,
+                            videoId: v,
+                            thumbnailURL: thumb
+                        ))
+                    }
+                    return parsed.isEmpty ? nil : parsed
+                }
+
+                for entry in chromiumApps where !NSRunningApplication.runningApplications(withBundleIdentifier: entry.bundleId).isEmpty {
+                    let appName = entry.appName
+                    let script = """
+                    tell application "\(appName)"
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                if (URL of t) contains "music.youtube.com" then
+                                    try
+                                        set res to (execute t javascript "\(escapedJS)")
+                                        if res is not "" and res is not "[]" and res is not "null" then
+                                            return res
+                                        end if
+                                    end try
+                                end if
+                            end repeat
+                        end repeat
+                    end tell
+                    return ""
+                    """
+                    if let res = MorphAppleScriptRunner.run(script, timeout: 3.0),
+                       let picks = parseResult(res) {
+                        print("[Morph BrowserScrape] ✅ \(appName): \(picks.count) home quick picks/listen again from existing tab")
+                        continuation.resume(returning: picks)
+                        return
+                    }
+                }
+
+                // Safari fallback
+                if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty {
+                    let script = """
+                    tell application "Safari"
+                        repeat with w in windows
+                            repeat with t in tabs of w
+                                if (URL of t) contains "music.youtube.com" then
+                                    try
+                                        set res to (do JavaScript "\(escapedJS)" in t)
+                                        if res is not "" and res is not "[]" and res is not "null" then
+                                            return res
+                                        end if
+                                    end try
+                                end if
+                            end repeat
+                        end repeat
+                    end tell
+                    return ""
+                    """
+                    if let res = MorphAppleScriptRunner.run(script, timeout: 3.0),
+                       let picks = parseResult(res) {
+                        print("[Morph BrowserScrape] ✅ Safari: \(picks.count) home quick picks/listen again from existing tab")
+                        continuation.resume(returning: picks)
+                        return
+                    }
+                }
+
+                continuation.resume(returning: [])
+            }
+        }
+    }
+
     /// Refreshes playlists: internal YouTube Music engine is PRIMARY ground truth when authenticated.
     /// Falls back to browser scraping or InnerTube when unauthenticated.
     public func refreshPlaylists() {
@@ -2144,7 +2869,7 @@ public final class MediaControllerModel: ObservableObject {
                 print("[Morph Playlists] ✅ Direct engine authenticated — refreshing user library playlists")
                 await eng.refreshLibraryPlaylists()
                 if !eng.userPlaylists.isEmpty {
-                    self.playlists = eng.userPlaylists
+                    self.mergePlaylists(eng.userPlaylists)
                 }
                 self.isLoadingPlaylists = false
                 return
@@ -2351,9 +3076,37 @@ public final class MediaControllerModel: ObservableObject {
         return YTMPlaylistItem.deduplicate(playlist)
     }
     
+    public func clearQueue() {
+        let activeTitleNorm = Self.normalizeTitle(trackTitle)
+        self.clearedQueueTrackKey = "\(activeTitleNorm)|\(activeTrackVideoId ?? "")"
+        self.suppressedQueueFingerprint = Self.queueFingerprint(for: engine.trackData.queue)
+        self.isQueueCleared = true
+        self.manualUpNextItems = []
+        self.playlist = []
+        self.lastProcessedQueueIds = []
+        self.lastProcessedQueueFingerprint = []
+        self.activePlaybackPlaylist = nil
+        self.engine.trackData.queue = []
+        if var sel = selectedPlaylist, sel.id == "pl_queue" {
+            sel.tracks = []
+            sel.trackCount = 0
+            self.selectedPlaylist = sel
+        }
+        if !isTestingEnvironment {
+            self.engine.evaluate("""
+            (function() {
+                var clearBtn = document.querySelector('ytmusic-player-queue #clear-button, ytmusic-player-queue button[aria-label*="Clear" i], ytmusic-player-queue yt-button-renderer[aria-label*="Clear" i] button');
+                if (clearBtn) { clearBtn.click(); }
+            })();
+            """)
+        }
+    }
+    
     public func playQueueTrack(_ item: YTMPlaylistItem) {
         currentTime = 0.0
-        lastSeekToZeroTime = Date()
+        activeSeekTarget = nil
+        activeSeekLockoutUntil = .distantPast
+        lastEngineTimeSample = (time: 0.0, date: Date())
         engine.trackData.currentTime = 0.0
         
         if isOffline {
@@ -2385,6 +3138,7 @@ public final class MediaControllerModel: ObservableObject {
         if isLiked && isDisliked {
             isDisliked = false
         }
+        likeLockoutUntil = Date().addingTimeInterval(2.0)
         engine.toggleLike()
     }
     
@@ -2393,6 +3147,7 @@ public final class MediaControllerModel: ObservableObject {
         if isDisliked && isLiked {
             isLiked = false
         }
+        likeLockoutUntil = Date().addingTimeInterval(2.0)
         engine.toggleDislike()
     }
     
@@ -2400,7 +3155,7 @@ public final class MediaControllerModel: ObservableObject {
         isShuffle = enable
         shuffleLockoutUntil = Date().addingTimeInterval(2.5)
         triggerShuffleHUD()
-        if isDirectEngineActive || isDirectEngineConnected {
+        if isDirectEngineActive || isDirectEngineConnected || engine.isSignedIn || !isBrowserConnected {
             engine.setShuffle(enable)
         } else {
             executeBrowserShuffle(enable)
@@ -2415,7 +3170,7 @@ public final class MediaControllerModel: ObservableObject {
         repeatMode = newMode
         repeatModeLockoutUntil = Date().addingTimeInterval(2.5)
         triggerRepeatHUD()
-        if isDirectEngineActive || isDirectEngineConnected {
+        if isDirectEngineActive || isDirectEngineConnected || engine.isSignedIn || !isBrowserConnected {
             engine.setRepeatMode(newMode)
         } else {
             executeBrowserRepeat(newMode)
@@ -2426,34 +3181,77 @@ public final class MediaControllerModel: ObservableObject {
         setRepeatMode(repeatMode.next)
     }
     
+    public func cycleRepeatMode() {
+        toggleRepeat()
+    }
+    
     // MARK: - Direct & Browser-Based Authentication & Tab Management
     public func openSignIn() {
         withAnimation(MorphUniversalAnimation.stateExpansion) {
             isInlineSignInActive = true
         }
         isWaitingForBrowserSignIn = true
-        browserAuthStatusMessage = "Sign in to Google directly in Morph."
+        browserAuthStatusMessage = "Sign in to Google via the Morph YouTube Music window."
         engine.loadGoogleSignInInline()
         if let ctrl = MorphController.shared {
+            NSApp.activate(ignoringOtherApps: true)
             ctrl.panel?.ignoresMouseEvents = false
             ctrl.panel?.makeKeyAndOrderFront(nil)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                let authWv = self.engine.effectiveAuthWebView
+                ctrl.panel?.makeFirstResponder(authWv)
+            }
         }
     }
     
     public func signOut() {
         isInlineSignInActive = false
+        isProfileSwitcherOpen = false
         isSignedIn = false
         userEmail = nil
+        accountTier = .unknown
         activeProfile = nil
+        profiles = []
         trackTitle = ""
         artistName = ""
         albumArtURL = nil
         isPlaying = false
+        userIntentionallyPaused = false
+        isAdPlaying = false
+        isLiked = false
+        isDisliked = false
+        likeLockoutUntil = nil
         currentTime = 0
         duration = 0
+        activeSeekTarget = nil
+        activeSeekLockoutUntil = .distantPast
+        lastEngineTimeSample = nil
+        isDirectEngineConnected = false
+        isBrowserConnected = false
+        sourceName = "YouTube Music Direct"
         YTMProfileManager.shared.clearAllProfiles()
         playlists = []
+        playlist = []
         selectedPlaylist = nil
+        activePlaybackPlaylist = nil
+        manualUpNextItems = []
+        playbackHistory = []
+        lastProcessedQueueIds = []
+        lastProcessedQueueFingerprint = []
+        lastProcessedTrackTitle = ""
+        lastProcessedTrackSignature = ""
+        isQueueCleared = false
+        clearedQueueTrackKey = ""
+        suppressedQueueFingerprint = nil
+        pendingTargetTrack = nil
+        trackTransitionLockoutUntil = nil
+        stalePreviousTitle = ""
+        playResumeLockoutUntil = nil
+        isSearchingPlaylists = false
+        isSearchingSongs = false
+        songSearchQuery = ""
+        activeSearchCategory = .all
+        clearPlaylistSearch()
         isWaitingForBrowserSignIn = false
         browserAuthStatusMessage = nil
         engine.signOut()
@@ -2478,12 +3276,11 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func addNewProfile() {
-        let newP = YTMProfileManager.shared.addProfile(email: "", displayName: "New Profile")
-        switchProfile(to: newP)
         openSignIn()
     }
     
     public func importBrowserProfile(email: String, displayName: String) {
+        guard !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let p = YTMProfileManager.shared.addProfile(email: email, displayName: displayName, isChromeImported: true)
         switchProfile(to: p)
     }
@@ -2526,7 +3323,7 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func openPlayerWindow() {
-        openSignIn()
+        engine.showPlayerWindow()
     }
     
     // MARK: - Ambient Visualizer
@@ -2686,10 +3483,11 @@ public final class MediaControllerModel: ObservableObject {
             await MainActor.run {
                 guard !self.engine.trackData.isPlaying, !self.userIntentionallyPaused else { return }
                 self.isBrowserConnected = true
-                self.isSignedIn = true
                 self.sourceName = "YouTube Music • \(wsDetection.browser)"
                 if wsDetection.tier != .unknown && self.accountTier != wsDetection.tier {
                     self.accountTier = wsDetection.tier
+                    self.engine.accountTier = wsDetection.tier
+                    YTMProfileManager.shared.updateActiveProfileTier(wsDetection.tier)
                 }
                 self.isAdPlaying = wsDetection.isAd
                 if wsDetection.isAd {
@@ -2726,11 +3524,11 @@ public final class MediaControllerModel: ObservableObject {
             await MainActor.run {
                 guard !self.userIntentionallyPaused, !(self.isDirectEngineActive && self.engine.trackData.isPlaying) else { return }
                 self.isBrowserConnected = true
-                self.isSignedIn = true
                 self.sourceName = "YouTube Music • \(scriptResult.browser)"
                 if scriptResult.tier == .premium {
                     self.accountTier = .premium
                     self.engine.accountTier = .premium
+                    YTMProfileManager.shared.updateActiveProfileTier(.premium)
                 }
                 self.parseTabTitle(scriptResult.tabTitle, source: "YouTube Music • \(scriptResult.browser)")
                 if self.playlists.isEmpty {
@@ -2841,10 +3639,20 @@ public final class MediaControllerModel: ObservableObject {
         guard !engine.trackData.isPlaying, !self.userIntentionallyPaused, !self.isDirectEngineActive else { return }
         self.sourceName = source
         self.isBrowserConnected = true
-        self.isSignedIn = true
         
         var clean = rawTitle.replacingOccurrences(of: " - YouTube Music", with: "")
         clean = clean.replacingOccurrences(of: "YouTube Music", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        let lowerClean = clean.lowercased()
+        let isAd = rawTitle.localizedCaseInsensitiveContains("Advertisement")
+            || lowerClean == "advertisement"
+            || lowerClean.hasPrefix("advertisement ")
+            || lowerClean == "ad"
+        if isAd {
+            self.isAdPlaying = true
+            return
+        }
+        self.isAdPlaying = false
         
         if clean.isEmpty {
             if self.trackTitle.isEmpty {
@@ -2971,7 +3779,7 @@ public final class MediaControllerModel: ObservableObject {
     
     private func executeBrowserSeek(to seconds: TimeInterval) {
         guard !isDirectEngineActive && !isTestingEnvironment else { return }
-        runBrowserJavaScriptAcrossTabs("var v = document.querySelector('video'); if (v) { v.currentTime = \(seconds); }")
+        runBrowserJavaScriptAcrossTabs("(function() { var p = document.getElementById('movie_player') || document.querySelector('#movie_player'); if (p && typeof p.seekTo === 'function') { try { p.seekTo(\(seconds), true); } catch(e) {} } var v = document.querySelector('video'); if (v) { v.currentTime = \(seconds); } })();")
     }
     
     private func executeBrowserVolume(_ vol: Double) {
@@ -2991,7 +3799,7 @@ public final class MediaControllerModel: ObservableObject {
 
     private func executeBrowserRepeat(_ mode: YTMRepeatMode) {
         guard !isDirectEngineActive && !isTestingEnvironment else { return }
-        let js = "(function() { var v = document.querySelector('video'); if (v) { v.loop = (\(mode == .one)); } var btn = document.querySelector('ytmusic-player-bar .repeat') || document.querySelector('#right-controls .repeat') || document.querySelector('.repeat'); if (btn) { var inner = btn.querySelector('button, #button') || btn; var getMode = function() { var l = ((btn.getAttribute('aria-label')||'') + ' ' + (inner.getAttribute('aria-label')||'') + ' ' + (btn.getAttribute('title')||'')).toLowerCase(); if (l.indexOf('one')!==-1 || l.indexOf('1')!==-1 || l.indexOf('một')!==-1) return 'one'; if (l.indexOf('all')!==-1 || l.indexOf('tất cả')!==-1) return 'all'; return 'off'; }; var target = '\(mode.rawValue)'; var cur = getMode(); var clicks = 0; if (cur !== target) { if (cur === 'off') clicks = (target === 'all' ? 1 : 2); else if (cur === 'all') clicks = (target === 'one' ? 1 : 2); else if (cur === 'one') clicks = (target === 'off' ? 1 : 2); } for (var i = 0; i < clicks; i++) { (function(d){ setTimeout(function(){ (inner || btn).click(); }, d); })(i * 120); } } })();"
+        let js = "(function() { var btn = document.querySelector('ytmusic-player-bar .repeat') || document.querySelector('#right-controls .repeat') || document.querySelector('.repeat'); if (btn) { var inner = btn.querySelector('button, #button') || btn; var getMode = function() { var l = ((btn.getAttribute('aria-label')||'') + ' ' + (inner.getAttribute('aria-label')||'') + ' ' + (btn.getAttribute('title')||'')).toLowerCase(); if ((/\\b(one|1)\\b/i.test(l) || l.indexOf('một')!==-1) && !/\\bnone\\b/i.test(l)) return 'one'; if (/\\ball\\b/i.test(l) || l.indexOf('tất cả')!==-1) return 'all'; return 'off'; }; var target = '\(mode.rawValue)'; var cur = getMode(); var clicks = 0; if (cur !== target) { if (cur === 'off') clicks = (target === 'all' ? 1 : 2); else if (cur === 'all') clicks = (target === 'one' ? 1 : 2); else if (cur === 'one') clicks = (target === 'off' ? 1 : 2); } for (var i = 0; i < clicks; i++) { (function(d){ setTimeout(function(){ (inner || btn).click(); }, d); })(i * 120); } } })();"
         runBrowserJavaScriptAcrossTabs(js)
     }
     
@@ -3003,7 +3811,7 @@ public final class MediaControllerModel: ObservableObject {
         if let list = listId, !list.isEmpty {
             targetURL += "&list=\(list)"
         }
-        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: cleanVid)
+        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: cleanVid, listId: listId)
     }
     
     public func executeBrowserSearch(query: String) {
@@ -3012,10 +3820,10 @@ public final class MediaControllerModel: ObservableObject {
         guard !clean.isEmpty else { return }
         let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clean
         let targetURL = "https://music.youtube.com/search?q=\(encoded)"
-        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: nil)
+        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: nil, listId: nil)
     }
     
-    private func runBrowserNavigationAcrossTabs(targetURL: String, videoId: String?) {
+    private func runBrowserNavigationAcrossTabs(targetURL: String, videoId: String?, listId: String? = nil) {
         guard !isTestingEnvironment else { return }
         let chromiumApps: [(bundleId: String, appName: String)] = [
             ("com.google.Chrome", "Google Chrome"),
@@ -3026,7 +3834,11 @@ public final class MediaControllerModel: ObservableObject {
         
         let jsSnippet: String
         if let vid = videoId, !vid.isEmpty {
-            jsSnippet = "(function() { var p = document.getElementById('movie_player'); if (p && typeof p.loadVideoById === 'function') { p.loadVideoById('\(vid)'); } else { window.location.href = '\(targetURL)'; } })();"
+            if let list = listId, !list.isEmpty {
+                jsSnippet = "(function() { var p = document.getElementById('movie_player'); if (p && typeof p.loadVideoById === 'function') { p.loadVideoById({ videoId: '\(vid)', list: '\(list)', listType: 'playlist' }); } else { window.location.href = '\(targetURL)'; } })();"
+            } else {
+                jsSnippet = "(function() { var p = document.getElementById('movie_player'); if (p && typeof p.loadVideoById === 'function') { p.loadVideoById('\(vid)'); } else { window.location.href = '\(targetURL)'; } })();"
+            }
         } else {
             jsSnippet = "window.location.href = '\(targetURL)';"
         }

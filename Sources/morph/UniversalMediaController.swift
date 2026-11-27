@@ -72,9 +72,10 @@ public final class UniversalMediaController {
             return
         }
         
-        // 2. If Morph is actively playing sound, it owns the active playback -> pause Morph!
+        // 2. If Morph is actively playing sound, or owns an intentionally paused direct session in Morph, do not hijack F8
         let isMorphPlaying = model.isGlassMusicPlaying || model.media.isEffectivelyPlaying
-        if isMorphPlaying {
+        let hasPausedDirectSession = model.media.userIntentionallyPaused && (model.media.isDirectEngineConnected || model.media.duration > 0)
+        if isMorphPlaying || hasPausedDirectSession || (model.isGlassIslandEnabled && model.glassIslandState == .music) {
             completion(false)
             return
         }

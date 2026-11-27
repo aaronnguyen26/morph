@@ -640,4 +640,143 @@ final class YTMQuickPicksTests: XCTestCase {
         let p3 = result.playlists.first(where: { $0.id == "PLwatch555" })
         XCTAssertEqual(p3?.browseId, "VLPLwatch555")
     }
+
+    // MARK: - 6. Signed-In Shelves & Clean Artist Extraction Tests
+
+    func testParseQuickPicksPrioritizesListenAgainAndSongMixesOverTrending() {
+        let trendingShelf: [String: Any] = [
+            "musicCarouselShelfRenderer": [
+                "header": [
+                    "musicCarouselShelfBasicHeaderRenderer": [
+                        "title": ["runs": [["text": "Top Music Videos & Trending"]]]
+                    ]
+                ],
+                "contents": [
+                    [
+                        "musicResponsiveListItemRenderer": [
+                            "playlistItemData": ["videoId": "v_trend1"],
+                            "flexColumns": [
+                                ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [["text": "Generic Trending Hit"]]]]],
+                                ["musicResponsiveListItemFlexColumnRenderer": ["text": ["runs": [["text": "Popular Artist • 100M views"]]]]]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let listenAgainShelf: [String: Any] = [
+            "musicCarouselShelfRenderer": [
+                "header": [
+                    "musicCarouselShelfBasicHeaderRenderer": [
+                        "title": ["runs": [["text": "Nghe lại"]]],
+                        "strapline": ["runs": [["text": "Listen again"]]]
+                    ]
+                ],
+                "contents": [
+                    [
+                        "musicTwoRowItemRenderer": [
+                            "title": ["runs": [["text": "Housewife"]]],
+                            "subtitle": ["runs": [["text": "Song • Djo • 3:20"]]],
+                            "navigationEndpoint": ["watchEndpoint": ["videoId": "vid_housewife"]]
+                        ]
+                    ],
+                    [
+                        "musicTwoRowItemRenderer": [
+                            "title": ["runs": [["text": "Không Buông"]]],
+                            "subtitle": ["runs": [["text": "Bài hát • Vũ • 4:15"]]],
+                            "navigationEndpoint": ["watchEndpoint": ["videoId": "vid_khong_buong"]]
+                        ]
+                    ],
+                    [
+                        "musicTwoRowItemRenderer": [
+                            "title": ["runs": [["text": "Snowman"]]],
+                            "subtitle": ["runs": [["text": "Song • Sia • 2:45"]]],
+                            "navigationEndpoint": ["watchEndpoint": ["videoId": "vid_snowman"]]
+                        ]
+                    ],
+                    [
+                        "musicTwoRowItemRenderer": [
+                            "title": ["runs": [["text": "Wrong Time"]]],
+                            "subtitle": ["runs": [["text": "Song • Mondo Grosso • 3:55"]]],
+                            "navigationEndpoint": ["watchEndpoint": ["videoId": "vid_wrong_time"]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        // Document where trending appears before personalized "Nghe lại" (Listen again)
+        let doc: [String: Any] = [
+            "contents": [
+                "singleColumnBrowseResultsRenderer": [
+                    "tabs": [[
+                        "tabRenderer": [
+                            "content": [
+                                "sectionListRenderer": [
+                                    "contents": [trendingShelf, listenAgainShelf]
+                                ]
+                            ]
+                        ]
+                    ]]
+                ]
+            ]
+        ]
+
+        let picks = YTMParser.parseQuickPicks(doc)
+        XCTAssertFalse(picks.isEmpty)
+        XCTAssertEqual(picks.count, 4, "Must prioritize personalized 'Nghe lại' (Listen again) shelf over generic trending")
+        XCTAssertEqual(picks[0].title, "Housewife")
+        XCTAssertEqual(picks[0].artist, "Djo", "Artist must be clean (no 'Song •')")
+        XCTAssertEqual(picks[1].title, "Không Buông")
+        XCTAssertEqual(picks[1].artist, "Vũ", "Artist must be clean (no 'Bài hát •')")
+        XCTAssertEqual(picks[2].title, "Snowman")
+        XCTAssertEqual(picks[2].artist, "Sia")
+        XCTAssertEqual(picks[3].title, "Wrong Time")
+        XCTAssertEqual(picks[3].artist, "Mondo Grosso")
+    }
+
+    func testSongMixesShelfParsingAndCleanArtistWithViewCounts() {
+        let songMixesShelf: [String: Any] = [
+            "musicCarouselShelfRenderer": [
+                "header": [
+                    "musicCarouselShelfBasicHeaderRenderer": [
+                        "title": ["runs": [["text": "Song mixes"]]]
+                    ]
+                ],
+                "contents": [
+                    [
+                        "musicTwoRowItemRenderer": [
+                            "title": ["runs": [["text": "Playing God"]]],
+                            "subtitle": ["runs": [["text": "Song • Polyphia • 108M views"]]],
+                            "navigationEndpoint": ["watchEndpoint": ["videoId": "vid_playing_god"]]
+                        ]
+                    ],
+                    [
+                        "musicTwoRowItemRenderer": [
+                            "title": ["runs": [["text": "Go Easy"]]],
+                            "subtitle": ["runs": [["text": "Song • Matt Maltese • 50M plays"]]],
+                            "navigationEndpoint": ["watchEndpoint": ["videoId": "vid_go_easy"]]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+
+        let doc: [String: Any] = [
+            "contents": [songMixesShelf]
+        ]
+
+        let picks = YTMParser.parseQuickPicks(doc)
+        XCTAssertEqual(picks.count, 2)
+        XCTAssertEqual(picks[0].title, "Playing God")
+        XCTAssertEqual(picks[0].artist, "Polyphia", "Artist must not contain 'Song •' or '• 108M views'")
+        XCTAssertFalse(picks[0].artist.contains("Song"), "Must not contain 'Song'")
+        XCTAssertFalse(picks[0].artist.contains("108M"), "Must not contain view count")
+
+        XCTAssertEqual(picks[1].title, "Go Easy")
+        XCTAssertEqual(picks[1].artist, "Matt Maltese", "Artist must not contain 'Song •' or '• 50M plays'")
+        XCTAssertFalse(picks[1].artist.contains("Song"), "Must not contain 'Song'")
+        XCTAssertFalse(picks[1].artist.contains("50M"), "Must not contain play count")
+    }
 }

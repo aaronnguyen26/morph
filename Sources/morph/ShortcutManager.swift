@@ -161,7 +161,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
         navMenu.addItem(navCalendarItem)
         
         navMenu.addItem(NSMenuItem.separator())
-        let navBackItem = NSMenuItem(title: "Back to Home", action: #selector(navBack), keyEquivalent: "[")
+        let navBackItem = NSMenuItem(title: "Back to Home", action: #selector(navBack), keyEquivalent: "")
         navBackItem.target = self
         navMenu.addItem(navBackItem)
         
@@ -223,8 +223,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
         timerToggleItem.target = self
         controlsMenu.addItem(timerToggleItem)
         
-        let timerResetItem = NSMenuItem(title: "Reset Focus Timer", action: #selector(resetTimer), keyEquivalent: "R")
-        timerResetItem.keyEquivalentModifierMask = [.command, .shift]
+        let timerResetItem = NSMenuItem(title: "Reset Focus Timer", action: #selector(resetTimer), keyEquivalent: "")
         timerResetItem.target = self
         controlsMenu.addItem(timerResetItem)
         
@@ -333,35 +332,36 @@ public final class ShortcutManager: NSObject, ObservableObject {
     private var swallowedSystemMediaKeyCodes: Set<Int32> = []
     private var swallowedVirtualKeyCodes: Set<Int64> = []
     private var lastDirectMediaKeyTimestamp: Date = .distantPast
+    private var lastHardwareTrackSkipTimestamp: Date = .distantPast
     
-    /// Returns true whenever Morph owns an active playback session, or when the user is actively
+    /// Returns true whenever Morph owns an active or intentionally paused playback session, or when the user is actively
     /// interacting with Morph in the foreground.
-    /// When Morph is in the background and NOT actively playing, this returns false so F8 (Play/Pause)
-    /// passes directly to external apps (such as a YouTube video or music in Chrome, Safari, Spotify)
-    /// that started first, allowing macOS to pause/play external media without Morph hijacking it.
+    /// When Morph is idle in the background with no active or paused track, this returns false so F8 (Play/Pause)
+    /// passes directly to external apps (such as a YouTube video or music in Chrome, Safari, Spotify).
     public func hasControllableMediaSession(for model: NotchModel?) -> Bool {
         guard let model = model else { return false }
         
-        // 1. In automated unit test environments, retain session control for mock assertions
-        if MorphEnvironment.isTestingEnvironment {
-            return model.media.isEffectivelyPlaying || model.isGlassMusicPlaying || (model.media.userIntentionallyPaused && model.media.duration > 0) || (!model.media.trackTitle.isEmpty && model.media.trackTitle != "YouTube Music" && model.media.duration > 0)
-        }
-        
-        // 2. If Morph is actively playing sound, Morph owns the active playback session and must capture F8 to pause
+        // 1. If Morph is actively playing sound, Morph owns the active playback session and must capture F7/F8/F9
         if model.media.isEffectivelyPlaying || model.isGlassMusicPlaying {
             return true
         }
         
-        // 3. If Morph is currently active/focused or expanded directly in the music tab, the user is intentionally interacting with Morph
+        // 2. If Morph has a paused track session (user paused in Morph or loaded track in engine), keep F7/F8/F9 ownership
+        let cleanTitle = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasLoadedTrack = !cleanTitle.isEmpty && cleanTitle != "YouTube Music" && model.media.duration > 0
+        if (model.media.userIntentionallyPaused && (model.media.duration > 0 || model.media.isDirectEngineConnected))
+            || (hasLoadedTrack && (MorphEnvironment.isTestingEnvironment || model.media.isDirectEngineConnected)) {
+            return true
+        }
+        
+        // 3. If Morph is currently active/focused or Music view (Classic or Glass Island) is open, the user is targeting Morph
         let isMorphFocused = NSApp.isActive || controller?.panel.isKeyWindow == true
-        let isMusicTabOpen = model.isExpanded && (model.selectedTab == .music || (model.isGlassIslandEnabled && model.glassIslandState == .music))
+        let isMusicTabOpen = (model.isGlassIslandEnabled && model.glassIslandState == .music) || (model.isExpanded && model.selectedTab == .music)
         if isMorphFocused || isMusicTabOpen {
             return true
         }
         
-        // 4. In all other cases (e.g. Morph is in the background and NOT currently playing):
-        // Morph yields F8 entirely so external media (YouTube videos in Chrome/Safari, Spotify, etc.)
-        // that started first can be paused/controlled natively by macOS without interference!
+        // 4. Otherwise Morph is genuinely idle in the background: yield hardware media keys to external players
         return false
     }
     
@@ -422,7 +422,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                         if !isRepeat {
                             lastDirectMediaKeyTimestamp = Date()
                             executeOnMainSync {
-                                self.nextTrack()
+                                self.triggerHardwareNextTrack()
                             }
                         }
                         return nil
@@ -442,7 +442,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                         if !isRepeat {
                             lastDirectMediaKeyTimestamp = Date()
                             executeOnMainSync {
-                                self.prevTrack()
+                                self.triggerHardwarePrevTrack()
                             }
                         }
                         return nil
@@ -502,7 +502,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                     if !isAutoRepeat {
                         lastDirectMediaKeyTimestamp = Date()
                         executeOnMainSync {
-                            self.nextTrack()
+                            self.triggerHardwareNextTrack()
                         }
                     }
                     return nil
@@ -515,7 +515,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                     if !isAutoRepeat {
                         lastDirectMediaKeyTimestamp = Date()
                         executeOnMainSync {
-                            self.prevTrack()
+                            self.triggerHardwarePrevTrack()
                         }
                     }
                     return nil
@@ -563,6 +563,10 @@ public final class ShortcutManager: NSObject, ObservableObject {
             if event.type == .systemDefined {
                 // If active CGEventTap is installed, it already intercepts and swallows systemDefined events
                 guard self.eventTapPort == nil else { return }
+                guard event.subtype.rawValue == 8 else { return }
+                let keyCode = Int32((event.data1 & 0xFFFF0000) >> 16)
+                // Only handle media transport keys globally (volume/mute are handled by macOS OSD)
+                guard keyCode == 16 || keyCode == 17 || keyCode == 18 || keyCode == 19 || keyCode == 20 else { return }
                 Task { @MainActor in
                     guard self.hasControllableMediaSession(for: self.model) else { return }
                     self.handleSystemDefinedEvent(event)
@@ -601,14 +605,12 @@ public final class ShortcutManager: NSObject, ObservableObject {
             
         case 17, 19: // NX_KEYTYPE_NEXT / NX_KEYTYPE_FAST (F9 Next Track)
             lastDirectMediaKeyTimestamp = Date()
-            nextTrack()
-            lastTriggeredShortcut = "F9 Next"
+            triggerHardwareNextTrack()
             return true
             
         case 18, 20: // NX_KEYTYPE_PREVIOUS / NX_KEYTYPE_REWIND (F7 Previous Track)
             lastDirectMediaKeyTimestamp = Date()
-            prevTrack()
-            lastTriggeredShortcut = "F7 Previous"
+            triggerHardwarePrevTrack()
             return true
             
         case 0: // NX_KEYTYPE_SOUND_UP
@@ -633,6 +635,19 @@ public final class ShortcutManager: NSObject, ObservableObject {
     public func handleKeyEvent(_ event: NSEvent) -> Bool {
         guard let model = model else { return false }
         
+        // If inline Google Sign-In is active in Morph Island, route ALL keyboard events directly
+        // to the authentication web view (allowing unrestricted typing, editing, Enter, Tab, Arrow keys),
+        // except Escape which cancels inline sign-in cleanly.
+        if model.media.isInlineSignInActive {
+            if event.keyCode == 53 { // Escape
+                withAnimation(MorphUniversalAnimation.stateExpansion) {
+                    model.media.isInlineSignInActive = false
+                }
+                return true
+            }
+            return false
+        }
+        
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isCmd = flags.contains(.command)
         let isShift = flags.contains(.shift)
@@ -647,8 +662,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
         if !isCmd && !isCtrl && !isOpt {
             if isF7 {
                 lastDirectMediaKeyTimestamp = Date()
-                prevTrack()
-                lastTriggeredShortcut = "F7 Previous"
+                triggerHardwarePrevTrack()
                 return true
             }
             if isF8 {
@@ -658,17 +672,18 @@ public final class ShortcutManager: NSObject, ObservableObject {
             }
             if isF9 {
                 lastDirectMediaKeyTimestamp = Date()
-                nextTrack()
-                lastTriggeredShortcut = "F9 Next"
+                triggerHardwareNextTrack()
                 return true
             }
         }
         
         // Check if user is typing in a text field or text editor
         let isEditingText: Bool = {
-            let responder = controller?.panel.firstResponder ?? NSApp.keyWindow?.firstResponder
-            if let r = responder {
-                return r is NSTextView || r is NSTextField
+            if let r = NSApp.keyWindow?.firstResponder, r is NSTextView || r is NSTextField {
+                return true
+            }
+            if let r = controller?.panel.firstResponder, r is NSTextView || r is NSTextField {
+                return true
             }
             return false
         }()
@@ -714,6 +729,37 @@ public final class ShortcutManager: NSObject, ObservableObject {
 
         // 2. Escape: Dismiss search, timer popup, reset spotlight bar, dismiss command bar, close contextual feature, return to home, or collapse island
         if event.keyCode == 53 { // Escape
+            if model.isGlassIslandEnabled && model.glassIslandState == .music {
+                if model.media.isProfileSwitcherOpen {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        model.media.isProfileSwitcherOpen = false
+                    }
+                    lastTriggeredShortcut = "Esc Switcher"
+                    return true
+                }
+                if model.glassSelectedPlaylist != nil {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        model.selectGlassPlaylist(nil)
+                    }
+                    lastTriggeredShortcut = "Esc Playlist"
+                    return true
+                }
+                if !model.glassMusicSearchText.isEmpty || !model.media.searchResults.isEmpty || !model.media.searchSuggestions.isEmpty {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        model.glassMusicSearchText = ""
+                        model.media.clearCatalogSearch()
+                    }
+                    lastTriggeredShortcut = "Esc Search"
+                    return true
+                }
+                if !model.media.playlistSearchQuery.isEmpty {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        model.media.playlistSearchQuery = ""
+                    }
+                    lastTriggeredShortcut = "Esc Search"
+                    return true
+                }
+            }
             if model.selectedTab == .music {
                 if model.media.isSearchingSongs {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
@@ -787,7 +833,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
         }
         
         // Timer Direct Controls in Pill HUD & Popup (Space to play/pause, Cmd+R to reset/stop)
-        if model.isTimerPopupActive || (model.isCompactActive && model.compactHUDMode == .pomodoroOnly) {
+        if !isEditingText && (model.isTimerPopupActive || (model.isCompactActive && model.compactHUDMode == .pomodoroOnly)) {
             if event.keyCode == 49 { // Space
                 toggleTimer()
                 return true
@@ -800,10 +846,11 @@ public final class ShortcutManager: NSObject, ObservableObject {
         
         // 3. Command shortcuts
         if isCmd && !isCtrl {
-            // Text editing bypass: Allow standard Cmd+A, C, X, V, Z in active text fields
-            if isEditingText && !isShift && !isOpt {
+            // Text editing bypass: Allow standard text editing & Cmd+Arrow navigation shortcuts inside active text fields
+            if isEditingText {
                 let char = event.charactersIgnoringModifiers?.lowercased() ?? ""
-                if ["a", "c", "x", "v", "z"].contains(char) {
+                let arrowOrDeleteKeys: Set<UInt16> = [123, 124, 125, 126, 51, 117]
+                if arrowOrDeleteKeys.contains(event.keyCode) || (!isOpt && ["a", "c", "x", "v", "z"].contains(char)) {
                     return false // Let system text responder handle it natively
                 }
             }
@@ -821,7 +868,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                     copyAllNotes()
                     return true
                 case "r":
-                    if model.selectedTab == .music {
+                    if model.selectedTab == .music || (model.isGlassIslandEnabled && model.glassIslandState == .music) {
                         toggleRepeat()
                     } else {
                         resetTimer()
@@ -878,7 +925,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                 openPreferences()
                 return true
             case "[":
-                if model.selectedTab == .music && !model.isCommandBarPresented && model.activeContextFeature == nil {
+                if (model.selectedTab == .music || (model.isGlassIslandEnabled && model.glassIslandState == .music)) && !model.isCommandBarPresented && model.activeContextFeature == nil {
                     prevTrack()
                 } else {
                     navBack()
@@ -899,7 +946,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                 togglePin()
                 return true
             case "r":
-                if model.selectedTab == .music {
+                if model.selectedTab == .music || (model.isGlassIslandEnabled && model.glassIslandState == .music) {
                     toggleRepeat()
                 } else {
                     refreshProfile()
@@ -939,7 +986,11 @@ public final class ShortcutManager: NSObject, ObservableObject {
                         return true
                     }
                 }
-                if model.selectedTab == .timer {
+                if model.isGlassIslandEnabled && model.glassIslandState == .music {
+                    togglePlayPause()
+                } else if model.isGlassIslandEnabled && model.glassIslandState == .timer {
+                    toggleTimer()
+                } else if model.selectedTab == .timer {
                     toggleTimer()
                 } else if model.selectedTab == .music {
                     togglePlayPause()
@@ -1090,7 +1141,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
             guard hasControllableMediaSession(for: model) else { return }
             if isF7 {
                 lastDirectMediaKeyTimestamp = Date()
-                Task { @MainActor in self.prevTrack() }
+                Task { @MainActor in self.triggerHardwarePrevTrack() }
                 return
             }
             if isF8 {
@@ -1100,7 +1151,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
             }
             if isF9 {
                 lastDirectMediaKeyTimestamp = Date()
-                Task { @MainActor in self.nextTrack() }
+                Task { @MainActor in self.triggerHardwareNextTrack() }
                 return
             }
         }
@@ -1351,8 +1402,16 @@ public final class ShortcutManager: NSObject, ObservableObject {
             // 1. Morph itself is actively playing -> pause Morph
             performPauseMusic(fromRemoteCommand: fromRemoteCommand)
         } else {
-            // 2. Morph is not playing. Universal F8 control:
-            // Check if there is an active/open YouTube video or browser media to toggle!
+            // 2. Morph is not playing. If Morph already owns an intentionally paused session or Music is open, resume Morph directly.
+            let cleanTitle = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasPausedDirectSession = (model.media.isDirectEngineConnected && !cleanTitle.isEmpty && cleanTitle != "YouTube Music") || (model.media.userIntentionallyPaused && model.media.duration > 0)
+            let isMusicGlassOpen = model.isGlassIslandEnabled && model.glassIslandState == .music
+            if hasPausedDirectSession || isMusicGlassOpen {
+                performPlayMusic(fromRemoteCommand: fromRemoteCommand)
+                return
+            }
+            
+            // Otherwise Universal F8 control: check if there is an active browser media tab to toggle.
             if !MorphEnvironment.isTestingEnvironment {
                 UniversalMediaController.shared.toggleUniversalPlayback(for: model) { [weak self] handledByExternal in
                     guard let self = self else { return }
@@ -1363,7 +1422,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                     } else {
                         // Only start/resume Morph if user explicitly targeted Morph (via remote command or Morph UI),
                         // or if Morph is focused/expanded in the foreground.
-                        let isMorphTargeted = fromRemoteCommand || NSApp.isActive || self.controller?.panel.isKeyWindow == true || model.isExpanded
+                        let isMorphTargeted = fromRemoteCommand || NSApp.isActive || self.controller?.panel.isKeyWindow == true || model.isExpanded || (model.isGlassIslandEnabled && model.glassIslandState == .music)
                         if isMorphTargeted {
                             self.performPlayMusic(fromRemoteCommand: fromRemoteCommand)
                         }
@@ -1445,6 +1504,40 @@ public final class ShortcutManager: NSObject, ObservableObject {
             model.toggleGlassMusicPlay()
         }
         lastTriggeredShortcut = "F8 Playing"
+    }
+    
+    private func triggerHardwareNextTrack() {
+        let now = Date()
+        if !MorphEnvironment.isTestingEnvironment && now.timeIntervalSince(lastHardwareTrackSkipTimestamp) < 0.35 {
+            return
+        }
+        lastHardwareTrackSkipTimestamp = now
+        nextTrack()
+        lastTriggeredShortcut = "F9 Next"
+    }
+    
+    private func triggerHardwarePrevTrack() {
+        let now = Date()
+        if !MorphEnvironment.isTestingEnvironment && now.timeIntervalSince(lastHardwareTrackSkipTimestamp) < 0.35 {
+            return
+        }
+        lastHardwareTrackSkipTimestamp = now
+        prevTrack()
+        lastTriggeredShortcut = "F7 Previous"
+    }
+    
+    public func performNextTrack(fromRemoteCommand: Bool) {
+        if fromRemoteCommand && Date().timeIntervalSince(lastDirectMediaKeyTimestamp) < 1.2 {
+            return
+        }
+        nextTrack()
+    }
+    
+    public func performPrevTrack(fromRemoteCommand: Bool) {
+        if fromRemoteCommand && Date().timeIntervalSince(lastDirectMediaKeyTimestamp) < 1.2 {
+            return
+        }
+        prevTrack()
     }
     
     @objc public func nextTrack() {
