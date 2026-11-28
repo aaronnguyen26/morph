@@ -4659,6 +4659,13 @@ public struct MorphIslandView: View {
                             }
                         }
                         .frame(height: 18)
+                    .id("glass-progress-\(model.glassMusicTitle)-\(model.media.activeTrackVideoId ?? "")")
+                    .onChange(of: model.glassMusicTitle) { _, _ in
+                        if glassScrubSeconds != nil {
+                            glassScrubSeconds = nil
+                            model.setGlassMusicScrubbing(false)
+                        }
+                    }
                         
                         Text(model.formattedGlassTrackDuration)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))

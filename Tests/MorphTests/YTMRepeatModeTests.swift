@@ -420,4 +420,83 @@ final class YTMRepeatModeTests: XCTestCase {
         XCTAssertTrue(ids.contains("PL_full"), "Library playlist must NOT be wiped by DOM poll")
         XCTAssertTrue(ids.contains("LM"))
     }
+
+    func testRepeatAllWrapsQueueInfinitelyOnTrackEndedEvenWithSelectedPlaylist() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Queue First", artist: "Artist 1", isPlaying: false, videoId: "vid_0")
+        let q1 = YTMPlaylistItem(id: "1", title: "Queue Last", artist: "Artist 2", isPlaying: true, videoId: "vid_1")
+        media.playlist = [q0, q1]
+        media.selectedPlaylist = YTMPlaylist(id: "PL_other", title: "Other", tracks: [
+            YTMPlaylistItem(id: "o0", title: "Other Song", artist: "Other", videoId: "vid_other")
+        ])
+        media.activePlaybackPlaylist = nil
+        media.rightDeckSection = .queue
+        media.trackTitle = "Queue Last"
+        media.artistName = "Artist 2"
+        media.isPlaying = true
+        media.setRepeatMode(.all)
+
+        media.handleTrackEnded(force: true)
+
+        XCTAssertEqual(media.trackTitle, "Queue First", "Repeat All must loop back to first queue song when last queue song ends")
+        XCTAssertTrue(media.isPlaying)
+    }
+
+    func testRepeatOnePreservesCurrentTrackOnTrackEnded() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Looping Song", artist: "Artist 1", isPlaying: true, videoId: "vid_loop")
+        let q1 = YTMPlaylistItem(id: "1", title: "Next Song", artist: "Artist 2", isPlaying: false, videoId: "vid_next")
+        media.playlist = [q0, q1]
+        media.trackTitle = "Looping Song"
+        media.artistName = "Artist 1"
+        media.duration = 200.0
+        media.currentTime = 199.5
+        media.isPlaying = true
+        media.setRepeatMode(.one)
+
+        media.handleTrackEnded(force: true)
+
+        XCTAssertEqual(media.trackTitle, "Looping Song", "Repeat One must keep playing the current track when it ends")
+        XCTAssertEqual(media.currentTime, 0.0, "Repeat One must reset currentTime to 0")
+        XCTAssertTrue(media.isPlaying)
+    }
+
+    func testRepeatAllSingleTrackQueueRestartsInsteadOfStopping() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let solo = YTMPlaylistItem(id: "0", title: "Solo Repeat Song", artist: "Artist 1", duration: "3:20", isPlaying: true, videoId: "vid_solo")
+        media.playlist = [solo]
+        media.trackTitle = "Solo Repeat Song"
+        media.artistName = "Artist 1"
+        media.duration = 200.0
+        media.currentTime = 199.8
+        media.isPlaying = true
+        media.setRepeatMode(.all)
+
+        media.handleTrackEnded(force: true)
+
+        XCTAssertEqual(media.trackTitle, "Solo Repeat Song")
+        XCTAssertEqual(media.currentTime, 0.0)
+        XCTAssertTrue(media.isPlaying, "Repeat All on a 1-song queue must keep playing from 0:00 and never stop")
+        XCTAssertFalse(media.userIntentionallyPaused)
+    }
+
+    func testObserverHasSeamlessRepeatOnePreEndLoopAndExposedWatchdog() {
+        let engine = YouTubeMusicEngine()
+        let js = engine.injectedPlayerObserverJavaScript
+        XCTAssertTrue(js.contains("window._morphStartTransitionWatchdog = startTransitionWatchdog;"))
+        XCTAssertTrue(js.contains("_morphLastRepeatOneLoopAt"))
+        XCTAssertTrue(js.contains("v.currentTime >= v.duration - 0.25"))
+    }
 }

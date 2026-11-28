@@ -409,6 +409,11 @@ public final class MediaControllerModel: ObservableObject {
                     self.pendingTargetTrack = nil
                     
                     let trackTitleChanged = (!self.lastProcessedTrackTitle.isEmpty && data.title != self.lastProcessedTrackTitle)
+                    if trackTitleChanged {
+                        self.activeSeekTarget = nil
+                        self.activeSeekLockoutUntil = .distantPast
+                        self.isUserScrubbing = false
+                    }
                     self.trackTitle = data.title
                     self.artistName = data.artist.isEmpty ? "YouTube Music" : data.artist
                     if let art = data.albumArtURL, !art.isEmpty {
@@ -968,8 +973,8 @@ public final class MediaControllerModel: ObservableObject {
             }
         }
         userIntentionallyPaused = false
-        playResumeLockoutUntil = Date().addingTimeInterval(1.8)
         isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         engine.play()
         if !isAdPlaying && !engine.trackData.isAdPlaying {
             engine.setVolume(volume)
@@ -1056,6 +1061,9 @@ public final class MediaControllerModel: ObservableObject {
         lastTrackEndedTime = now
         
         if repeatMode == .one {
+            userIntentionallyPaused = false
+            isPlaying = true
+            playResumeLockoutUntil = Date().addingTimeInterval(4.5)
             seek(toSeconds: 0.0)
             play()
             return
@@ -1122,12 +1130,13 @@ public final class MediaControllerModel: ObservableObject {
         lastEngineTimeSample = (time: 0.0, date: Date())
         engine.trackData.currentTime = 0.0
         
-        // 1. If playing inside an active playlist (preferring activePlaybackPlaylist so browsing another playlist never hijacks playback), advance through it
+        // 1. If playing inside an active playlist (preferring activePlaybackPlaylist so browsing another playlist never hijacks playback), advance through it.
+        // Only fall back to selectedPlaylist when no live queue is populated and the user is not viewing the Queue section.
         let playbackContainer: YTMPlaylist? = {
             if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
                 return active
             }
-            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, playlist.isEmpty {
                 return sel
             }
             return nil
@@ -1154,6 +1163,15 @@ public final class MediaControllerModel: ObservableObject {
                     isNavigatingHistory = false
                     return
                 } else if repeatMode == .all {
+                    if count == 1 {
+                        isNavigatingHistory = false
+                        userIntentionallyPaused = false
+                        isPlaying = true
+                        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
+                        seek(toSeconds: 0.0)
+                        play()
+                        return
+                    }
                     let firstItem = sel.tracks[0]
                     playSongInContainer(firstItem, container: sel)
                     isNavigatingHistory = false
@@ -1189,14 +1207,25 @@ public final class MediaControllerModel: ObservableObject {
                     isNavigatingHistory = false
                     return
                 } else if repeatMode == .all {
+                    if count == 1 {
+                        isNavigatingHistory = false
+                        userIntentionallyPaused = false
+                        isPlaying = true
+                        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
+                        seek(toSeconds: 0.0)
+                        play()
+                        return
+                    }
                     let firstItem = playlist[0]
                     advanceToQueueItem(firstItem, index: 0)
                     isNavigatingHistory = false
                     return
-                } else {
+                } else if count > 1 || activePlaybackPlaylist != nil || isQueueCleared {
                     isNavigatingHistory = false
                     stop()
                     return
+                } else {
+                    isNavigatingHistory = false
                 }
             } else if !isDirectEngineActive && !isDirectEngineConnected {
                 let firstItem = playlist[0]
@@ -1209,6 +1238,9 @@ public final class MediaControllerModel: ObservableObject {
 
         isQueueCleared = false
         suppressedQueueFingerprint = nil
+        userIntentionallyPaused = false
+        isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         if !trackTitle.isEmpty && trackTitle != "YouTube Music" {
             stalePreviousTitle = Self.normalizeTitle(trackTitle)
             trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
@@ -1258,7 +1290,7 @@ public final class MediaControllerModel: ObservableObject {
             if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
                 return active
             }
-            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, playlist.isEmpty {
                 return sel
             }
             return nil
@@ -1354,6 +1386,7 @@ public final class MediaControllerModel: ObservableObject {
         activePlaybackPlaylist = nil
         userIntentionallyPaused = false
         isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         engine.playVibe(vibe)
     }
     
@@ -1371,6 +1404,7 @@ public final class MediaControllerModel: ObservableObject {
         activePlaybackPlaylist = nil
         userIntentionallyPaused = false
         isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         engine.playSearch(query: query)
     }
     
@@ -1592,6 +1626,7 @@ public final class MediaControllerModel: ObservableObject {
                 artistName = existingActive.artist
             }
             isPlaying = true
+            playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         }
         
         if p.tracks.isEmpty {
@@ -1765,7 +1800,7 @@ public final class MediaControllerModel: ObservableObject {
         duration = track.durationSeconds > 0 ? Double(track.durationSeconds) : 180.0
         isPlaying = true
         userIntentionallyPaused = false
-        playResumeLockoutUntil = Date().addingTimeInterval(1.8)
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         
         pendingTargetTrack = TargetTrack(
             title: track.title,
@@ -1905,6 +1940,7 @@ public final class MediaControllerModel: ObservableObject {
         currentTime = 0
         duration = 210
         isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         sourceName = "YouTube Music Offline"
         
         for i in 0..<downloadedTracks.count {
@@ -1960,8 +1996,9 @@ public final class MediaControllerModel: ObservableObject {
         isQueueCleared = false
         suppressedQueueFingerprint = nil
         userIntentionallyPaused = false
-        if !trackTitle.isEmpty && trackTitle != "YouTube Music" && Self.normalizeTitle(trackTitle) != Self.normalizeTitle(item.title) {
-            stalePreviousTitle = Self.normalizeTitle(trackTitle)
+        let previousTitle = trackTitle
+        if !previousTitle.isEmpty && previousTitle != "YouTube Music" && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(item.title) {
+            stalePreviousTitle = Self.normalizeTitle(previousTitle)
             trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
         }
         trackTitle = item.title
@@ -1977,8 +2014,11 @@ public final class MediaControllerModel: ObservableObject {
         lastEngineTimeSample = (time: 0.0, date: Date())
         if item.durationSeconds > 0 {
             duration = Double(item.durationSeconds)
+        } else if !previousTitle.isEmpty && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(item.title) {
+            duration = 0
         }
         isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         pendingTargetTrack = TargetTrack(
             title: item.title,
             artist: item.artist,

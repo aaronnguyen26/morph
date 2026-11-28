@@ -473,4 +473,80 @@ final class YTMFullPlayerControlsAndSeekParityTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(active.minX, 0)
         XCTAssertGreaterThanOrEqual(active.minY, 0)
     }
+
+    func testSeekToEndNeverExtendsDurationAndTrackChangeResetsProgressBarState() {
+        // 1. Song A (4:15 = 255s): seeking to end must clamp to 255s and not extend duration
+        engine.parseIncomingPayload([
+            "title": "Song Alpha",
+            "artist": "Artist A",
+            "duration": 255.0,
+            "currentTime": 10.0,
+            "isPlaying": true,
+            "videoId": "vid_alpha",
+            "isSignedIn": true
+        ])
+        XCTAssertEqual(model.media.duration, 255.0)
+        XCTAssertEqual(model.formattedGlassTrackDuration, "4:15")
+
+        model.setGlassMusicScrubbing(true)
+        model.seekGlassMusic(toSeconds: 271.0) // Attempted scrub past 4:15 (e.g. 4:31)
+        model.setGlassMusicScrubbing(false)
+
+        XCTAssertEqual(model.media.duration, 255.0, "Scrubbing to/past end must never extend song duration")
+        XCTAssertEqual(model.media.currentTime, 255.0, "Scrubbed time must clamp at song duration (255s)")
+        XCTAssertEqual(model.formattedGlassTrackDuration, "4:15")
+
+        // 2. Song changes to Song Beta (3:10 = 190s) at 0:00: old seek lockout must clear immediately
+        engine.parseIncomingPayload([
+            "title": "Song Beta",
+            "artist": "Artist B",
+            "duration": 190.0,
+            "currentTime": 0.0,
+            "isPlaying": true,
+            "videoId": "vid_beta",
+            "isSignedIn": true
+        ])
+
+        XCTAssertEqual(model.media.trackTitle, "Song Beta")
+        XCTAssertEqual(model.media.duration, 190.0, "New song must use its own duration (3:10), not Song Alpha's")
+        XCTAssertEqual(model.media.currentTime, 0.0, "New song must reset progress bar to 0:00 instead of inheriting old activeSeekTarget")
+        XCTAssertNil(model.media.activeSeekTarget)
+        XCTAssertFalse(model.media.isUserScrubbing)
+        XCTAssertEqual(model.formattedGlassTrackDuration, "3:10")
+        XCTAssertEqual(model.glassTrackCurrentSeconds, 0)
+    }
+
+    func testSeekScriptPrefersPlayerGetDurationOverMSEVideoDurationAndClearsPendingSeekOnTrackChange() {
+        let observerJS = engine.injectedPlayerObserverJavaScript
+        XCTAssertTrue(observerJS.contains("playerEl.getDuration()"), "Observer must prefer playerEl.getDuration() over MSE video.duration")
+        XCTAssertTrue(observerJS.contains("if (duration > 0 && currentTime > duration)"), "Observer must clamp currentTime to duration")
+        XCTAssertTrue(observerJS.contains("window._morphPendingSeek = null;"), "Observer must clear _morphPendingSeek when track changes")
+
+        var seekScript: String?
+        engine.onEvaluate = { script in
+            seekScript = script
+        }
+        engine.seek(to: 255.0)
+
+        XCTAssertNotNil(seekScript)
+        XCTAssertTrue(seekScript?.contains("p.getDuration()") == true)
+        XCTAssertTrue(seekScript?.contains("else if (v)") == true, "Must not overwrite MSE v.currentTime when p.seekTo is available")
+    }
+
+    func testNextTrackWithoutDurationResetsPreviousSongDuration() {
+        let t0 = YTMPlaylistItem(id: "0", title: "Long Song", artist: "Artist A", duration: "5:25", isPlaying: true, videoId: "vid_long")
+        let t1 = YTMPlaylistItem(id: "1", title: "Zero Duration Song", artist: "Artist B", duration: "0:00", isPlaying: false, videoId: "vid_next")
+        model.media.playlist = [t0, t1]
+        model.media.trackTitle = "Long Song"
+        model.media.duration = 325.0
+        model.media.currentTime = 245.0
+        model.media.isPlaying = true
+        model.media.isDirectEngineConnected = true
+
+        model.media.nextTrack()
+
+        XCTAssertEqual(model.media.trackTitle, "Zero Duration Song")
+        XCTAssertEqual(model.media.currentTime, 0.0)
+        XCTAssertEqual(model.media.duration, 0.0, "Switching to a queue item without a known duration must reset previous song's duration instead of keeping 5:25")
+    }
 }

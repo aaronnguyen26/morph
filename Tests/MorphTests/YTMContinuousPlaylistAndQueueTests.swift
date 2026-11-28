@@ -199,4 +199,80 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         
         XCTAssertTrue(ensurePlaybackEvaluated, "Stalled playback watchdog must evaluate unblocking recovery script")
     }
+
+    // MARK: - 7. Queue Progression Never Hijacked by Browsed Playlist
+    func testQueueProgressionContinuesEvenWhenAnotherPlaylistIsSelected() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Shared Song", artist: "Artist A", isPlaying: true, videoId: "vid_shared")
+        let q1 = YTMPlaylistItem(id: "1", title: "Queue Next Song", artist: "Artist B", isPlaying: false, videoId: "vid_qnext")
+        media.playlist = [q0, q1]
+
+        // User is browsing a different playlist that also contains "Shared Song"
+        let browsedA = YTMPlaylistItem(id: "b0", title: "Shared Song", artist: "Artist A", isPlaying: true, videoId: "vid_shared")
+        let browsedB = YTMPlaylistItem(id: "b1", title: "Wrong Browsed Song", artist: "Artist C", isPlaying: false, videoId: "vid_wrong")
+        media.selectedPlaylist = YTMPlaylist(id: "PL_browsed", title: "Browsed Playlist", tracks: [browsedA, browsedB])
+        media.activePlaybackPlaylist = nil
+        media.rightDeckSection = .queue
+        media.trackTitle = "Shared Song"
+        media.artistName = "Artist A"
+        media.isPlaying = true
+
+        var evaluatedScript: String?
+        engine.onEvaluate = { script in
+            evaluatedScript = script
+        }
+
+        media.handleTrackEnded(force: true)
+
+        XCTAssertEqual(media.trackTitle, "Queue Next Song", "End of song must advance to next song in Queue, not browsed playlist")
+        XCTAssertTrue(media.isPlaying)
+        XCTAssertTrue(evaluatedScript?.contains("vid_qnext") == true, "Engine must be instructed to play the next queue videoId")
+    }
+
+    // MARK: - 8. playQueueIndex Fallback Uses loadVideoById Instead of Wrong DOM Index
+    func testPlayQueueIndexPrefersVideoIdOverBlindDOMIndex() {
+        let engine = YouTubeMusicEngine()
+        var evaluatedScript: String?
+        engine.onEvaluate = { script in
+            evaluatedScript = script
+        }
+
+        engine.playQueueIndex(2, videoId: "vid_target_123", title: "Target Song", artist: "Target Artist")
+
+        XCTAssertNotNil(evaluatedScript)
+        XCTAssertTrue(evaluatedScript?.contains("!targetItem && !targetVid && !targetTitle") == true,
+                      "Must not blindly click DOM item at index when targetVid or targetTitle is known")
+        XCTAssertTrue(evaluatedScript?.contains("p.loadVideoById(targetVid)") == true,
+                      "Must fall back to loadVideoById(targetVid) when DOM queue lacks the item")
+    }
+
+    // MARK: - 9. Single-Track Queue Delegates to Engine Next Instead of Stopping
+    func testSingleTrackQueueWithRepeatOffDelegatesToEngineNextInsteadOfStopping() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let solo = YTMPlaylistItem(id: "0", title: "Single Track", artist: "Artist A", isPlaying: true, videoId: "vid_solo")
+        media.playlist = [solo]
+        media.activePlaybackPlaylist = nil
+        media.repeatMode = .off
+        media.trackTitle = "Single Track"
+        media.isPlaying = true
+
+        var evaluatedScript: String?
+        engine.onEvaluate = { script in
+            evaluatedScript = script
+        }
+
+        media.handleTrackEnded(force: true)
+
+        XCTAssertTrue(media.isPlaying, "Single-track queue without activePlaybackPlaylist must delegate to engine.nextTrack() and stay active")
+        XCTAssertFalse(media.userIntentionallyPaused)
+        XCTAssertTrue(evaluatedScript?.contains("next-button") == true, "Must invoke engine.nextTrack() to continue autoplay")
+    }
 }

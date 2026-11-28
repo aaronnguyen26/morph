@@ -972,6 +972,14 @@ public struct MediaView: View {
                 )
             }
             .frame(height: 8)
+            .id("media-progress-\(media.trackTitle)-\(media.activeTrackVideoId ?? "")")
+            .onChange(of: media.trackTitle) { _, _ in
+                if isScrubbing {
+                    isScrubbing = false
+                    scrubFraction = 0.0
+                    media.isUserScrubbing = false
+                }
+            }
             
             HStack {
                 Text(effectiveCurrentTime)
