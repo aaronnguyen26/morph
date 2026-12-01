@@ -15,6 +15,9 @@ public struct MorphIslandView: View {
     
     // Calendar Add Event State
     @State private var isAddingGlassEvent: Bool = false
+    @State private var editingGlassEventId: String? = nil
+    @State private var draftEventTimeZoneId: String = TimeZone.current.identifier
+    @State private var draftEventCustomLink: String = ""
     @State private var draftEventType: String = "Event"
     @State private var draftEventTitle: String = ""
     @State private var draftEventStartDate: Date = Date()
@@ -60,6 +63,12 @@ public struct MorphIslandView: View {
     
     private var cornerRadius: CGFloat {
         if model.isGlassIslandEnabled {
+            if model.glassIslandState == .idle {
+                if model.hasPhysicalNotch {
+                    return model.isQuietNotchIdle ? 10 : 14
+                }
+                return 14
+            }
             return model.glassIslandRadius
         }
         switch model.islandState {
@@ -76,7 +85,10 @@ public struct MorphIslandView: View {
     
     private var topRadius: CGFloat {
         if model.isGlassIslandEnabled {
-            return model.glassIslandRadius
+            if model.glassIslandState == .idle || model.hasPhysicalNotch {
+                return 0
+            }
+            return 12
         }
         switch model.islandState {
         case .timerPopup:
@@ -256,57 +268,64 @@ public struct MorphIslandView: View {
         }
     }
 
+    @ViewBuilder
     private var glassIdleBackgroundSurface: some View {
-        baseNotchShape
-            .fill(Color(red: 18/255, green: 18/255, blue: 28/255).opacity(0.04))
-            .background(baseNotchShape.fill(.ultraThinMaterial.opacity(0.35)))
-            .overlay(
-                LinearGradient(
-                    stops: [
-                        .init(color: Color.white.opacity(0.06), location: 0.0),
-                        .init(color: Color.white.opacity(0.01), location: 0.45),
-                        .init(color: Color.white.opacity(0.04), location: 1.0)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .clipShape(baseNotchShape)
-                .allowsHitTesting(false)
-            )
-            .overlay(
-                baseNotchShape
-                    .stroke(
-                        LinearGradient(
-                            stops: [
-                                .init(color: Color.white.opacity(0.26), location: 0.0),
-                                .init(color: Color.white.opacity(0.10), location: 0.28),
-                                .init(color: Color.white.opacity(0.03), location: 0.55),
-                                .init(color: Color.white.opacity(0.12), location: 0.80),
-                                .init(color: Color.white.opacity(0.20), location: 1.0)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: 0.9
+        if model.hasPhysicalNotch && model.isQuietNotchIdle {
+            // Fit invisibly and flush inside the physical MacBook notch with zero halo/shadow protrusion
+            baseNotchShape
+                .fill(Color.black.opacity(0.001))
+        } else {
+            baseNotchShape
+                .fill(Color(red: 18/255, green: 18/255, blue: 28/255).opacity(0.04))
+                .background(baseNotchShape.fill(.ultraThinMaterial.opacity(0.35)))
+                .overlay(
+                    LinearGradient(
+                        stops: [
+                            .init(color: Color.white.opacity(0.06), location: 0.0),
+                            .init(color: Color.white.opacity(0.01), location: 0.45),
+                            .init(color: Color.white.opacity(0.04), location: 1.0)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-            )
-            .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
+                    .clipShape(baseNotchShape)
+                    .allowsHitTesting(false)
+                )
+                .overlay(
+                    baseNotchShape
+                        .stroke(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: Color.white.opacity(0.26), location: 0.0),
+                                    .init(color: Color.white.opacity(0.10), location: 0.28),
+                                    .init(color: Color.white.opacity(0.03), location: 0.55),
+                                    .init(color: Color.white.opacity(0.12), location: 0.80),
+                                    .init(color: Color.white.opacity(0.20), location: 1.0)
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            ),
+                            lineWidth: 0.9
+                        )
+                )
+                .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
+        }
     }
     
     private var glassExpandedBackgroundSurface: some View {
         let isUnauthenticatedMusic = (model.glassIslandState == .music && !model.media.isSignedIn)
         return baseNotchShape
-            .fill(isUnauthenticatedMusic ? Color(white: 0.07).opacity(0.85) : Color(red: 26/255, green: 22/255, blue: 58/255).opacity(0.34))
+            .fill(isUnauthenticatedMusic ? Color.black.opacity(0.84) : Color(red: 0.05, green: 0.06, blue: 0.09).opacity(0.78))
             .background(baseNotchShape.fill(.ultraThinMaterial))
             .overlay(
                 LinearGradient(
                     stops: [
-                        .init(color: Color.white.opacity(0.22), location: 0.0),
-                        .init(color: Color.white.opacity(0.05), location: 0.45),
-                        .init(color: Color.white.opacity(0.12), location: 1.0)
+                        .init(color: Color.white.opacity(0.14), location: 0.0),
+                        .init(color: Color.white.opacity(0.03), location: 0.35),
+                        .init(color: Color.clear, location: 1.0)
                     ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
                 .clipShape(baseNotchShape)
                 .allowsHitTesting(false)
@@ -316,20 +335,19 @@ public struct MorphIslandView: View {
                     .stroke(
                         LinearGradient(
                             stops: [
-                                .init(color: Color.white.opacity(0.95), location: 0.0),
-                                .init(color: Color.white.opacity(0.18), location: 0.28),
-                                .init(color: Color.white.opacity(0.06), location: 0.55),
-                                .init(color: Color.white.opacity(0.35), location: 0.80),
-                                .init(color: Color.white.opacity(0.80), location: 1.0)
+                                .init(color: Color.white.opacity(0.40), location: 0.0),
+                                .init(color: Color.white.opacity(0.14), location: 0.35),
+                                .init(color: Color.white.opacity(0.07), location: 0.65),
+                                .init(color: Color.white.opacity(0.28), location: 1.0)
                             ],
                             startPoint: .topLeading,
                             endPoint: .bottomTrailing
                         ),
-                        lineWidth: 1.2
+                        lineWidth: 0.85
                     )
             )
-            .shadow(color: isUnauthenticatedMusic ? Color.black.opacity(0.55) : Color(hex: model.glassIslandTintHex).opacity(0.35), radius: 18, x: 0, y: 8)
-            .shadow(color: Color.black.opacity(0.40), radius: 12, x: 0, y: 4)
+            .shadow(color: Color.black.opacity(0.36), radius: 22, x: 0, y: 10)
+            .shadow(color: Color.black.opacity(0.18), radius: 6, x: 0, y: 2)
     }
     
     public var body: some View {
@@ -1463,10 +1481,19 @@ public struct MorphIslandView: View {
                 .transition(.opacity)
         } else {
             VStack(spacing: 0) {
-                // Top Prompt Bar (Pinned across all expanded states: height 40 pt)
-                glassPromptBarView
-                    .padding(.top, 8)
-                    .padding(.horizontal, 8)
+                if model.notchExpandedTopInset > 0 {
+                    notchFlankingEarsHeader
+                        .frame(height: model.notchExpandedTopInset)
+                        .padding(.horizontal, 12)
+                }
+
+                // Top Prompt Bar (Home page .prompt only — hidden inside feature views)
+                if model.glassIslandState == .prompt {
+                    glassPromptBarView
+                        .padding(.top, model.notchExpandedTopInset > 0 ? 4 : 8)
+                        .padding(.horizontal, 10)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
                 
                 // Prompt Peek Preview (when lengthened UI is active and text is present)
                 if model.glassIslandState == .prompt && model.isPromptPeekActive {
@@ -1489,16 +1516,22 @@ public struct MorphIslandView: View {
                             insertion: .opacity.combined(with: .scale(scale: 0.98, anchor: .top)),
                             removal: .opacity
                         ))
+                } else if model.glassIslandState == .prompt && !model.isPromptPeekActive {
+                    glassPromptBentoHomeView
+                        .padding(.top, 8)
+                        .padding(.horizontal, 10)
+                        .padding(.bottom, 10)
+                        .transition(.opacity)
                 }
                 
-                // Panel Content (for timer, calendar, music, notes, forms, reply)
+                // Panel Content (for timer, calendar, music, notes, forms, reply, profile)
                 if model.glassIslandState != .prompt {
                     glassPanelView
-                        .padding(.top, 8)
+                        .padding(.top, model.notchExpandedTopInset > 0 ? 4 : 10)
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                         .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.98, anchor: .top)),
+                            insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .top)),
                             removal: .opacity.combined(with: .scale(scale: 0.98, anchor: .top))
                         ))
                 }
@@ -1562,7 +1595,7 @@ public struct MorphIslandView: View {
                     miniTimerView
                 } else if hasMusic {
                     miniMusicView
-                } else {
+                } else if !model.hasPhysicalNotch {
                     Image(systemName: "sparkles")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Color(hex: "#cfd8ff").opacity(0.85))
@@ -1917,14 +1950,316 @@ public struct MorphIslandView: View {
             )
     }
     
-    // MARK: - Prompt Bar View (40 pt height, small glass pill)
+    // MARK: - Notch Flanking Ears Header (Sits cleanly beside physical MacBook notch)
+    private var notchFlankingEarsHeader: some View {
+        HStack(spacing: 0) {
+            // Left Ear: Morph brand mark (tap to return to Prompt)
+            Button(action: {
+                MorphHaptics.levelChange()
+                withAnimation(MorphUniversalAnimation.stateExpansion) {
+                    model.setGlassIslandState(.prompt)
+                }
+            }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color.white, Color(hex: model.glassIslandTintHex)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                    Text("Morph")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.92))
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Center hardware notch clearance
+            Spacer()
+                .frame(width: max(model.idleWidth + 12, 192))
+
+            // Right Ear: Feature icons & Avatar
+            HStack(spacing: 4) {
+                ForEach(model.activeOrTopBarFeatures) { feature in
+                    tabButton(state: feature.state, icon: feature.iconName, label: feature.title, compact: true)
+                }
+                tabButton(state: .profile, icon: "person.crop.circle", label: "Profile & Settings", compact: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+
+    // MARK: - Prompt Home Bento Duo (84 pt height, zero wasted space)
+    private var glassPromptBentoHomeView: some View {
+        HStack(spacing: 8) {
+            // Left Tile (~52%): Now Playing / Media
+            promptBentoMediaTile
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            // Right Tile (~48%): Focus Timer + Next Up / Drops
+            promptBentoUtilityTile
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(height: 84)
+    }
+
+    private var promptBentoMediaTile: some View {
+        let title = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let artist = model.media.artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(spacing: 6) {
+            Button(action: {
+                MorphHaptics.levelChange()
+                withAnimation(MorphUniversalAnimation.stateExpansion) {
+                    model.toggleGlassIslandTab(.music)
+                }
+            }) {
+                HStack(spacing: 8) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                            .frame(width: 32, height: 32)
+                        if let artStr = model.media.albumArtURL, let url = URL(string: artStr) {
+                            AsyncImage(url: url) { phase in
+                                if case .success(let image) = phase {
+                                    image
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else {
+                                    Image(systemName: "music.note")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(Color.white.opacity(0.75))
+                                }
+                            }
+                            .frame(width: 32, height: 32)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        } else {
+                            Image(systemName: "music.note")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Color.white.opacity(0.75))
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title.isEmpty ? "YouTube Music" : title)
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.94))
+                            .lineLimit(1)
+                        Text(artist.isEmpty ? (model.media.isPlaying ? "Playing" : "Ready to play") : artist)
+                            .font(.system(size: 10, weight: .regular, design: .rounded))
+                            .foregroundColor(.white.opacity(0.54))
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            HStack(spacing: 14) {
+                Button(action: {
+                    MorphHaptics.generic()
+                    model.media.previousTrack()
+                }) {
+                    Image(systemName: "backward.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.72))
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("Previous Track")
+
+                Button(action: {
+                    MorphHaptics.generic()
+                    model.media.togglePlayPause()
+                }) {
+                    Image(systemName: model.media.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 26, height: 22)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(model.media.isPlaying ? "Pause" : "Play")
+
+                Button(action: {
+                    MorphHaptics.generic()
+                    model.media.nextTrack()
+                }) {
+                    Image(systemName: "forward.fill")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.72))
+                        .frame(width: 22, height: 20)
+                }
+                .buttonStyle(.plain)
+                .help("Next Track")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    private var promptBentoUtilityTile: some View {
+        let now = Date()
+        let todayEvents = model.calendar.eventsForDate(now)
+            .sorted { $0.startTime < $1.startTime }
+        let nextEvent = todayEvents.first(where: { $0.endTime > now }) ?? todayEvents.first
+
+        return VStack(spacing: 0) {
+            // Top sub-row: Focus Timer
+            HStack(spacing: 6) {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    withAnimation(MorphUniversalAnimation.stateExpansion) {
+                        model.toggleGlassIslandTab(.timer)
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "timer")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.72))
+                        Text(model.formattedGlassTimerTime)
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(.white.opacity(0.94))
+                        Text(model.glassTimerStatus == .running ? "Active" : "Focus")
+                            .font(.system(size: 10, weight: .regular, design: .rounded))
+                            .foregroundColor(.white.opacity(0.50))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    MorphHaptics.generic()
+                    model.toggleGlassTimer()
+                }) {
+                    Image(systemName: model.glassTimerStatus == .running ? "pause.fill" : "play.fill")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white.opacity(0.90))
+                        .frame(width: 24, height: 22)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.12))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(model.glassTimerStatus == .running ? "Pause Focus Timer" : "Start Focus Timer")
+            }
+            .padding(.horizontal, 10)
+            .frame(maxHeight: .infinity)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.08))
+                .frame(height: 0.5)
+                .padding(.horizontal, 10)
+
+            // Bottom sub-row: Drop Shelf (when active) or Next Calendar Event
+            if model.dropShelf.count > 0 {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    withAnimation(MorphUniversalAnimation.stateExpansion) {
+                        model.toggleGlassIslandTab(.drops)
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "tray.and.arrow.down.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.75))
+                        Text("\(model.dropShelf.count) \(model.dropShelf.count == 1 ? "file" : "files") staged")
+                            .font(.system(size: 11, weight: .medium, design: .rounded))
+                            .foregroundColor(.white.opacity(0.88))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.45))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            } else {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    withAnimation(MorphUniversalAnimation.stateExpansion) {
+                        model.toggleGlassIslandTab(.calendar)
+                    }
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "calendar")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(.white.opacity(0.72))
+                        if let event = nextEvent {
+                            Text(event.title)
+                                .font(.system(size: 11, weight: .medium, design: .rounded))
+                                .foregroundColor(.white.opacity(0.88))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(event.isAllDay ? "All Day" : Self.bentoTimeFormatter.string(from: event.startTime))
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .foregroundColor(.white.opacity(0.52))
+                                .lineLimit(1)
+                        } else {
+                            Text("No events today")
+                                .font(.system(size: 11, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.62))
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                            Text("+ Event")
+                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                .foregroundColor(.white.opacity(0.52))
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    private static let bentoTimeFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "h:mm a"
+        return df
+    }()
+
+    // MARK: - Prompt Bar View (40 pt height, pure neutral recessed Liquid Glass well)
     private var glassPromptBarView: some View {
-        HStack(spacing: 6) {
-            // Sparkle icon
-            Image(systemName: "sparkles")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(Color(hex: model.glassIslandTintHex))
-                .frame(width: 28, height: 28)
+        HStack(spacing: 8) {
+            // Search / Sparkle icon
+            Image(systemName: model.notchExpandedTopInset > 0 ? "magnifyingglass" : "sparkles")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(Color.white.opacity(0.70))
+                .frame(width: 26, height: 26)
             
             // Text Input
             TextField("Search files, or try “focus 25”", text: $model.glassPromptText)
@@ -1997,39 +2332,38 @@ public struct MorphIslandView: View {
                 .transition(.scale.combined(with: .opacity))
             }
             
-            // Separator
-            Rectangle()
-                .fill(Color.white.opacity(0.22))
-                .frame(width: 1, height: 18)
-            
-            // Top 3 Most Frequently Used Feature Symbols (prevents dominating the search bar)
-            ForEach(model.activeOrTopBarFeatures) { feature in
-                tabButton(state: feature.state, icon: feature.iconName, label: feature.title)
+            if model.notchExpandedTopInset == 0 {
+                // Separator
+                Rectangle()
+                    .fill(Color.white.opacity(0.16))
+                    .frame(width: 1, height: 18)
+                
+                // Top 3 Most Frequently Used Feature Symbols (non-notched display)
+                ForEach(model.activeOrTopBarFeatures) { feature in
+                    tabButton(state: feature.state, icon: feature.iconName, label: feature.title)
+                }
+                
+                // Profile & Settings Tab
+                tabButton(state: .profile, icon: "person.crop.circle", label: "Profile & Settings")
             }
-            
-            // Profile & Settings Tab
-            tabButton(state: .profile, icon: "person.crop.circle", label: "Profile & Settings")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 10)
         .frame(height: 40)
         .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.22), Color.white.opacity(0.08)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.06))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 20, style: .continuous)
-                        .stroke(Color.white.opacity(0.18), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.10), lineWidth: 0.6)
                 )
         )
     }
     
-    private func tabButton(state: GlassIslandState, icon: String, label: String) -> some View {
+    private func tabButton(state: GlassIslandState, icon: String, label: String, compact: Bool = false) -> some View {
         let isActive = model.glassIslandState == state
+        let btnW: CGFloat = compact ? 24 : 36
+        let btnH: CGFloat = compact ? 24 : 32
+        let radius: CGFloat = compact ? 8 : 16
         return Button(action: {
             MorphHaptics.levelChange()
             withAnimation(MorphUniversalAnimation.stateExpansion) {
@@ -2042,38 +2376,35 @@ public struct MorphIslandView: View {
                         image: supabase.currentUser.avatarImage,
                         imageURL: supabase.currentUser.avatarURL,
                         initials: supabase.currentUser.displayInitials,
-                        size: 20
+                        size: compact ? 19 : 22
                     )
                 } else {
                     Image(systemName: icon)
-                        .font(.system(size: 14, weight: isActive ? .bold : .medium))
-                        .foregroundColor(isActive ? .white : Color.white.opacity(0.80))
+                        .font(.system(size: compact ? 13 : 15.5, weight: isActive ? .semibold : .medium))
+                        .foregroundColor(isActive ? .white : Color.white.opacity(0.82))
                 }
             }
-            .frame(width: 34, height: 32)
+            .frame(width: btnW, height: btnH)
             .background(
                 Group {
                     if isActive {
                         if state == .profile {
-                            // Borderless subtle glow for avatar tab, zero harsh white stroke rings
                             Circle()
                                 .fill(Color.white.opacity(0.18))
-                                .shadow(color: Color(hex: model.glassIslandTintHex).opacity(0.5), radius: 6)
                         } else {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(Color.white.opacity(0.28))
+                            RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                .fill(Color.white.opacity(0.20))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .stroke(Color.white.opacity(0.65), lineWidth: 1)
+                                    RoundedRectangle(cornerRadius: radius, style: .continuous)
+                                        .stroke(Color.white.opacity(0.28), lineWidth: 0.7)
                                 )
-                                .shadow(color: Color(hex: model.glassIslandTintHex).opacity(0.7), radius: 8)
                         }
                     } else {
                         Color.clear
                     }
                 }
             )
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
         }
         .buttonStyle(.plain)
         .help(label)
@@ -2870,129 +3201,173 @@ public struct MorphIslandView: View {
     }
     
     // MARK: - Focus Timer Panel View (460 x 258 pt)
+    private var glassTimerAccentColor: Color {
+        model.glassTimerStatus == .done ? Color(hex: "#8ff0b4") : Color(hex: "#ff9a7a")
+    }
+
     private var glassTimerView: some View {
-        HStack(spacing: 16) {
-            // Left: Progress ring (132 x 132 pt)
-            ZStack {
-                Circle()
-                    .stroke(Color.white.opacity(0.16), lineWidth: 8)
-                    .frame(width: 132, height: 132)
-                
-                Circle()
-                    .trim(from: 0, to: model.glassTimerProgress)
-                    .stroke(
-                        model.glassTimerStatus == .done ? Color(hex: "#8ff0b4") : Color(hex: "#ff9a7a"),
-                        style: StrokeStyle(lineWidth: 8, lineCap: .round)
-                    )
-                    .rotationEffect(.degrees(-90))
-                    .frame(width: 132, height: 132)
-                    .shadow(
-                        color: (model.glassTimerStatus == .done ? Color(hex: "#8ff0b4") : Color(hex: "#ff9a7a")).opacity(0.6),
-                        radius: 6
-                    )
-                
-                VStack(spacing: 2) {
-                    Text(model.glassTimerStatus == .done ? "Done" : model.formattedGlassTimerTime)
-                        .font(.system(size: 30, weight: .semibold, design: .monospaced))
-                        .foregroundColor(.white)
-                    
-                    Text(timerStatusLabel)
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.70))
+        VStack(spacing: 8) {
+            glassTimerHeader
+            glassTimerBentoCard
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private var glassTimerHeader: some View {
+        let accentColor = glassTimerAccentColor
+        return HStack(spacing: 8) {
+            Text("Focus")
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .foregroundColor(.white)
+
+            HStack(spacing: 4) {
+                ForEach(0..<4, id: \.self) { idx in
+                    Circle()
+                        .fill(idx < model.glassTimerDoneCount ? accentColor : Color.white.opacity(0.18))
+                        .frame(width: 5, height: 5)
                 }
             }
-            .frame(width: 132, height: 132)
-            
-            // Right: Meta, Presets, Actions
-            VStack(alignment: .leading, spacing: 11) {
-                // Focus eyebrow + Session dots
-                HStack {
-                    Text("FOCUS")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .tracking(1.2)
-                        .foregroundColor(Color.white.opacity(0.62))
-                    
-                    Spacer()
-                    
-                    HStack(spacing: 5) {
-                        ForEach(0..<4, id: \.self) { idx in
-                            Circle()
-                                .fill(idx < model.glassTimerDoneCount ? Color(hex: "#ff9a7a") : Color.white.opacity(0.22))
-                                .frame(width: 7, height: 7)
-                                .shadow(color: idx < model.glassTimerDoneCount ? Color(hex: "#ff9a7a").opacity(0.8) : Color.clear, radius: 4)
-                        }
-                    }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 2) {
+                ForEach([15, 25, 50], id: \.self) { mins in
+                    presetButton(minutes: mins)
                 }
-                
-                // 3 Presets: 15 min, 25 min, 50 min
-                HStack(spacing: 6) {
-                    presetButton(minutes: 15)
-                    presetButton(minutes: 25)
-                    presetButton(minutes: 50)
-                }
-                
-                // Actions: Start/Pause/Resume + Reset
-                HStack(spacing: 8) {
-                    Button(action: {
-                        MorphHaptics.levelChange()
-                        model.toggleGlassTimer()
-                    }) {
-                        HStack(spacing: 7) {
-                            Image(systemName: model.glassTimerStatus == .running ? "pause.fill" : "play.fill")
-                                .font(.system(size: 13, weight: .bold))
-                            Text(timerMainButtonTitle)
-                                .font(.system(size: 14, weight: .semibold, design: .rounded))
-                        }
-                        .foregroundColor(.white)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(
-                            RoundedRectangle(cornerRadius: 19, style: .continuous)
-                                .fill(
-                                    LinearGradient(
-                                        colors: [Color.white.opacity(0.42), Color.white.opacity(0.18)],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 19, style: .continuous)
-                                        .stroke(Color.white.opacity(0.40), lineWidth: 1)
-                                )
-                                .shadow(color: Color(hex: "#ff9a7a").opacity(0.4), radius: 8, y: 3)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button(action: {
-                        MorphHaptics.generic()
-                        model.resetGlassTimer()
-                    }) {
-                        Image(systemName: "arrow.counterclockwise")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 38, height: 38)
-                            .background(
-                                RoundedRectangle(cornerRadius: 19, style: .continuous)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color.white.opacity(0.35), Color.white.opacity(0.14)],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 19, style: .continuous)
-                                            .stroke(Color.white.opacity(0.25), lineWidth: 1)
-                                    )
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Reset timer")
-                }
+            }
+            .padding(2)
+            .frame(height: 22)
+            .background(Capsule().fill(Color.white.opacity(0.07)))
+
+            Button(action: {
+                MorphHaptics.generic()
+                model.resetGlassTimer()
+            }) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.85))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(0.10))
+                            .overlay(Circle().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+                    )
+            }
+            .buttonStyle(.plain)
+            .help("Reset timer")
+        }
+        .frame(height: 28)
+    }
+
+    private var glassTimerBentoCard: some View {
+        HStack(spacing: 16) {
+            glassTimerRingView
+            glassTimerControlsColumn
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    private var glassTimerRingView: some View {
+        let accentColor = glassTimerAccentColor
+        return ZStack {
+            Circle()
+                .stroke(Color.white.opacity(0.10), lineWidth: 5.5)
+                .frame(width: 108, height: 108)
+
+            Circle()
+                .trim(from: 0, to: model.glassTimerProgress)
+                .stroke(accentColor, style: StrokeStyle(lineWidth: 5.5, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+                .frame(width: 108, height: 108)
+
+            VStack(spacing: 1) {
+                Text(model.glassTimerStatus == .done ? "Done" : model.formattedGlassTimerTime)
+                    .font(.system(size: 24, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundColor(.white)
+
+                Text("\(model.glassTimerMins)m")
+                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.55))
             }
         }
-        .padding(.horizontal, 8)
+        .frame(width: 108, height: 108)
+    }
+
+    private var glassTimerControlsColumn: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("SESSION")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(.white.opacity(0.46))
+                Text(model.customTimerTitle.isEmpty ? "Focus Session" : model.customTimerTitle)
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 6) {
+                Button(action: {
+                    MorphHaptics.alignment()
+                    model.setGlassTimerMinutes(max(1, model.glassTimerMins - 5))
+                }) {
+                    Text("-5m")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.75))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    MorphHaptics.alignment()
+                    model.setGlassTimerMinutes(min(180, model.glassTimerMins + 5))
+                }) {
+                    Text("+5m")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.75))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+            }
+
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.toggleGlassTimer()
+            }) {
+                HStack(spacing: 6) {
+                    Image(systemName: model.glassTimerStatus == .running ? "pause.fill" : "play.fill")
+                        .font(.system(size: 11.5, weight: .bold))
+                    Text(timerMainButtonTitle)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.14))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.6))
+                )
+            }
+            .buttonStyle(.plain)
+        }
     }
     
     private var timerStatusLabel: String {
@@ -3019,20 +3394,15 @@ public struct MorphIslandView: View {
             MorphHaptics.levelChange()
             model.setGlassTimerMinutes(minutes)
         }) {
-            Text("\(minutes) min")
-                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .foregroundColor(isSelected ? .white : Color.white.opacity(0.85))
-                .frame(maxWidth: .infinity)
-                .frame(height: 28)
+            Text("\(minutes)m")
+                .font(.system(size: 9.5, weight: isSelected ? .bold : .medium, design: .rounded))
+                .foregroundColor(isSelected ? .white : Color.white.opacity(0.58))
+                .frame(width: 34, height: 18)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(isSelected ? Color.white.opacity(0.30) : Color.white.opacity(0.10))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(isSelected ? Color.white.opacity(0.65) : Color.white.opacity(0.20), lineWidth: 1)
-                        )
-                        .shadow(color: isSelected ? Color(hex: "#ff9a7a").opacity(0.5) : Color.clear, radius: 6)
+                    Capsule()
+                        .fill(isSelected ? Color.white.opacity(0.18) : Color.clear)
                 )
+                .contentShape(Capsule())
         }
         .buttonStyle(.plain)
     }
@@ -3057,90 +3427,1216 @@ public struct MorphIslandView: View {
     }
     
     private var glassCalendarView: some View {
-        VStack(spacing: 8) {
-            // Header
-            HStack(alignment: .bottom) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.formattedGlassMonthYear)
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .tracking(1.2)
-                        .foregroundColor(Color.white.opacity(0.62))
-                    
-                    Text(calendarSelectedDayTitle)
-                        .font(.system(size: 22, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white)
-                }
-                
-                Spacer()
-                
-                // Far-right action stack (Add Event button and calendar indicator)
-                VStack(alignment: .trailing, spacing: 3) {
-                    Text(calendarSubtitleText)
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .tracking(1.0)
-                        .foregroundColor(Color.white.opacity(0.50))
-                    
-                    Button(action: {
-                        MorphHaptics.levelChange()
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                            isAddingGlassEvent.toggle()
-                            if isAddingGlassEvent {
-                                draftEventStartDate = model.glassSelectedDate
-                                draftEventEndDate = model.glassSelectedDate
-                                ensureDefaultCalendarSelected()
-                            }
-                        }
-                    }) {
-                        HStack(spacing: 4) {
-                            Image(systemName: isAddingGlassEvent ? "xmark" : "plus")
-                                .font(.system(size: 10, weight: .bold))
-                            Text(isAddingGlassEvent ? "Close" : "Add Event")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule()
-                                .fill(isAddingGlassEvent ? Color.white.opacity(0.22) : Color(hex: model.featureTintColorHex(.calendar)).opacity(0.26))
-                                .overlay(Capsule().stroke(Color(hex: model.featureTintColorHex(.calendar)).opacity(0.65), lineWidth: 0.9))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help(isAddingGlassEvent ? "Close event composer" : "Add event to this day")
-                }
-            }
-            .frame(minHeight: 40)
-            
-            // View mode picker + period navigation (3 Days | Week | Month)
-            glassCalendarModeBar
-            
+        Group {
             if isAddingGlassEvent {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 8) {
-                        glassAddEventCard
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                        
-                        glassCalendarCurrentModeContent
-                            .frame(minHeight: 220)
-                    }
-                    .padding(.bottom, 8)
-                }
+                design2FullSpaceAddView
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
             } else {
-                glassCalendarCurrentModeContent
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                design2CalendarBentoView
+                    .transition(.opacity)
             }
         }
         .padding(.horizontal, 4)
         .onAppear {
             model.glassSelectedDayIndex = model.glassTodayDayIndex
             model.calendar.goToToday()
+            if !MorphEnvironment.isTestingEnvironment {
+                model.calendar.syncWithGoogle()
+            }
         }
+    }
+
+    // MARK: - Design 2: Calendar View (1D / 3D / W / M, Zero Shared Add Form, Zero Sync Badge)
+    private var design2CalendarBentoView: some View {
+        let selectedDate = model.glassSelectedDate
+
+        return VStack(spacing: 8) {
+            // Stationary Header: Dynamic Left Title | Fixed-Position [1D|3D|W|M] | Fixed < Today > | Fixed +
+            HStack(spacing: 6) {
+                Text(design2HeaderTitle(for: selectedDate))
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+
+                Spacer(minLength: 4)
+
+                // Stationary View Mode Switcher (fixed 104pt width & anchored position across all 4 views)
+                HStack(spacing: 2) {
+                    ForEach(CalendarViewMode.allCases) { mode in
+                        let isSel = model.calendar.viewMode == mode
+                        Button(action: {
+                            MorphHaptics.alignment()
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                                model.calendar.viewMode = mode
+                                model.calendar.displayedMonth = model.calendar.selectedDate
+                            }
+                        }) {
+                            Text(mode.shortLabel)
+                                .font(.system(size: 9.5, weight: isSel ? .bold : .medium, design: .rounded))
+                                .foregroundColor(isSel ? .white : .white.opacity(0.58))
+                                .frame(width: 24, height: 18)
+                                .background(
+                                    Capsule()
+                                        .fill(isSel ? Color.white.opacity(0.18) : Color.clear)
+                                )
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(mode.rawValue)
+                    }
+                }
+                .padding(2)
+                .frame(width: 106, height: 22)
+                .background(Capsule().fill(Color.white.opacity(0.07)))
+
+                // < Today > Stepper (fixed width)
+                HStack(spacing: 3) {
+                    glassNavButton(icon: "chevron.left", help: "Previous") {
+                        model.calendar.previousPeriod()
+                    }
+                    Button(action: {
+                        MorphHaptics.alignment()
+                        model.calendar.goToToday()
+                    }) {
+                        Text("Today")
+                            .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.88))
+                            .frame(width: 38, height: 20)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                    glassNavButton(icon: "chevron.right", help: "Next") {
+                        model.calendar.nextPeriod()
+                    }
+                }
+
+                // Circular + button -> switches full space to Add Mode
+                Button(action: {
+                    openDesign2Composer(type: "Event")
+                }) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(Color.white.opacity(0.14))
+                                .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 0.6))
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Add Event or Task")
+            }
+            .frame(height: 28)
+
+            // View Content
+            switch model.calendar.viewMode {
+            case .day:
+                design2DayBentoBody(for: selectedDate)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .threeDay:
+                design2ThreeDayBentoView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .week:
+                VStack(spacing: 8) {
+                    HStack(spacing: 4) {
+                        ForEach(0..<7, id: \.self) { i in
+                            weekDayButton(index: i)
+                        }
+                    }
+                    .frame(height: 46)
+
+                    design2DayBentoBody(for: selectedDate)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            case .month:
+                design2MonthBentoView
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+
+    private func design2HeaderTitle(for selectedDate: Date) -> String {
+        let f = DateFormatter()
+        switch model.calendar.viewMode {
+        case .day:
+            f.dateFormat = "EEE, MMM d"
+            return f.string(from: selectedDate)
+        case .threeDay:
+            let dates = model.calendar.datesForThreeDays()
+            guard let first = dates.first, let last = dates.last else {
+                f.dateFormat = "MMM d"
+                return f.string(from: selectedDate)
+            }
+            let cal = Calendar.current
+            let f1 = DateFormatter()
+            f1.dateFormat = "MMM d"
+            if cal.component(.month, from: first) == cal.component(.month, from: last) {
+                return "\(f1.string(from: first)) – \(cal.component(.day, from: last))"
+            }
+            return "\(f1.string(from: first)) – \(f1.string(from: last))"
+        case .week:
+            f.dateFormat = "MMM d"
+            return f.string(from: selectedDate)
+        case .month:
+            f.dateFormat = "MMM yyyy"
+            return f.string(from: model.calendar.displayedMonth)
+        }
+    }
+
+    @ViewBuilder
+    private func design2DayBentoBody(for selectedDate: Date) -> some View {
+        let allItems = glassSortedEvents(on: selectedDate)
+        let timedEvents = allItems.filter { !isCalendarTaskItem($0) }
+        let taskItems = allItems.filter { isCalendarTaskItem($0) }
+
+        if !model.calendar.isSignedIn && allItems.isEmpty {
+            calendarEmptyOrSignInCard
+        } else if allItems.isEmpty {
+            design2ScheduleClearCard(for: selectedDate)
+        } else {
+            HStack(spacing: 8) {
+                design2EventsTile(events: timedEvents)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .layoutPriority(1.2)
+
+                design2TasksTile(tasks: taskItems)
+                    .frame(width: 172)
+                    .frame(maxHeight: .infinity)
+            }
+        }
+    }
+
+    // View B: 3-Day Glance Columns
+    private var design2ThreeDayBentoView: some View {
+        let dates = model.calendar.datesForThreeDays()
+        let cal = Calendar.current
+        let dayFmt = DateFormatter()
+        dayFmt.dateFormat = "EEE"
+        let shortTimeFmt = DateFormatter()
+        shortTimeFmt.dateFormat = "h:mm"
+
+        return HStack(spacing: 8) {
+            ForEach(dates, id: \.self) { date in
+                let isSelected = cal.isDate(date, inSameDayAs: model.glassSelectedDate)
+                let isToday = cal.isDateInToday(date)
+                let allItems = glassSortedEvents(on: date)
+                let timedEvents = allItems.filter { !isCalendarTaskItem($0) }
+                let taskItems = allItems.filter { isCalendarTaskItem($0) }
+
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.calendar.selectedDate = date
+                    model.calendar.displayedMonth = date
+                }) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 4) {
+                            Text(dayFmt.string(from: date).uppercased())
+                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                .foregroundColor(isToday ? Color(hex: "#6ab7ff") : .white.opacity(0.50))
+                            Text("\(cal.component(.day, from: date))")
+                                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                                .foregroundColor(.white)
+                            Spacer()
+                            if isToday {
+                                Circle()
+                                    .fill(Color(hex: "#6ab7ff"))
+                                    .frame(width: 5, height: 5)
+                            }
+                        }
+
+                        if timedEvents.isEmpty && taskItems.isEmpty {
+                            Spacer(minLength: 0)
+                            Text("Clear")
+                                .font(.system(size: 10, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.35))
+                                .frame(maxWidth: .infinity, alignment: .center)
+                            Spacer(minLength: 0)
+                        } else {
+                            ScrollView(.vertical, showsIndicators: false) {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ForEach(timedEvents) { event in
+                                        let dotHex = event.colorHex ?? "#6ab7ff"
+                                        Button(action: { openDesign2Editor(for: event) }) {
+                                            HStack(spacing: 5) {
+                                                Circle()
+                                                    .fill(Color(hex: dotHex))
+                                                    .frame(width: 5, height: 5)
+                                                Text(event.isAllDay ? "All" : shortTimeFmt.string(from: event.startTime))
+                                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                                    .foregroundColor(.white.opacity(0.50))
+                                                Text(event.title.isEmpty ? "Event" : event.title)
+                                                    .font(.system(size: 10, weight: .medium, design: .rounded))
+                                                    .foregroundColor(.white.opacity(0.90))
+                                                    .lineLimit(1)
+                                            }
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                            }
+
+                            if !taskItems.isEmpty {
+                                Spacer(minLength: 2)
+                                HStack(spacing: 4) {
+                                    Image(systemName: "checkmark.circle")
+                                        .font(.system(size: 8.5))
+                                        .foregroundColor(.white.opacity(0.55))
+                                    Text("\(taskItems.count) \(taskItems.count == 1 ? "task" : "tasks")")
+                                        .font(.system(size: 9, weight: .medium, design: .rounded))
+                                        .foregroundColor(.white.opacity(0.55))
+                                }
+                            }
+                        }
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Color.white.opacity(isSelected ? 0.07 : 0.04))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    .stroke(Color.white.opacity(isSelected ? 0.22 : 0.08), lineWidth: isSelected ? 0.8 : 0.6)
+                            )
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // View C: Month View Bento (54% Compact Month Grid | 46% Selected Day Events + Tasks)
+    private var design2MonthBentoView: some View {
+        let selectedDate = model.glassSelectedDate
+        let allItems = glassSortedEvents(on: selectedDate)
+        let timedEvents = allItems.filter { !isCalendarTaskItem($0) }
+        let taskItems = allItems.filter { isCalendarTaskItem($0) }
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "h:mm a"
+        let selFmt = DateFormatter()
+        selFmt.dateFormat = "EEE, MMM d"
+
+        return HStack(spacing: 8) {
+            // Left: Compact 7-column Month Grid
+            design2CompactMonthGrid
+                .frame(width: 236)
+                .frame(maxHeight: .infinity)
+
+            // Right: Selected Day Events + Tasks
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(selFmt.string(from: selectedDate).uppercased())
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .tracking(0.6)
+                        .foregroundColor(.white.opacity(0.55))
+                    Spacer()
+                }
+
+                if allItems.isEmpty {
+                    Spacer(minLength: 0)
+                    Text("No events or tasks")
+                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                        .foregroundColor(.white.opacity(0.42))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                    Spacer(minLength: 0)
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            ForEach(timedEvents) { event in
+                                let dotHex = event.colorHex ?? "#6ab7ff"
+                                Button(action: { openDesign2Editor(for: event) }) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(Color(hex: dotHex))
+                                            .frame(width: 5.5, height: 5.5)
+                                        Text(event.title.isEmpty ? "Untitled" : event.title)
+                                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                            .foregroundColor(.white.opacity(0.92))
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Text(event.isAllDay ? "All Day" : timeFmt.string(from: event.startTime))
+                                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                                            .foregroundColor(.white.opacity(0.50))
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            if !timedEvents.isEmpty && !taskItems.isEmpty {
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.08))
+                                    .frame(height: 0.5)
+                                    .padding(.vertical, 2)
+                            }
+
+                            ForEach(taskItems) { task in
+                                let dotHex = task.colorHex ?? "#6ab7ff"
+                                Button(action: { openDesign2Editor(for: task) }) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .stroke(Color(hex: dotHex).opacity(0.9), lineWidth: 1.1)
+                                            .frame(width: 9, height: 9)
+                                        Text(task.title.isEmpty ? "Untitled Task" : task.title)
+                                            .font(.system(size: 10, weight: .medium, design: .rounded))
+                                            .foregroundColor(.white.opacity(0.86))
+                                            .lineLimit(1)
+                                        Spacer(minLength: 0)
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.white.opacity(0.04))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                    )
+            )
+        }
+    }
+
+    private var design2CompactMonthGrid: some View {
+        let cal = Calendar.current
+        let month = model.calendar.displayedMonth
+        let comps = cal.dateComponents([.year, .month], from: month)
+        let firstOfMonth = cal.date(from: comps) ?? month
+        let dayCount = cal.range(of: .day, in: .month, for: firstOfMonth)?.count ?? 30
+        let weekday = cal.component(.weekday, from: firstOfMonth)
+        let leading = (weekday == 1) ? 6 : (weekday - 2)
+        let rows = Int(ceil(Double(leading + dayCount) / 7.0))
+        let totalCells = rows * 7
+        let letters = ["M", "T", "W", "T", "F", "S", "S"]
+
+        return VStack(spacing: 3) {
+            HStack(spacing: 0) {
+                ForEach(0..<7, id: \.self) { i in
+                    Text(letters[i])
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.46))
+                        .frame(maxWidth: .infinity)
+                }
+            }
+
+            ForEach(0..<rows, id: \.self) { row in
+                HStack(spacing: 2) {
+                    ForEach(0..<7, id: \.self) { col in
+                        let idx = row * 7 + col
+                        let dayNum = idx - leading + 1
+                        if dayNum >= 1 && dayNum <= dayCount,
+                           let date = cal.date(byAdding: .day, value: dayNum - 1, to: firstOfMonth) {
+                            let isSelected = cal.isDate(date, inSameDayAs: model.glassSelectedDate)
+                            let isToday = cal.isDateInToday(date)
+                            let dayEvents = model.calendar.eventsForDate(date)
+                            Button(action: {
+                                MorphHaptics.alignment()
+                                model.calendar.selectedDate = date
+                            }) {
+                                VStack(spacing: 1.5) {
+                                    Text("\(dayNum)")
+                                        .font(.system(size: 10.5, weight: (isSelected || isToday) ? .bold : .regular, design: .rounded))
+                                        .foregroundColor(isToday ? Color(hex: "#6ab7ff") : (isSelected ? .white : .white.opacity(0.84)))
+                                    HStack(spacing: 2) {
+                                        ForEach(Array(dayEvents.prefix(3).enumerated()), id: \.offset) { _, ev in
+                                            Circle()
+                                                .fill(Color(hex: ev.colorHex ?? "#6ab7ff"))
+                                                .frame(width: 3, height: 3)
+                                        }
+                                    }
+                                    .frame(height: 3)
+                                }
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(isSelected ? Color.white.opacity(0.16) : Color.clear)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .stroke(isToday && !isSelected ? Color(hex: "#6ab7ff").opacity(0.55) : Color.clear, lineWidth: 0.7)
+                                        )
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Color.clear
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    }
+                }
+                .frame(maxHeight: .infinity)
+            }
+            let _ = totalCells
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    private func isCalendarTaskItem(_ event: CalendarEvent) -> Bool {
+        let desc = event.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowerDesc = desc.lowercased()
+        if lowerDesc.contains("[task]") || desc == "Task created via Morph" || desc.hasSuffix("• Task created via Morph") {
+            return true
+        }
+        if event.id.hasPrefix("gtask_") {
+            return true
+        }
+        if let calName = event.calendarName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           calName == "tasks" || calName == "my tasks" {
+            return true
+        }
+        return false
+    }
+
+    private func openDesign2Composer(type: String) {
+        MorphHaptics.levelChange()
+        editingGlassEventId = nil
+        draftEventTitle = ""
+        draftEventDescription = ""
+        draftEventLocation = ""
+        draftEventCustomLink = ""
+        draftEventHasMeet = false
+        draftEventTimeZoneId = TimeZone.current.identifier
+        draftEventType = type
+        draftEventIsAllDay = (type == "Task")
+        draftEventStartDate = model.glassSelectedDate
+        draftEventEndDate = model.glassSelectedDate
+        ensureDefaultCalendarSelected()
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            isAddingGlassEvent = true
+        }
+    }
+
+    private func openDesign2Editor(for event: CalendarEvent) {
+        MorphHaptics.levelChange()
+        editingGlassEventId = event.id
+        let isTask = isCalendarTaskItem(event)
+        draftEventType = isTask ? "Task" : "Event"
+        draftEventTitle = event.title
+        draftEventStartDate = event.startTime
+        draftEventEndDate = event.endTime
+        draftEventIsAllDay = event.isAllDay
+        draftEventHasMeet = event.hasMeetLink
+        draftEventCustomLink = event.meetLink ?? ""
+        draftEventLocation = event.location ?? ""
+        draftEventTimeZoneId = TimeZone.current.identifier
+
+        var cleanedDesc = event.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let calName = event.calendarName, cleanedDesc.hasPrefix("\(calName) • ") {
+            cleanedDesc = String(cleanedDesc.dropFirst(calName.count + 3))
+        }
+        if cleanedDesc == "Task created via Morph" || cleanedDesc == "Created via Morph Dynamic Notch" || cleanedDesc == "All-Day Event / Deadline via Morph" || cleanedDesc == "All-Day Event / Task via Morph" || cleanedDesc == "Google Calendar Event" || cleanedDesc == event.calendarName {
+            draftEventDescription = ""
+        } else if cleanedDesc.hasPrefix("[Task] ") {
+            draftEventDescription = String(cleanedDesc.dropFirst(7))
+        } else {
+            draftEventDescription = cleanedDesc
+        }
+
+        let cal = Calendar.current
+        draftEventHour = cal.component(.hour, from: event.startTime)
+        draftEventMinute = cal.component(.minute, from: event.startTime)
+        let mins = max(15, Int(event.endTime.timeIntervalSince(event.startTime) / 60))
+        draftEventDuration = mins
+
+        if let calId = model.calendar.apiBridge.calendarId(forEventId: event.id),
+           let matched = model.calendar.availableCalendarLabels.first(where: { $0.id == calId }) {
+            draftEventCalendarId = matched.id
+            draftEventCalendarName = matched.name
+            draftEventColorHex = matched.colorHex
+        } else if let calName = event.calendarName,
+                  let matched = model.calendar.availableCalendarLabels.first(where: { $0.name.lowercased() == calName.lowercased() }) {
+            draftEventCalendarId = matched.id
+            draftEventCalendarName = matched.name
+            draftEventColorHex = matched.colorHex
+        } else {
+            ensureDefaultCalendarSelected()
+        }
+        if let hex = event.colorHex, !hex.isEmpty {
+            draftEventColorHex = hex
+        }
+
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            isAddingGlassEvent = true
+        }
+    }
+
+    private func design2ShortDateTitle(for date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "MMM d"
+        return f.string(from: date)
+    }
+
+    private func design2WeekdayTitle(for date: Date) -> String {
+        let f = DateFormatter()
+        f.dateFormat = "EEEE"
+        return f.string(from: date)
+    }
+
+    private func design2ScheduleClearCard(for date: Date) -> some View {
+        let dayName = design2WeekdayTitle(for: date)
+        return VStack(spacing: 8) {
+            Image(systemName: "checkmark.circle")
+                .font(.system(size: 20, weight: .medium))
+                .foregroundColor(Color(hex: "#6ab7ff").opacity(0.88))
+
+            VStack(spacing: 2) {
+                Text("Schedule Clear")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.92))
+                Text("No events or tasks for \(dayName).")
+                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                    .foregroundColor(.white.opacity(0.52))
+            }
+
+            HStack(spacing: 8) {
+                Button(action: { openDesign2Composer(type: "Event") }) {
+                    Label("New Event", systemImage: "plus")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.90))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+                        )
+                }
+                .buttonStyle(.plain)
+
+                Button(action: { openDesign2Composer(type: "Task") }) {
+                    Label("New Task", systemImage: "checkmark.circle")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.90))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.08))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    private func design2EventsTile(events: [CalendarEvent]) -> some View {
+        let timeFmt = DateFormatter()
+        timeFmt.dateFormat = "h:mm a"
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("EVENTS")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(.white.opacity(0.48))
+                Spacer()
+                if !events.isEmpty {
+                    Text("\(events.count)")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.42))
+                }
+            }
+
+            if events.isEmpty {
+                Spacer(minLength: 0)
+                Text("No timed events")
+                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                    .foregroundColor(.white.opacity(0.42))
+                    .frame(maxWidth: .infinity, alignment: .center)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 5) {
+                        ForEach(events) { event in
+                            let dotHex = event.colorHex ?? "#6ab7ff"
+                            Button(action: { openDesign2Editor(for: event) }) {
+                                HStack(spacing: 7) {
+                                    Circle()
+                                        .fill(Color(hex: dotHex))
+                                        .frame(width: 6, height: 6)
+
+                                    Text(event.title.isEmpty ? "Untitled Event" : event.title)
+                                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                                        .foregroundColor(.white.opacity(0.92))
+                                        .lineLimit(1)
+
+                                    Spacer(minLength: 4)
+
+                                    if event.meetLink != nil {
+                                        Image(systemName: "video.fill")
+                                            .font(.system(size: 8.5))
+                                            .foregroundColor(Color(hex: "#6ab7ff").opacity(0.85))
+                                    }
+
+                                    Text(event.isAllDay ? "All Day" : timeFmt.string(from: event.startTime))
+                                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                        .foregroundColor(.white.opacity(0.52))
+                                        .lineLimit(1)
+                                }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    private func design2TasksTile(tasks: [CalendarEvent]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("TASKS")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .tracking(0.8)
+                    .foregroundColor(.white.opacity(0.48))
+                Spacer()
+                Button(action: { openDesign2Composer(type: "Task") }) {
+                    Image(systemName: "plus")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundColor(.white.opacity(0.65))
+                }
+                .buttonStyle(.plain)
+                .help("Add Task")
+            }
+
+            if tasks.isEmpty {
+                Spacer(minLength: 0)
+                Button(action: { openDesign2Composer(type: "Task") }) {
+                    Text("+ Add Task")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.50))
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+                .buttonStyle(.plain)
+                Spacer(minLength: 0)
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 5) {
+                        ForEach(tasks) { task in
+                            let dotHex = task.colorHex ?? "#6ab7ff"
+                            Button(action: { openDesign2Editor(for: task) }) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .stroke(Color(hex: dotHex).opacity(0.9), lineWidth: 1.2)
+                                        .frame(width: 10, height: 10)
+                                    Text(task.title.isEmpty ? "Untitled Task" : task.title)
+                                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                        .foregroundColor(.white.opacity(0.88))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.vertical, 2)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+
+    // MARK: - Design 2: Full-Space Add / Edit Event & Task Mode (Calendar Hidden)
+    private var design2FullSpaceAddView: some View {
+        let canAdd = !draftEventTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let isEditing = (editingGlassEventId != nil)
+        return VStack(spacing: 8) {
+            // Top bar: Cancel | Event / Task | Delete (when editing) + Save/Add
+            HStack {
+                Button(action: {
+                    MorphHaptics.alignment()
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                        editingGlassEventId = nil
+                        isAddingGlassEvent = false
+                    }
+                }) {
+                    Text("Cancel")
+                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.68))
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                // Segmented Event | Task Pill
+                HStack(spacing: 2) {
+                    ForEach(["Event", "Task"], id: \.self) { type in
+                        let isSel = draftEventType == type
+                        Button(action: {
+                            MorphHaptics.alignment()
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
+                                draftEventType = type
+                                draftEventIsAllDay = (type == "Task")
+                            }
+                        }) {
+                            Text(type)
+                                .font(.system(size: 10.5, weight: isSel ? .semibold : .medium, design: .rounded))
+                                .foregroundColor(isSel ? .white : .white.opacity(0.60))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule()
+                                        .fill(isSel ? Color.white.opacity(0.16) : Color.clear)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(Capsule().fill(Color.white.opacity(0.07)))
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    if let editId = editingGlassEventId {
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.calendar.deleteEvent(id: editId)
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) {
+                                editingGlassEventId = nil
+                                isAddingGlassEvent = false
+                            }
+                        }) {
+                            Image(systemName: "trash")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(.red.opacity(0.85))
+                                .frame(width: 24, height: 24)
+                                .background(Circle().fill(Color.red.opacity(0.14)))
+                        }
+                        .buttonStyle(.plain)
+                        .help("Delete")
+                    }
+
+                    Button(action: { submitGlassEvent() }) {
+                        Text(isEditing ? "Save" : "Add")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(canAdd ? .white : .white.opacity(0.40))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule()
+                                    .fill(canAdd ? Color(hex: "#3b82f6") : Color.white.opacity(0.08))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canAdd)
+                }
+            }
+            .frame(height: 28)
+
+            // Grouped Apple-style Form Rows (scrollable to fit all fields cleanly in 444 × 202 pt)
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 0) {
+                    // Row 1: Title
+                    HStack(spacing: 8) {
+                        Image(systemName: draftEventType == "Task" ? "checkmark.circle" : "calendar.badge.plus")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(.white.opacity(0.55))
+                        TextField(draftEventType == "Task" ? "Task title..." : "Event title...", text: $draftEventTitle)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13, weight: .medium, design: .rounded))
+                            .foregroundColor(.white)
+                            .onSubmit { submitGlassEvent() }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(height: 36)
+
+                    Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                    if draftEventType == "Event" {
+                        // Row 2: Date, Time, Duration, All-Day & Timezone
+                        design2EventTimingRow
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Row 3: Timezone
+                        design2TimeZoneRow
+                            .padding(.horizontal, 12)
+                            .frame(height: 32)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Row 4: Google Meet or Zoom link
+                        HStack(spacing: 8) {
+                            Image(systemName: "video.fill")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(draftEventIsAllDay ? 0.30 : 0.65))
+                            TextField("Google Meet or Zoom link...", text: $draftEventCustomLink)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.90))
+                                .disabled(draftEventIsAllDay)
+
+                            Button(action: { draftEventHasMeet.toggle() }) {
+                                Text("Meet")
+                                    .font(.system(size: 9.5, weight: draftEventHasMeet ? .semibold : .medium, design: .rounded))
+                                    .foregroundColor(draftEventHasMeet ? .white : .white.opacity(0.60))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(
+                                        Capsule()
+                                            .fill(draftEventHasMeet ? Color(hex: "#3b82f6").opacity(0.65) : Color.white.opacity(0.07))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(draftEventIsAllDay)
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 34)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Row 5: Location
+                        HStack(spacing: 8) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.50))
+                            TextField("Add location...", text: $draftEventLocation)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.90))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Row 6: Brief Description
+                        HStack(spacing: 8) {
+                            Image(systemName: "text.alignleft")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.50))
+                            TextField("Add brief description...", text: $draftEventDescription)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.90))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Row 7: Calendar selector (at bottom like Google Calendar)
+                        design2CalendarSelectorRow
+                            .padding(.horizontal, 12)
+                            .frame(height: 36)
+                    } else {
+                        // Task Row 2: Due Date quick pills (strictly 1 day)
+                        design2TaskDueRow
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Task Row 3: Optional Notes
+                        HStack(spacing: 8) {
+                            Image(systemName: "note.text")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.48))
+                            TextField("Notes (optional)...", text: $draftEventDescription)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.90))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 38)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Task Row 4: List / Calendar selector
+                        design2CalendarSelectorRow
+                            .padding(.horizontal, 12)
+                            .frame(height: 38)
+                    }
+                }
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white.opacity(0.05))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
+                        )
+                )
+            }
+            .frame(maxHeight: .infinity)
+        }
+        .onAppear { ensureDefaultCalendarSelected() }
+    }
+
+    private var design2TimeZoneRow: some View {
+        let tzOptions: [(id: String, label: String)] = {
+            let list: [(String, String)] = [
+                (TimeZone.current.identifier, "Local (\(TimeZone.current.abbreviation() ?? TimeZone.current.identifier))"),
+                ("America/Los_Angeles", "Pacific (PT)"),
+                ("America/New_York", "Eastern (ET)"),
+                ("UTC", "UTC"),
+                ("Europe/London", "London (GMT)"),
+                ("Asia/Tokyo", "Tokyo (JST)")
+            ]
+            var seen = Set<String>()
+            return list.filter { seen.insert($0.0).inserted }
+        }()
+        let currentLabel = tzOptions.first(where: { $0.id == draftEventTimeZoneId })?.label
+            ?? (TimeZone(identifier: draftEventTimeZoneId)?.abbreviation() ?? draftEventTimeZoneId)
+
+        return HStack(spacing: 8) {
+            Image(systemName: "globe")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white.opacity(0.50))
+            Text("Time zone")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.55))
+            Spacer()
+            Button(action: {
+                MorphHaptics.alignment()
+                let idx = tzOptions.firstIndex(where: { $0.id == draftEventTimeZoneId }) ?? 0
+                draftEventTimeZoneId = tzOptions[(idx + 1) % tzOptions.count].id
+            }) {
+                HStack(spacing: 4) {
+                    Text(currentLabel)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 8))
+                }
+                .foregroundColor(.white.opacity(0.86))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var design2CalendarSelectorRow: some View {
+        let labels = model.calendar.availableCalendarLabels
+        return HStack(spacing: 6) {
+            Text(draftEventType == "Task" ? "List" : "Calendar")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.55))
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(labels) { calLabel in
+                        let isSel = draftEventCalendarId == calLabel.id
+                        Button(action: {
+                            MorphHaptics.alignment()
+                            draftEventCalendarId = calLabel.id
+                            draftEventCalendarName = calLabel.name
+                            draftEventColorHex = calLabel.colorHex
+                        }) {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color(hex: calLabel.colorHex))
+                                    .frame(width: 6, height: 6)
+                                Text(calLabel.name)
+                                    .font(.system(size: 10.5, weight: isSel ? .semibold : .regular, design: .rounded))
+                                    .foregroundColor(isSel ? .white : .white.opacity(0.65))
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(
+                                Capsule()
+                                    .fill(isSel ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    private var design2EventTimingRow: some View {
+        let df = DateFormatter()
+        df.dateFormat = "EEE, MMM d"
+        return HStack(spacing: 6) {
+            // Date stepper
+            HStack(spacing: 4) {
+                Button(action: {
+                    draftEventStartDate = Calendar.current.date(byAdding: .day, value: -1, to: draftEventStartDate) ?? draftEventStartDate
+                    draftEventEndDate = draftEventStartDate
+                }) {
+                    Image(systemName: "chevron.left").font(.system(size: 8.5, weight: .bold))
+                }
+                .buttonStyle(.plain)
+
+                Text(df.string(from: draftEventStartDate))
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+
+                Button(action: {
+                    draftEventStartDate = Calendar.current.date(byAdding: .day, value: 1, to: draftEventStartDate) ?? draftEventStartDate
+                    draftEventEndDate = draftEventStartDate
+                }) {
+                    Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
+                }
+                .buttonStyle(.plain)
+            }
+            .foregroundColor(.white.opacity(0.88))
+            .padding(.horizontal, 7)
+            .padding(.vertical, 4)
+            .background(Capsule().fill(Color.white.opacity(0.07)))
+
+            if !draftEventIsAllDay {
+                // Time stepper (15m increments)
+                HStack(spacing: 4) {
+                    Button(action: { stepDraftTime(byMinutes: -30) }) {
+                        Image(systemName: "chevron.left").font(.system(size: 8.5, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                    Text(formattedDraftStartTime)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                    Button(action: { stepDraftTime(byMinutes: 30) }) {
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .foregroundColor(.white.opacity(0.92))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.white.opacity(0.07)))
+
+                // Duration cycle
+                Button(action: {
+                    let options = [15, 30, 60]
+                    let nextIdx = ((options.firstIndex(of: draftEventDuration) ?? 1) + 1) % options.count
+                    draftEventDuration = options[nextIdx]
+                }) {
+                    Text("\(draftEventDuration)m")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.85))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.white.opacity(0.09)))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 0)
+
+            Button(action: { draftEventIsAllDay.toggle() }) {
+                Text("All-Day")
+                    .font(.system(size: 10, weight: draftEventIsAllDay ? .semibold : .medium, design: .rounded))
+                    .foregroundColor(draftEventIsAllDay ? .white : .white.opacity(0.58))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(draftEventIsAllDay ? Color.white.opacity(0.18) : Color.white.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var design2TaskDueRow: some View {
+        let cal = Calendar.current
+        let isToday = cal.isDateInToday(draftEventStartDate)
+        let isTomorrow = cal.isDateInTomorrow(draftEventStartDate)
+        let df = DateFormatter()
+        df.dateFormat = "EEE, MMM d"
+        return HStack(spacing: 6) {
+            Text("Due")
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundColor(.white.opacity(0.55))
+
+            Button(action: {
+                draftEventStartDate = Date()
+                draftEventEndDate = draftEventStartDate
+            }) {
+                Text("Today")
+                    .font(.system(size: 10.5, weight: isToday ? .semibold : .regular, design: .rounded))
+                    .foregroundColor(isToday ? .white : .white.opacity(0.65))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(isToday ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: {
+                draftEventStartDate = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+                draftEventEndDate = draftEventStartDate
+            }) {
+                Text("Tomorrow")
+                    .font(.system(size: 10.5, weight: isTomorrow ? .semibold : .regular, design: .rounded))
+                    .foregroundColor(isTomorrow ? .white : .white.opacity(0.65))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(isTomorrow ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 0)
+
+            Text(df.string(from: draftEventStartDate))
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundColor(.white.opacity(0.55))
+        }
+    }
+
+    private var formattedDraftStartTime: String {
+        let h12 = (draftEventHour % 12 == 0) ? 12 : (draftEventHour % 12)
+        let ap = draftEventHour >= 12 ? "PM" : "AM"
+        return String(format: "%d:%02d %@", h12, draftEventMinute, ap)
+    }
+
+    private func stepDraftTime(byMinutes delta: Int) {
+        let total = (draftEventHour * 60 + draftEventMinute + delta + 1440) % 1440
+        draftEventHour = total / 60
+        draftEventMinute = total % 60
     }
     
     @ViewBuilder
     private var glassCalendarCurrentModeContent: some View {
         switch model.calendar.viewMode {
+        case .day:
+            design2DayBentoBody(for: model.glassSelectedDate)
         case .threeDay:
             glassThreeDayView
         case .week:
@@ -3228,6 +4724,9 @@ public struct MorphIslandView: View {
     private var glassPeriodTitle: String {
         let f = DateFormatter()
         switch model.calendar.viewMode {
+        case .day:
+            f.dateFormat = "EEE, MMM d"
+            return f.string(from: model.glassSelectedDate)
         case .month:
             f.dateFormat = "MMMM yyyy"
             return f.string(from: model.calendar.displayedMonth)
@@ -4190,16 +5689,22 @@ public struct MorphIslandView: View {
         guard !trimmed.isEmpty else { return }
         
         let cal = Calendar.current
+        let effectiveAllDay = (draftEventType == "Task") ? true : draftEventIsAllDay
         var comp = cal.dateComponents([.year, .month, .day], from: draftEventStartDate)
         comp.hour = draftEventHour
         comp.minute = draftEventMinute
-        let startDate = draftEventIsAllDay ? cal.startOfDay(for: draftEventStartDate) : (cal.date(from: comp) ?? draftEventStartDate)
+        let startDate = effectiveAllDay ? cal.startOfDay(for: draftEventStartDate) : (cal.date(from: comp) ?? draftEventStartDate)
         
-        // Multi-day end date calculation
+        // Multi-day end date calculation (Tasks are strictly 1 single day)
         let endDate: Date
-        if draftEventIsAllDay {
-            let endDayStart = cal.startOfDay(for: max(draftEventEndDate, draftEventStartDate))
-            endDate = cal.date(byAdding: .day, value: 1, to: endDayStart) ?? endDayStart.addingTimeInterval(86400)
+        if effectiveAllDay {
+            let startDay = cal.startOfDay(for: draftEventStartDate)
+            if draftEventType == "Task" {
+                endDate = cal.date(byAdding: .day, value: 1, to: startDay) ?? startDay.addingTimeInterval(86400)
+            } else {
+                let endDayStart = cal.startOfDay(for: max(draftEventEndDate, draftEventStartDate))
+                endDate = cal.date(byAdding: .day, value: 1, to: endDayStart) ?? endDayStart.addingTimeInterval(86400)
+            }
         } else {
             if cal.isDate(draftEventStartDate, inSameDayAs: draftEventEndDate) {
                 endDate = startDate.addingTimeInterval(Double(draftEventDuration * 60))
@@ -4222,24 +5727,46 @@ public struct MorphIslandView: View {
             return draftEventType == "Task" ? "Task created via Morph" : nil
         }()
         
-        model.calendar.addQuickEvent(
-            title: finalTitle,
-            startTime: startDate,
-            endTime: endDate,
-            durationMinutes: draftEventDuration,
-            isAllDay: draftEventIsAllDay,
-            hasMeetLink: draftEventType == "Task" ? false : draftEventHasMeet,
-            description: finalDesc,
-            location: draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation,
-            colorHex: draftEventColorHex,
-            targetCalendarId: draftEventCalendarId.isEmpty ? nil : draftEventCalendarId,
-            calendarName: draftEventCalendarName.isEmpty ? nil : draftEventCalendarName
-        )
+        if let editId = editingGlassEventId {
+            model.calendar.updateEvent(
+                id: editId,
+                title: finalTitle,
+                startTime: startDate,
+                endTime: endDate,
+                isAllDay: effectiveAllDay,
+                hasMeetLink: draftEventType == "Task" ? false : draftEventHasMeet,
+                description: finalDesc,
+                location: draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation,
+                colorHex: draftEventColorHex,
+                targetCalendarId: draftEventCalendarId.isEmpty ? nil : draftEventCalendarId,
+                calendarName: draftEventCalendarName.isEmpty ? nil : draftEventCalendarName,
+                customMeetLink: draftEventType == "Task" ? nil : draftEventCustomLink,
+                timeZoneIdentifier: draftEventTimeZoneId
+            )
+        } else {
+            model.calendar.addQuickEvent(
+                title: finalTitle,
+                startTime: startDate,
+                endTime: endDate,
+                durationMinutes: draftEventDuration,
+                isAllDay: effectiveAllDay,
+                hasMeetLink: draftEventType == "Task" ? false : draftEventHasMeet,
+                description: finalDesc,
+                location: draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation,
+                colorHex: draftEventColorHex,
+                targetCalendarId: draftEventCalendarId.isEmpty ? nil : draftEventCalendarId,
+                calendarName: draftEventCalendarName.isEmpty ? nil : draftEventCalendarName,
+                customMeetLink: draftEventType == "Task" ? nil : draftEventCustomLink,
+                timeZoneIdentifier: draftEventTimeZoneId
+            )
+        }
         
         MorphHaptics.levelChange()
+        editingGlassEventId = nil
         draftEventTitle = ""
         draftEventDescription = ""
         draftEventLocation = ""
+        draftEventCustomLink = ""
         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
             isAddingGlassEvent = false
         }

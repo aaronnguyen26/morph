@@ -118,13 +118,11 @@ final class SpotlightBigUIScreenTests: XCTestCase {
         let dummyScreen = NSScreen.main ?? NSScreen.screens[0]
         controller.panel.updatePosition(screen: dummyScreen, width: model.idleWidth, height: model.idleHeight)
         
-        let topBarHeight = max(dummyScreen.safeAreaInsets.top, dummyScreen.frame.maxY - dummyScreen.visibleFrame.maxY)
-        let topClearance: CGFloat = 14.0
-        let expectedY = floor(dummyScreen.frame.maxY - topBarHeight - topClearance - model.idleHeight)
+        let expectedY = floor(dummyScreen.frame.maxY - model.idleHeight)
         let expectedX = floor(dummyScreen.frame.midX - (model.idleWidth / 2))
         
         XCTAssertEqual(controller.panel.frame.origin.x, expectedX, accuracy: 1.0, "Must be centered horizontally")
-        XCTAssertEqual(controller.panel.frame.origin.y, expectedY, accuracy: 1.0, "Must sit exactly 14pt below top bar clearance")
+        XCTAssertEqual(controller.panel.frame.origin.y, expectedY, accuracy: 1.0, "Must sit flush at top edge inside the MacBook notch")
         XCTAssertEqual(controller.panel.frame.width, 179.0, accuracy: 1.0)
         XCTAssertEqual(controller.panel.frame.height, 32.0, accuracy: 1.0)
     }

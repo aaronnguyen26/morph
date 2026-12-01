@@ -80,7 +80,7 @@ public struct CalendarView: View {
                     monthModeDeck
                 case .week:
                     weekModeDeck
-                case .threeDay:
+                case .day, .threeDay:
                     threeDayModeDeck
                 }
             }
@@ -1393,7 +1393,7 @@ public struct CalendarView: View {
             let yf = DateFormatter()
             yf.dateFormat = "yyyy"
             return "\(startStr) – \(endStr), \(yf.string(from: last))"
-        case .threeDay:
+        case .day, .threeDay:
             let threeDays = calendar.datesForThreeDays()
             guard let first = threeDays.first, let last = threeDays.last else {
                 f.dateFormat = "MMM d, yyyy"

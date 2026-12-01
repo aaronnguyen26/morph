@@ -108,10 +108,12 @@ final class CalendarDateAndColorLabelsTests: XCTestCase {
         let calendar = CalendarModel()
         
         // 1. Verify Enum Cases and Icons
-        XCTAssertEqual(CalendarViewMode.allCases.count, 3)
+        XCTAssertEqual(CalendarViewMode.allCases.count, 4)
+        XCTAssertEqual(CalendarViewMode.day.rawValue, "1 Day")
         XCTAssertEqual(CalendarViewMode.threeDay.rawValue, "3 Days")
         XCTAssertEqual(CalendarViewMode.week.rawValue, "Week")
         XCTAssertEqual(CalendarViewMode.month.rawValue, "Month")
+        XCTAssertFalse(CalendarViewMode.day.iconName.isEmpty)
         XCTAssertFalse(CalendarViewMode.threeDay.iconName.isEmpty)
         XCTAssertFalse(CalendarViewMode.week.iconName.isEmpty)
         XCTAssertFalse(CalendarViewMode.month.iconName.isEmpty)
@@ -157,11 +159,11 @@ final class CalendarDateAndColorLabelsTests: XCTestCase {
         
         calendar.viewMode = .week
         calendar.nextPeriod()
-        let diffWeekNext = cal.dateComponents([.day], from: initialDate, to: calendar.selectedDate).day
-        XCTAssertEqual(diffWeekNext, 7, "Week nextPeriod must advance by 7 days")
+        XCTAssertEqual(cal.component(.weekday, from: calendar.selectedDate), 2, "Week nextPeriod must always land on Monday")
+        let nextWeekMonday = calendar.selectedDate
         calendar.previousPeriod()
-        let diffWeekPrev = cal.dateComponents([.day], from: initialDate, to: calendar.selectedDate).day
-        XCTAssertEqual(diffWeekPrev, 0, "Week previousPeriod must rewind back")
+        XCTAssertEqual(cal.component(.weekday, from: calendar.selectedDate), 2, "Week previousPeriod must land on Monday")
+        XCTAssertEqual(cal.dateComponents([.day], from: calendar.selectedDate, to: nextWeekMonday).day, 7)
     }
     
     func testCustomFeatureColorConfigurationAndLiveThemeUpdates() {

@@ -52,9 +52,10 @@ final class FormEndToEndWorkflowTests: XCTestCase {
 
     func testTabSwitchImmediatelyHidesSmallerMorphAndResumesOnReturn() {
         // Initially resting smaller morph
+        let restingWidth = notchModel.hasPhysicalNotch ? notchModel.idleWidth : 176
         XCTAssertFalse(notchModel.isBackgroundFormActive)
         XCTAssertEqual(notchModel.compactHUDMode, .none)
-        XCTAssertEqual(notchModel.glassIslandWidth, 176)
+        XCTAssertEqual(notchModel.glassIslandWidth, restingWidth)
 
         // 1. User opens a Google Form tab
         let formResult = FormDetectionResult(
@@ -81,7 +82,7 @@ final class FormEndToEndWorkflowTests: XCTestCase {
         XCTAssertFalse(notchModel.isBackgroundFormActive)
         XCTAssertNotEqual(notchModel.compactHUDMode, .formTrackerActive)
         XCTAssertEqual(notchModel.glassIslandState, .idle)
-        XCTAssertEqual(notchModel.glassIslandWidth, 176)
+        XCTAssertEqual(notchModel.glassIslandWidth, restingWidth)
         XCTAssertNotNil(tracker.suspendedSession, "Session should be stashed while on another tab")
 
         // 3. User switches back to the form tab

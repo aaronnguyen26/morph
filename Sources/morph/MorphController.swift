@@ -11,7 +11,7 @@ public final class MorphController: NSObject {
     public private(set) var hostingView: PassthroughHostingView<MorphIslandView>!
     public private(set) var collapseWorkItem: DispatchWorkItem?
     public private(set) var hoverIntentWorkItem: DispatchWorkItem?
-    public var hoverDwellDelay: TimeInterval = MorphEnvironment.isTestingEnvironment ? 0.0 : 0.08
+    public var hoverDwellDelay: TimeInterval = MorphEnvironment.isTestingEnvironment ? 0.0 : 0.06
     public private(set) var dwellEntryLocation: NSPoint?
     public private(set) var dwellStartTime: TimeInterval = 0
     private var shrinkWorkItem: DispatchWorkItem?
@@ -68,9 +68,7 @@ public final class MorphController: NSObject {
         let width = model.currentWidth
         let height = model.currentHeight
         let x = floor(screen.frame.midX - (width / 2))
-        let topBarHeight = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
-        let topClearance: CGFloat = 14.0
-        let y = floor(screen.frame.maxY - topBarHeight - topClearance - height)
+        let y = floor(screen.frame.maxY - height)
         let initialFrame = NSRect(x: x, y: y, width: width, height: height)
         
         self.panel = NotchPanel(contentRect: initialFrame)
@@ -582,9 +580,7 @@ public final class MorphController: NSObject {
         let w = model.currentWidth
         let h = model.currentHeight
         let x = floor(screen.frame.midX - (w / 2))
-        let topBarHeight = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
-        let topClearance: CGFloat = 14.0
-        let y = floor(screen.frame.maxY - topBarHeight - topClearance - h)
+        let y = floor(screen.frame.maxY - h)
         return NSRect(x: x, y: y, width: w, height: h)
     }
     
@@ -596,12 +592,14 @@ public final class MorphController: NSObject {
             : model.isExpanded)
         let hPadding: CGFloat = isExtended ? 16 : (model.isCompactActive ? 14 : 0)
         let bottomPadding: CGFloat = isExtended ? 16 : (model.isCompactActive ? 12 : 0)
-        let topPadding: CGFloat = isExtended ? 10 : 0
+        let topPadding: CGFloat = isExtended ? 10 : 4
+        let effectiveWidth = max(baseRect.width, model.hasPhysicalNotch ? model.idleWidth : 0)
+        let effectiveX = floor(baseRect.midX - (effectiveWidth / 2))
         
         let sensitiveRect = NSRect(
-            x: baseRect.origin.x - hPadding,
+            x: effectiveX - hPadding,
             y: baseRect.origin.y - bottomPadding,
-            width: baseRect.width + (hPadding * 2),
+            width: effectiveWidth + (hPadding * 2),
             height: baseRect.height + bottomPadding + topPadding
         )
         return sensitiveRect.contains(mouseLoc)

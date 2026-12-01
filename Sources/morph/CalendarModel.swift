@@ -4,14 +4,25 @@ import SwiftUI
 import UserNotifications
 
 public enum CalendarViewMode: String, CaseIterable, Identifiable, Codable {
+    case day = "1 Day"
     case threeDay = "3 Days"
     case week = "Week"
     case month = "Month"
     
     public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .day: return "1D"
+        case .threeDay: return "3D"
+        case .week: return "W"
+        case .month: return "M"
+        }
+    }
     
     public var iconName: String {
         switch self {
+        case .day: return "calendar.day.timeline.left"
         case .threeDay: return "calendar.day.timeline.leading"
         case .week: return "calendar.badge.clock"
         case .month: return "calendar"
@@ -66,6 +77,7 @@ public final class CalendarModel: ObservableObject {
     public let apiBridge: GoogleCalendarAPIBridge
     private var cancellables = Set<AnyCancellable>()
     private var alertTimer: AnyCancellable?
+    private var liveSyncTimer: AnyCancellable?
     
     private static var isTestingEnvironment: Bool {
         return MorphEnvironment.isTestingEnvironment
@@ -348,6 +360,18 @@ public final class CalendarModel: ObservableObject {
             .sink { [weak self] _ in
                 self?.evaluateUpcomingAlerts()
             }
+
+        // Periodically poll Google Calendar REST API so browser edits reflect in Morph
+        guard !Self.isTestingEnvironment else { return }
+        liveSyncTimer = Timer.publish(every: 15, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self = self else { return }
+                guard (self.apiBridge.isAuthenticated || self.isSignedIn), !self.apiBridge.isSyncing else { return }
+                Task { @MainActor in
+                    await self.syncGoogleCalendarAndApiAsync()
+                }
+            }
     }
     
     public func requestNotificationPermission() {
@@ -530,6 +554,17 @@ public final class CalendarModel: ObservableObject {
         let dayStart = cal.startOfDay(for: date)
         let dayEnd = cal.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
         return events.filter { evt in
+            if evt.isAllDay {
+                if cal.isDate(evt.startTime, inSameDayAs: date) {
+                    return true
+                }
+                // Single-day all-day events/tasks (<= 24h) belong strictly to their start day
+                if evt.endTime.timeIntervalSince(evt.startTime) <= 86401 {
+                    return false
+                }
+                let inclusiveEnd = evt.endTime.addingTimeInterval(-1)
+                return evt.startTime < dayEnd && inclusiveEnd >= dayStart
+            }
             if cal.isDate(evt.startTime, inSameDayAs: date) {
                 return true
             }
@@ -619,15 +654,23 @@ public final class CalendarModel: ObservableObject {
     public func nextPeriod() {
         let cal = Calendar.current
         switch viewMode {
+        case .day:
+            if let next = cal.date(byAdding: .day, value: 1, to: selectedDate) {
+                selectedDate = next
+                displayedMonth = next
+            }
         case .threeDay:
             if let next = cal.date(byAdding: .day, value: 3, to: selectedDate) {
                 selectedDate = next
                 displayedMonth = next
             }
         case .week:
-            if let next = cal.date(byAdding: .day, value: 7, to: selectedDate) {
-                selectedDate = next
-                displayedMonth = next
+            let weekday = cal.component(.weekday, from: selectedDate)
+            let monOffset = (weekday == 1) ? -6 : (2 - weekday)
+            let currentMonday = cal.date(byAdding: .day, value: monOffset, to: cal.startOfDay(for: selectedDate)) ?? selectedDate
+            if let nextMonday = cal.date(byAdding: .day, value: 7, to: currentMonday) {
+                selectedDate = nextMonday
+                displayedMonth = nextMonday
             }
         case .month:
             nextMonth()
@@ -637,15 +680,23 @@ public final class CalendarModel: ObservableObject {
     public func previousPeriod() {
         let cal = Calendar.current
         switch viewMode {
+        case .day:
+            if let prev = cal.date(byAdding: .day, value: -1, to: selectedDate) {
+                selectedDate = prev
+                displayedMonth = prev
+            }
         case .threeDay:
             if let prev = cal.date(byAdding: .day, value: -3, to: selectedDate) {
                 selectedDate = prev
                 displayedMonth = prev
             }
         case .week:
-            if let prev = cal.date(byAdding: .day, value: -7, to: selectedDate) {
-                selectedDate = prev
-                displayedMonth = prev
+            let weekday = cal.component(.weekday, from: selectedDate)
+            let monOffset = (weekday == 1) ? -6 : (2 - weekday)
+            let currentMonday = cal.date(byAdding: .day, value: monOffset, to: cal.startOfDay(for: selectedDate)) ?? selectedDate
+            if let prevMonday = cal.date(byAdding: .day, value: -7, to: currentMonday) {
+                selectedDate = prevMonday
+                displayedMonth = prevMonday
             }
         case .month:
             previousMonth()
@@ -795,7 +846,8 @@ public final class CalendarModel: ObservableObject {
         location: String? = nil,
         targetCalendarId: String? = nil,
         colorHex: String? = nil,
-        calendarName: String? = nil
+        calendarName: String? = nil,
+        timeZoneIdentifier: String? = nil
     ) {
         let cal = Calendar.current
         let now = Date()
@@ -865,7 +917,8 @@ public final class CalendarModel: ObservableObject {
                     addMeetLink: addMeetLink && !isAllDay,
                     calendarId: targetCalendarId,
                     colorHex: colorHex,
-                    calendarName: calendarName
+                    calendarName: calendarName,
+                    timeZoneIdentifier: timeZoneIdentifier
                 ) {
                     await MainActor.run {
                         // Replace optimistic local event with real Google Calendar event ID
@@ -913,7 +966,9 @@ public final class CalendarModel: ObservableObject {
         location: String? = nil,
         colorHex: String? = nil,
         targetCalendarId: String? = nil,
-        calendarName: String? = nil
+        calendarName: String? = nil,
+        customMeetLink: String? = nil,
+        timeZoneIdentifier: String? = nil
     ) {
         let cal = Calendar.current
         self.selectedDate = startTime
@@ -923,16 +978,13 @@ public final class CalendarModel: ObservableObject {
         
         if isAllDay {
             let startDay = cal.startOfDay(for: startTime)
+            let oneDayEnd = cal.date(byAdding: .day, value: 1, to: startDay) ?? startDay.addingTimeInterval(86400)
             start = startDay
-            if let specifiedEnd = endTime {
+            if let specifiedEnd = endTime, specifiedEnd > oneDayEnd {
                 let endDayStart = cal.startOfDay(for: specifiedEnd)
-                if endDayStart > startDay {
-                    end = cal.date(byAdding: .day, value: 1, to: endDayStart) ?? endDayStart.addingTimeInterval(86400)
-                } else {
-                    end = cal.date(byAdding: .day, value: 1, to: startDay) ?? startDay.addingTimeInterval(86400)
-                }
+                end = cal.date(byAdding: .day, value: 1, to: endDayStart) ?? endDayStart.addingTimeInterval(86400)
             } else {
-                end = cal.date(byAdding: .day, value: 1, to: startDay) ?? startDay.addingTimeInterval(86400)
+                end = oneDayEnd
             }
         } else {
             start = startTime
@@ -943,9 +995,11 @@ public final class CalendarModel: ObservableObject {
             }
         }
         
-        let initialMeet = (hasMeetLink && !isAllDay) ? "https://meet.google.com/new" : nil
+        let trimmedLink = customMeetLink?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCustomLink = (trimmedLink?.isEmpty == false) ? trimmedLink : nil
+        let initialMeet = isAllDay ? nil : (resolvedCustomLink ?? (hasMeetLink ? "https://meet.google.com/new" : nil))
         let eventDesc = description ?? (isAllDay ? "All-Day Event / Task via Morph" : "Created via Morph Dynamic Notch")
-        let eventLoc = location ?? (hasMeetLink && !isAllDay ? "Google Meet" : nil)
+        let eventLoc = location ?? (initialMeet != nil ? (initialMeet!.lowercased().contains("zoom") ? "Zoom" : "Google Meet") : nil)
         
         // Optimistically create local CalendarEvent
         let localEvent = CalendarEvent(
@@ -979,7 +1033,8 @@ public final class CalendarModel: ObservableObject {
                     addMeetLink: hasMeetLink && !isAllDay,
                     calendarId: targetCalendarId,
                     colorHex: colorHex,
-                    calendarName: calendarName
+                    calendarName: calendarName,
+                    timeZoneIdentifier: timeZoneIdentifier
                 ) {
                     await MainActor.run {
                         self.events.removeAll(where: { $0.id == localEvent.id })
@@ -1048,6 +1103,83 @@ public final class CalendarModel: ObservableObject {
         }
     }
     
+    public func updateEvent(
+        id: String,
+        title: String,
+        startTime: Date,
+        endTime: Date,
+        isAllDay: Bool = false,
+        hasMeetLink: Bool = false,
+        description: String? = nil,
+        location: String? = nil,
+        colorHex: String? = nil,
+        targetCalendarId: String? = nil,
+        calendarName: String? = nil,
+        customMeetLink: String? = nil,
+        timeZoneIdentifier: String? = nil
+    ) {
+        let rawId = id.hasPrefix("gcal_") ? String(id.dropFirst(5)) : id
+        let existing = events.first(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
+        let trimmedLink = customMeetLink?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedCustomLink = (trimmedLink?.isEmpty == false) ? trimmedLink : nil
+        let resolvedMeet = isAllDay ? nil : (resolvedCustomLink ?? (hasMeetLink ? (existing?.meetLink ?? "https://meet.google.com/new") : nil))
+        let resolvedDesc = description ?? (isAllDay ? "All-Day Event / Task via Morph" : "Created via Morph Dynamic Notch")
+        let resolvedLoc = location ?? (resolvedMeet != nil ? (resolvedMeet!.lowercased().contains("zoom") ? "Zoom" : "Google Meet") : nil)
+
+        let updated = CalendarEvent(
+            id: existing?.id ?? id,
+            title: title,
+            description: resolvedDesc,
+            startTime: startTime,
+            endTime: endTime,
+            isAllDay: isAllDay,
+            meetLink: resolvedMeet,
+            location: resolvedLoc,
+            attendees: existing?.attendees ?? [],
+            colorHex: colorHex ?? existing?.colorHex,
+            calendarName: calendarName ?? existing?.calendarName,
+            hasAlerted: existing?.hasAlerted ?? false
+        )
+
+        func replaceIn(_ list: inout [CalendarEvent]) {
+            if let idx = list.firstIndex(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" }) {
+                list[idx] = updated
+            } else {
+                list.append(updated)
+            }
+            list.sort(by: { $0.startTime < $1.startTime })
+        }
+
+        replaceIn(&self.events)
+        replaceIn(&self.apiBridge.events)
+        replaceIn(&self.engine.rawEvents)
+        evaluateUpcomingAlerts()
+
+        if !Self.isTestingEnvironment {
+            Task {
+                if let remoteUpdated = await apiBridge.updateGoogleCalendarEvent(
+                    id: id,
+                    title: title,
+                    startTime: startTime,
+                    endTime: endTime,
+                    isAllDay: isAllDay,
+                    description: resolvedDesc,
+                    location: resolvedLoc,
+                    addMeetLink: hasMeetLink && !isAllDay,
+                    calendarId: targetCalendarId,
+                    colorHex: colorHex,
+                    calendarName: calendarName,
+                    timeZoneIdentifier: timeZoneIdentifier
+                ) {
+                    await MainActor.run {
+                        self.mergeAllEvents()
+                        let _ = remoteUpdated
+                    }
+                }
+            }
+        }
+    }
+
     public func deleteEvent(_ event: CalendarEvent) {
         deleteEvent(id: event.id)
     }

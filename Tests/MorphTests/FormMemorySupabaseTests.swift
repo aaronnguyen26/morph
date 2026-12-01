@@ -161,12 +161,12 @@ final class FormMemorySupabaseTests: XCTestCase {
         model.setGlassIslandState(.prompt)
         XCTAssertEqual(model.glassIslandState, .prompt)
         XCTAssertFalse(model.isPromptPeekActive)
-        XCTAssertEqual(model.glassIslandHeight, 56)
+        XCTAssertEqual(model.glassIslandHeight, 56 + model.notchExpandedTopInset)
         
         // Write query matching saved form memory in the lengthened UI
         model.glassPromptText = "debate"
         XCTAssertTrue(model.isPromptPeekActive)
-        XCTAssertEqual(model.glassIslandHeight, 108) // Height expands to 108 pt for peek preview
+        XCTAssertEqual(model.glassIslandHeight, 108 + model.notchExpandedTopInset) // Height expands for peek preview
         
         let peek = model.promptPeekInfo
         XCTAssertNotNil(peek)

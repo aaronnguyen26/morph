@@ -113,7 +113,7 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         
         XCTAssertFalse(model.media.isSignedIn, "User must start in unauthenticated state")
         XCTAssertFalse(model.media.isInlineSignInActive, "Inline sign in must not be active before user clicks button")
-        XCTAssertEqual(model.glassIslandHeight, 384, "Music island height in resting unauthenticated mode must be 384 pt")
+        XCTAssertEqual(model.glassIslandHeight, 340 + model.notchExpandedTopInset, "Music island height in resting unauthenticated mode must be 340 pt + notch inset")
     }
     
     func testClickingSignInWithGoogleActivatesInlineSignInDirectlyInMorphUI() {
@@ -126,7 +126,7 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         
         XCTAssertTrue(model.media.isInlineSignInActive, "Clicking Sign In with Google must activate inline sign-in mode")
         XCTAssertFalse(YouTubeMusicEngine.shared.isPlayerWindowVisible, "Morph must NOT create or show any separate external window")
-        XCTAssertEqual(model.glassIslandHeight, 560, "Glass island height must dynamically expand to 560 pt to host Google Sign-In with zero scrollbars")
+        XCTAssertEqual(model.glassIslandHeight, 516 + model.notchExpandedTopInset, "Glass island height must dynamically expand to 516 pt + notch inset to host Google Sign-In")
         XCTAssertEqual(model.glassIslandWidth, 480, "Glass island width must expand to 480 pt for comfortable form width")
     }
     
@@ -137,13 +137,13 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         
         model.media.openSignIn()
         XCTAssertTrue(model.media.isInlineSignInActive)
-        XCTAssertEqual(model.glassIslandHeight, 560)
+        XCTAssertEqual(model.glassIslandHeight, 516 + model.notchExpandedTopInset)
         XCTAssertEqual(model.glassIslandWidth, 480)
         
         // User clicks cancel ('X') button on the inline nav bar
         model.media.isInlineSignInActive = false
         XCTAssertFalse(model.media.isInlineSignInActive)
-        XCTAssertEqual(model.glassIslandHeight, 384, "Canceling inline sign-in must smoothly restore the panel height to 384 pt")
+        XCTAssertEqual(model.glassIslandHeight, 340 + model.notchExpandedTopInset, "Canceling inline sign-in must smoothly restore the panel height to 340 pt + notch inset")
         XCTAssertEqual(model.glassIslandWidth, 460, "Canceling inline sign-in must restore width to standard 460 pt")
     }
     
@@ -161,7 +161,7 @@ final class YTMSingleAccountAndPlaybackParityTests: XCTestCase {
         
         XCTAssertTrue(model.media.isSignedIn, "Media model must update to signed in")
         XCTAssertFalse(model.media.isInlineSignInActive, "Inline sign in flag must reset upon successful auth")
-        XCTAssertEqual(model.glassIslandHeight, 384, "Island height returns to 384 pt for standard music player with tabs")
+        XCTAssertEqual(model.glassIslandHeight, 340 + model.notchExpandedTopInset, "Island height returns to 340 pt + notch inset for standard music player without top bar")
     }
     
     // MARK: - 6. Google Sign-In Security Environment Isolation Tests

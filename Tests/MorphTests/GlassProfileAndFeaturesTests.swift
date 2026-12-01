@@ -25,8 +25,8 @@ final class GlassProfileAndFeaturesTests: XCTestCase {
         model.setGlassIslandState(.profile)
         XCTAssertEqual(model.glassIslandState, .profile)
         XCTAssertEqual(model.currentWidth, 460.0, "Profile panel width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 380.0, "Profile panel height must be 380 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Profile panel radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 336.0 + model.notchExpandedTopInset, "Profile panel height must be 336 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Profile panel radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#a78bfa", "Profile panel tint must be #a78bfa")
     }
     
@@ -184,6 +184,9 @@ final class GlassProfileAndFeaturesTests: XCTestCase {
         XCTAssertEqual(model.contextualOpenState, .music, "Running music must take priority over form detection when opening stealth")
         
         model._simulatedGlassMusicPlaying = false
+        model.media.isPlaying = false
+        model.isGlassMusicPlaying = false
+        model.activeBackgroundTaskPill = .none
         model.glassTimerStatus = .running
         XCTAssertEqual(model.contextualOpenState, .timer, "Running timer must take priority over form detection when opening stealth")
     }
@@ -233,7 +236,9 @@ final class GlassProfileAndFeaturesTests: XCTestCase {
         XCTAssertFalse(model.formTracker.isFormDetected)
         XCTAssertFalse(model.formTracker.isTracking, "isTracking must reset when form is no longer detected on screen")
         XCTAssertFalse(model.isBackgroundFormActive, "isBackgroundFormActive must be false when no form is detected")
-        XCTAssertEqual(model.glassIslandWidth, 176, "Stealth capsule must return to 176pt resting width")
+        model.media.stop()
+        model.isGlassMusicPlaying = false
+        XCTAssertEqual(model.glassIslandWidth, model.hasPhysicalNotch ? model.idleWidth : 176, "Stealth capsule must return to resting width")
         XCTAssertEqual(model.contextualOpenState, .prompt, "Hovering stealth capsule must open the longer UI (.prompt), never .forms")
     }
 }

@@ -51,14 +51,12 @@ final class ClickThroughAndHoverIntentTests: XCTestCase {
         XCTAssertEqual(model.idleHeight, 32)
         XCTAssertFalse(model.isExpanded)
         
-        // Verify panel frame placement with original 14pt floating clearance below top bar
+        // Verify panel frame placement anchored flush inside the MacBook notch at screen.frame.maxY
         let dummyScreen = NSScreen.main ?? NSScreen.screens[0]
         let panel = NotchPanel(contentRect: NSRect(x: 0, y: 0, width: model.idleWidth, height: model.idleHeight))
         panel.updatePosition(screen: dummyScreen, width: model.idleWidth, height: model.idleHeight)
         
-        let topBarHeight = max(dummyScreen.safeAreaInsets.top, dummyScreen.frame.maxY - dummyScreen.visibleFrame.maxY)
-        let topClearance: CGFloat = 14.0
-        let expectedY = floor(dummyScreen.frame.maxY - topBarHeight - topClearance - model.idleHeight)
+        let expectedY = floor(dummyScreen.frame.maxY - model.idleHeight)
         let expectedX = floor(dummyScreen.frame.midX - (model.idleWidth / 2))
         
         XCTAssertEqual(panel.frame.origin.x, expectedX, accuracy: 1.0)
@@ -184,5 +182,46 @@ final class ClickThroughAndHoverIntentTests: XCTestCase {
         controller.handleMouseEnter()
         XCTAssertEqual(model.glassIslandState, .music, "Hover dwell targeted on music mini widget must open music")
         XCTAssertNil(model.targetedHoverGlassState)
+    }
+
+    func testHoverOverPhysicalNotchOpensMorphAndExpandsTopInset() {
+        let model = NotchModel()
+        model.isGlassIslandEnabled = true
+        model.setGlassIslandState(.idle)
+        model.hasPhysicalNotch = true
+        model.idleWidth = 190
+        model.idleHeight = 34
+
+        let controller = MorphController(model: model)
+        controller.hoverDwellDelay = 0.0
+        defer { controller.teardown() }
+
+        let screen = controller.targetScreen()
+        // Cursor at very top edge of MacBook physical notch
+        let topNotchPt = NSPoint(x: screen.frame.midX, y: screen.frame.maxY)
+        XCTAssertTrue(controller.isMouseInsideMorphUI(topNotchPt), "Hovering over the top edge of the MacBook notch must be recognized")
+
+        controller.checkMousePosition(topNotchPt)
+        XCTAssertNotEqual(model.glassIslandState, .idle, "Hovering over the MacBook notch must display Morph")
+        XCTAssertGreaterThan(model.notchExpandedTopInset, 0, "Expanded UI must clear the physical notch height")
+    }
+
+    func testCollapsedNotchIdleFitsPhysicalNotchDimensionsWithoutProtrusion() {
+        let model = NotchModel()
+        model.isGlassIslandEnabled = true
+        model.setGlassIslandState(.idle)
+        model.hasPhysicalNotch = true
+        model.idleWidth = 186
+        model.idleHeight = 32
+
+        XCTAssertTrue(model.isQuietNotchIdle)
+        XCTAssertEqual(model.glassIslandWidth, 186, "Quiet collapsed state must match physical notch width exactly")
+        XCTAssertEqual(model.glassIslandHeight, 32, "Quiet collapsed state must match physical notch height exactly")
+
+        // When a background timer is active in idle, it expands cleanly out of the notch
+        model.glassTimerStatus = .running
+        XCTAssertFalse(model.isQuietNotchIdle)
+        XCTAssertEqual(model.glassIslandWidth, 208)
+        XCTAssertEqual(model.glassIslandHeight, 36)
     }
 }

@@ -59,8 +59,8 @@ final class LiquidGlassDropShelfTests: XCTestCase {
         
         XCTAssertEqual(model.glassIslandState, .drops)
         XCTAssertEqual(model.currentWidth, 460.0, "Liquid Glass Drop Shelf width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 284.0, "Liquid Glass Drop Shelf height must be 284 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Liquid Glass Drop Shelf corner radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 240.0 + model.notchExpandedTopInset, "Liquid Glass Drop Shelf height must be 240 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Liquid Glass Drop Shelf corner radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#38bdf8", "Default tint must be electric cyan (#38bdf8)")
     }
     
@@ -76,7 +76,8 @@ final class LiquidGlassDropShelfTests: XCTestCase {
     // MARK: - 2. Drag-In Over Notch Expands Resting Pill to Welcoming Drop Target
     func testDragOverNotchExpandsRestingPill() {
         model.setGlassIslandState(.idle)
-        XCTAssertEqual(model.currentWidth, 176.0, "Idle resting width without active items is 176 pt")
+        let expectedIdleWidth: CGFloat = model.hasPhysicalNotch ? model.idleWidth : 176.0
+        XCTAssertEqual(model.currentWidth, expectedIdleWidth, "Idle resting width without active items matches notch/non-notch resting width")
         
         // When drag starts hovering over Morph notch
         model.dropShelf.isDraggingOverNotch = true
@@ -84,7 +85,7 @@ final class LiquidGlassDropShelfTests: XCTestCase {
         
         // Drag leaves notch
         model.dropShelf.isDraggingOverNotch = false
-        XCTAssertEqual(model.currentWidth, 176.0, "Leaving notch without dropping restores resting width")
+        XCTAssertEqual(model.currentWidth, expectedIdleWidth, "Leaving notch without dropping restores resting width")
     }
     
     // MARK: - 3. Dropping Files Staged in Shelf and Transitions to Liquid Glass View
@@ -129,6 +130,9 @@ final class LiquidGlassDropShelfTests: XCTestCase {
     
     // MARK: - 4. Resting Pill Staged Items Indicator
     func testRestingPillShowsStagedItemsIndicator() {
+        model.isGlassMusicPlaying = false
+        model.media.isPlaying = false
+        model.activeBackgroundTaskPill = .none
         let textURL = createTestFile(name: "readme.txt")
         model.dropShelf.stageFile(url: textURL)
         model.setGlassIslandState(.idle)

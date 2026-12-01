@@ -46,69 +46,73 @@ final class GlassIslandHTMLTests: XCTestCase {
     func testGlassIslandStateMetricsMatchPrototype() {
         // Idle (Quiet)
         model.setGlassIslandState(.idle)
-        XCTAssertEqual(model.currentWidth, 176.0, "Idle quiet pill width must be 176 pt")
-        XCTAssertEqual(model.currentHeight, 38.0, "Idle quiet pill height must be 38 pt")
-        XCTAssertEqual(model.glassIslandRadius, 19.0, "Idle quiet pill radius must be 19 pt")
+        let expectedIdleW: CGFloat = model.hasPhysicalNotch ? model.idleWidth : 176.0
+        let expectedIdleQuietH: CGFloat = model.hasPhysicalNotch ? model.idleHeight : 38.0
+        let expectedIdleActiveH: CGFloat = model.hasPhysicalNotch ? max(model.idleHeight, 36.0) : 38.0
+        let topInset = model.hasPhysicalNotch ? max(model.idleHeight, 32.0) : 0.0
+        XCTAssertEqual(model.currentWidth, expectedIdleW, "Idle quiet pill width must match notch or 176 pt")
+        XCTAssertEqual(model.currentHeight, expectedIdleQuietH, "Idle quiet pill height must match notch or 38 pt")
+        XCTAssertEqual(model.glassIslandRadius, model.hasPhysicalNotch ? 10.0 : 19.0, "Idle quiet pill radius must match notch or 19 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#cfd8ff")
         
         // Idle with Live Timer
         model.previewGlassTimer(status: .running)
         model.isGlassMusicPlaying = false
         XCTAssertEqual(model.currentWidth, 208.0, "Idle live timer width must be 208 pt")
-        XCTAssertEqual(model.currentHeight, 38.0)
+        XCTAssertEqual(model.currentHeight, expectedIdleActiveH)
         
         // Idle with Live Music
         model.previewGlassTimer(status: .ready)
         model.isGlassMusicPlaying = true
         XCTAssertEqual(model.currentWidth, 196.0, "Idle live music width must be 196 pt")
-        XCTAssertEqual(model.currentHeight, 38.0)
+        XCTAssertEqual(model.currentHeight, expectedIdleActiveH)
         
         // Idle with Dual Active (Timer + Music)
         model.previewGlassTimer(status: .running)
         model.isGlassMusicPlaying = true
         XCTAssertEqual(model.currentWidth, 268.0, "Idle dual live activities width must be 268 pt")
-        XCTAssertEqual(model.currentHeight, 38.0)
+        XCTAssertEqual(model.currentHeight, expectedIdleActiveH)
         
         // Prompt Bar
         model.setGlassIslandState(.prompt)
         XCTAssertEqual(model.currentWidth, 460.0, "Prompt bar width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 56.0, "Prompt bar height must be 56 pt")
-        XCTAssertEqual(model.glassIslandRadius, 28.0, "Prompt bar radius must be 28 pt")
+        XCTAssertEqual(model.currentHeight, 146.0 + topInset, "Prompt bar height must be 146 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 24.0, "Prompt bar radius must be 24 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#cfd8ff")
         
         // Timer Panel
         model.setGlassIslandState(.timer)
         XCTAssertEqual(model.currentWidth, 460.0, "Timer panel width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 258.0, "Timer panel height must be 258 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Timer panel radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 214.0 + topInset, "Timer panel height must be 214 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Timer panel radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#ff9a7a")
         
         // Calendar Panel
         model.setGlassIslandState(.calendar)
         XCTAssertEqual(model.currentWidth, 460.0, "Calendar panel width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 308.0, "Calendar panel height must be 308 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Calendar panel radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 264.0 + topInset, "Calendar panel height must be 264 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Calendar panel radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#6ab7ff")
         
         // Music Panel
         model.setGlassIslandState(.music)
         XCTAssertEqual(model.currentWidth, 460.0, "Music panel width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 384.0, "Music panel height must be 384 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Music panel radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 340.0 + topInset, "Music panel height must be 340 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Music panel radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#ff7ab8")
         
         // Notes Panel
         model.setGlassIslandState(.notes)
         XCTAssertEqual(model.currentWidth, 460.0, "Notes panel width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 284.0, "Notes panel height must be 284 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Notes panel radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 240.0 + topInset, "Notes panel height must be 240 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Notes panel radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#ffd36a")
         
         // Reply Panel
         model.setGlassIslandState(.reply)
         XCTAssertEqual(model.currentWidth, 460.0, "Reply panel width must be 460 pt")
-        XCTAssertEqual(model.currentHeight, 152.0, "Reply panel height must be 152 pt")
-        XCTAssertEqual(model.glassIslandRadius, 34.0, "Reply panel radius must be 34 pt")
+        XCTAssertEqual(model.currentHeight, 108.0 + topInset, "Reply panel height must be 108 pt + notch inset")
+        XCTAssertEqual(model.glassIslandRadius, 26.0, "Reply panel radius must be 26 pt")
         XCTAssertEqual(model.glassIslandTintHex, "#b79cff")
     }
     
@@ -301,9 +305,9 @@ final class GlassIslandHTMLTests: XCTestCase {
     // MARK: - 7. Removed "Hover to open" & Refined Idle Edge Verification
     func testIdleCapsuleRemovedHoverToOpenAndRendersSubtleEdges() {
         model.setGlassIslandState(.idle)
-        XCTAssertEqual(model.glassIslandWidth, 176.0)
-        XCTAssertEqual(model.glassIslandHeight, 38.0)
-        XCTAssertEqual(model.glassIslandRadius, 19.0)
+        XCTAssertEqual(model.glassIslandWidth, model.hasPhysicalNotch ? model.idleWidth : 176.0)
+        XCTAssertEqual(model.glassIslandHeight, model.hasPhysicalNotch ? model.idleHeight : 38.0)
+        XCTAssertEqual(model.glassIslandRadius, model.hasPhysicalNotch ? 10.0 : 19.0)
         
         // Renders MorphIslandView without errors
         let view = MorphIslandView(model: model)
@@ -494,7 +498,7 @@ final class GlassIslandHTMLTests: XCTestCase {
     // MARK: - 12. Glass Music Subtabs (Playing, Library, Queue) & Background Hover Routing
     func testGlassMusicThreeSubtabsAndLibraryQueueNavigation() {
         model.setGlassIslandState(.music)
-        XCTAssertEqual(model.glassIslandHeight, 384.0)
+        XCTAssertEqual(model.glassIslandHeight, 340.0 + model.notchExpandedTopInset)
         
         // 1. Default subtab is Playing (now)
         XCTAssertEqual(model.glassMusicSubtab, .playing)
@@ -796,5 +800,223 @@ final class GlassIslandHTMLTests: XCTestCase {
         model.toggleGlassMusicPlay()
         XCTAssertFalse(model._simulatedGlassMusicPlaying)
         XCTAssertTrue(model.media.isWaitingForBrowserSignIn)
+    }
+
+    @MainActor
+    func testPromptHomeBentoDuoLayoutRendersWithoutOverflowAndSupportsLiveControls() {
+        model.isGlassIslandEnabled = true
+        model.setGlassIslandState(.prompt)
+        XCTAssertFalse(model.isPromptPeekActive)
+        XCTAssertFalse(model.isSmartFinderPanelVisible)
+        XCTAssertEqual(model.currentWidth, 460.0)
+        XCTAssertEqual(model.currentHeight, 146.0 + model.notchExpandedTopInset)
+
+        let view = MorphIslandView(model: model)
+        let hostingView = NSHostingView(rootView: view)
+        for mode in CalendarViewMode.allCases {
+            model.calendar.viewMode = mode
+            hostingView.frame = NSRect(x: 0, y: 0, width: model.currentWidth, height: model.currentHeight)
+            hostingView.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(hostingView.fittingSize.width, 0, "Mode \(mode.rawValue) must render")
+            XCTAssertLessThanOrEqual(hostingView.fittingSize.height, model.currentHeight + 2.0, "Mode \(mode.rawValue) must not overflow height")
+        }
+
+        // Verify 1D period stepping
+        model.calendar.viewMode = .day
+        let beforeDay = model.calendar.selectedDate
+        model.calendar.nextPeriod()
+        XCTAssertEqual(Calendar.current.dateComponents([.day], from: beforeDay, to: model.calendar.selectedDate).day, 1)
+        model.calendar.previousPeriod()
+        XCTAssertTrue(Calendar.current.isDate(model.calendar.selectedDate, inSameDayAs: beforeDay))
+
+        // Verify live Focus timer toggle from Bento tile works in .prompt state
+        XCTAssertEqual(model.glassTimerStatus, .ready)
+        model.toggleGlassTimer()
+        XCTAssertEqual(model.glassTimerStatus, .running)
+        model.toggleGlassTimer()
+        XCTAssertEqual(model.glassTimerStatus, .paused)
+    }
+
+    @MainActor
+    func testCalendarDesign2BentoAndRealGoogleCalendarDataRendersCleanly() {
+        model.isGlassIslandEnabled = true
+        model.setGlassIslandState(.calendar)
+        XCTAssertEqual(model.currentWidth, 460.0)
+        XCTAssertEqual(model.currentHeight, 264.0 + model.notchExpandedTopInset)
+
+        // Ensure zero fake default events exist when calendar is empty
+        let today = model.glassSelectedDate
+        let initialCount = model.calendar.eventsForDate(today).count
+
+        // Add a real timed event and a real task via CalendarModel
+        model.calendar.addQuickEvent(
+            title: "Econ Seminar",
+            durationMinutes: 60,
+            startHour: 10,
+            startMinute: 0,
+            isAllDay: false,
+            addMeetLink: true,
+            colorHex: "#4285f4",
+            calendarName: "Econ"
+        )
+        let dayStart = Calendar.current.startOfDay(for: today)
+        let dayEnd = Calendar.current.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86400)
+        model.calendar.addQuickEvent(
+            title: "Submit Lab Report",
+            startTime: dayStart,
+            endTime: dayEnd,
+            durationMinutes: 30,
+            isAllDay: true,
+            hasMeetLink: false,
+            description: "[Task] Upload PDF",
+            colorHex: "#34a853",
+            calendarName: "Tasks"
+        )
+
+        let updated = model.calendar.eventsForDate(today)
+        XCTAssertEqual(updated.count, initialCount + 2)
+        XCTAssertTrue(updated.contains(where: { $0.title == "Econ Seminar" && $0.colorHex == "#4285f4" && !$0.isAllDay }))
+        XCTAssertTrue(updated.contains(where: { $0.title == "Submit Lab Report" && $0.description.hasPrefix("[Task]") }))
+
+        let view = MorphIslandView(model: model)
+        let hostingView = NSHostingView(rootView: view)
+        for mode in CalendarViewMode.allCases {
+            model.calendar.viewMode = mode
+            hostingView.frame = NSRect(x: 0, y: 0, width: model.currentWidth, height: model.currentHeight)
+            hostingView.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(hostingView.fittingSize.width, 0, "Mode \(mode.rawValue) must render")
+            XCTAssertLessThanOrEqual(hostingView.fittingSize.height, model.currentHeight + 2.0, "Mode \(mode.rawValue) must not overflow height")
+        }
+
+        // Verify 1D period stepping
+        model.calendar.viewMode = .day
+        let beforeDay = model.calendar.selectedDate
+        model.calendar.nextPeriod()
+        XCTAssertEqual(Calendar.current.dateComponents([.day], from: beforeDay, to: model.calendar.selectedDate).day, 1)
+        model.calendar.previousPeriod()
+        XCTAssertTrue(Calendar.current.isDate(model.calendar.selectedDate, inSameDayAs: beforeDay))
+
+        // Verify updating existing event & task updates CalendarModel immediately
+        if let evt = updated.first(where: { $0.title == "Econ Seminar" }) {
+            let newStart = evt.startTime.addingTimeInterval(3600)
+            let newEnd = evt.endTime.addingTimeInterval(3600)
+            model.calendar.updateEvent(
+                id: evt.id,
+                title: "Econ Seminar (Updated)",
+                startTime: newStart,
+                endTime: newEnd,
+                isAllDay: false,
+                hasMeetLink: false,
+                colorHex: "#ff9a7a",
+                calendarName: "Econ"
+            )
+            let afterEdit = model.calendar.eventsForDate(today)
+            XCTAssertTrue(afterEdit.contains(where: { $0.id == evt.id && $0.title == "Econ Seminar (Updated)" && $0.colorHex == "#ff9a7a" && !$0.hasMeetLink }))
+        }
+
+        // Verify browser-side Google Calendar edits & deletions propagate via mergeAllEvents
+        let gcalEvent1 = CalendarEvent(
+            id: "gcal_browser_1",
+            title: "Browser Meeting v1",
+            startTime: dayStart.addingTimeInterval(14 * 3600),
+            endTime: dayStart.addingTimeInterval(15 * 3600)
+        )
+        model.calendar.mergeAllEvents(overrideAPIEvents: [gcalEvent1])
+        XCTAssertTrue(model.calendar.eventsForDate(today).contains(where: { $0.id == "gcal_browser_1" && $0.title == "Browser Meeting v1" }))
+
+        let gcalEvent1Edited = CalendarEvent(
+            id: "gcal_browser_1",
+            title: "Browser Meeting v2",
+            startTime: dayStart.addingTimeInterval(16 * 3600),
+            endTime: dayStart.addingTimeInterval(17 * 3600)
+        )
+        model.calendar.mergeAllEvents(overrideAPIEvents: [gcalEvent1Edited])
+        let syncedAfterBrowserEdit = model.calendar.eventsForDate(today)
+        XCTAssertTrue(syncedAfterBrowserEdit.contains(where: { $0.id == "gcal_browser_1" && $0.title == "Browser Meeting v2" }))
+        XCTAssertFalse(syncedAfterBrowserEdit.contains(where: { $0.title == "Browser Meeting v1" }))
+
+        model.calendar.mergeAllEvents(overrideAPIEvents: [])
+        XCTAssertFalse(model.calendar.eventsForDate(today).contains(where: { $0.id == "gcal_browser_1" }))
+
+        // Verify 1-day Task does NOT bleed onto the next day
+        let nextDay = Calendar.current.date(byAdding: .day, value: 1, to: dayStart)!
+        XCTAssertTrue(model.calendar.eventsForDate(today).contains(where: { $0.title == "Submit Lab Report" }))
+        XCTAssertFalse(model.calendar.eventsForDate(nextDay).contains(where: { $0.title == "Submit Lab Report" }), "1-day task must NOT appear on next day")
+
+        // Verify Week view nextPeriod() from Sunday always lands on Monday
+        model.calendar.viewMode = .week
+        let cal = Calendar.current
+        let todayWeekday = cal.component(.weekday, from: Date())
+        let daysToSunday = (todayWeekday == 1) ? 0 : (8 - todayWeekday)
+        let sunday = cal.date(byAdding: .day, value: daysToSunday, to: cal.startOfDay(for: Date()))!
+        model.calendar.selectedDate = sunday
+        model.calendar.nextPeriod()
+        XCTAssertEqual(cal.component(.weekday, from: model.calendar.selectedDate), 2, "Moving to next week from Sunday must land on Monday")
+
+        // Verify custom Zoom link + location + description + timeZoneIdentifier
+        model.calendar.addQuickEvent(
+            title: "Zoom Sync",
+            startTime: dayStart.addingTimeInterval(11 * 3600),
+            durationMinutes: 30,
+            isAllDay: false,
+            hasMeetLink: false,
+            description: "Quick catchup",
+            location: "Room 204",
+            customMeetLink: "https://zoom.us/j/123456",
+            timeZoneIdentifier: "America/Los_Angeles"
+        )
+        XCTAssertTrue(model.calendar.eventsForDate(today).contains(where: {
+            $0.title == "Zoom Sync" && $0.meetLink == "https://zoom.us/j/123456" && $0.location == "Room 204" && $0.description == "Quick catchup"
+        }))
+    }
+
+    @MainActor
+    func testUnifiedTimerAndMusicBentoDesign5RendersCleanlyWithCalendarCompatibility() {
+        model.isGlassIslandEnabled = true
+        let view = MorphIslandView(model: model)
+        let hostingView = NSHostingView(rootView: view)
+
+        // 1. Timer (.timer) renders inside 460 x (214 + notchInset) with presets and ±5m controls
+        model.setGlassIslandState(.timer)
+        XCTAssertEqual(model.currentWidth, 460.0)
+        XCTAssertEqual(model.currentHeight, 214.0 + model.notchExpandedTopInset)
+        hostingView.frame = NSRect(x: 0, y: 0, width: model.currentWidth, height: model.currentHeight)
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(hostingView.fittingSize.width, 0)
+        XCTAssertLessThanOrEqual(hostingView.fittingSize.height, model.currentHeight + 2.0)
+
+        model.setGlassTimerMinutes(25)
+        XCTAssertEqual(model.glassTimerMins, 25)
+        model.setGlassTimerMinutes(30)
+        XCTAssertEqual(model.glassTimerMins, 30)
+        model.toggleGlassTimer()
+        XCTAssertEqual(model.glassTimerStatus, .running)
+        model.resetGlassTimer()
+        XCTAssertEqual(model.glassTimerStatus, .ready)
+
+        // 2. Music (.music) renders inside 460 x (340 + notchInset) across Playing / Library / Queue subtabs
+        model.setGlassIslandState(.music)
+        XCTAssertEqual(model.currentWidth, 460.0)
+        XCTAssertEqual(model.currentHeight, 340.0 + model.notchExpandedTopInset)
+        for subtab in [GlassMusicSubtab.playing, .library, .queue] {
+            model.setGlassMusicSubtab(subtab)
+            hostingView.frame = NSRect(x: 0, y: 0, width: model.currentWidth, height: model.currentHeight)
+            hostingView.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(hostingView.fittingSize.width, 0)
+            XCTAssertLessThanOrEqual(hostingView.fittingSize.height, model.currentHeight + 2.0)
+        }
+
+        // 3. Switching directly to Calendar & Profile preserves exact unified width and bar-free heights
+        model.setGlassIslandState(.calendar)
+        XCTAssertEqual(model.currentWidth, 460.0)
+        XCTAssertEqual(model.currentHeight, 264.0 + model.notchExpandedTopInset)
+
+        model.setGlassIslandState(.profile)
+        XCTAssertEqual(model.currentWidth, 460.0)
+        XCTAssertEqual(model.currentHeight, 336.0 + model.notchExpandedTopInset)
+        hostingView.frame = NSRect(x: 0, y: 0, width: model.currentWidth, height: model.currentHeight)
+        hostingView.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(hostingView.fittingSize.width, 0)
+        XCTAssertLessThanOrEqual(hostingView.fittingSize.height, model.currentHeight + 2.0)
     }
 }

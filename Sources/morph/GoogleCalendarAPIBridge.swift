@@ -267,7 +267,8 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
         addMeetLink: Bool = false,
         calendarId: String? = nil,
         colorHex: String? = nil,
-        calendarName: String? = nil
+        calendarName: String? = nil,
+        timeZoneIdentifier: String? = nil
     ) async -> CalendarEvent? {
         guard let token = await ensureValidAccessToken() else {
             return nil
@@ -285,54 +286,18 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
             return nil
         }
         
-        var bodyDict: [String: Any] = [
-            "summary": title
-        ]
-        
-        if let hex = colorHex, let colorId = GoogleCalendarColor.standardPalette.first(where: { $0.hex.lowercased() == hex.lowercased() })?.id {
-            bodyDict["colorId"] = colorId
-        }
-        
-        if isAllDay {
-            let dayFormatter = DateFormatter()
-            dayFormatter.dateFormat = "yyyy-MM-dd"
-            dayFormatter.timeZone = TimeZone.current
-            let startDayStr = dayFormatter.string(from: startTime)
-            let endDayStr = dayFormatter.string(from: endTime)
-            bodyDict["start"] = ["date": startDayStr]
-            bodyDict["end"] = ["date": endDayStr]
-        } else {
-            let isoFormatter = ISO8601DateFormatter()
-            let startStr = isoFormatter.string(from: startTime)
-            let endStr = isoFormatter.string(from: endTime)
-            let timeZoneId = TimeZone.current.identifier
-            bodyDict["start"] = [
-                "dateTime": startStr,
-                "timeZone": timeZoneId
-            ]
-            bodyDict["end"] = [
-                "dateTime": endStr,
-                "timeZone": timeZoneId
-            ]
-        }
-        
-        if let desc = description, !desc.isEmpty {
-            bodyDict["description"] = desc
-        }
-        if let loc = location, !loc.isEmpty {
-            bodyDict["location"] = loc
-        }
-        if addMeetLink && !isAllDay {
-            bodyDict["conferenceData"] = [
-                "createRequest": [
-                    "requestId": "morph-\(UUID().uuidString)",
-                    "conferenceSolutionKey": [
-                        "type": "hangoutsMeet"
-                    ]
-                ]
-            ]
-        }
-        
+        let bodyDict = buildEventPayload(
+            title: title,
+            startTime: startTime,
+            endTime: endTime,
+            isAllDay: isAllDay,
+            description: description,
+            location: location,
+            addMeetLink: addMeetLink,
+            colorHex: colorHex,
+            timeZoneIdentifier: timeZoneIdentifier
+        )
+        let _ = bodyDict.count
         guard let httpBody = try? JSONSerialization.data(withJSONObject: bodyDict, options: []) else {
             return nil
         }
@@ -383,6 +348,164 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
         }
     }
     
+    public func calendarId(forEventId id: String) -> String? {
+        let rawEventId = id.hasPrefix("gcal_") ? String(id.dropFirst(5)) : id
+        return eventCalendarMap[id] ?? eventCalendarMap[rawEventId]
+    }
+
+    private func buildEventPayload(
+        title: String,
+        startTime: Date,
+        endTime: Date,
+        isAllDay: Bool,
+        description: String?,
+        location: String?,
+        addMeetLink: Bool,
+        colorHex: String?,
+        timeZoneIdentifier: String? = nil
+    ) -> [String: Any] {
+        var bodyDict: [String: Any] = ["summary": title]
+        if let hex = colorHex,
+           let colorId = GoogleCalendarColor.standardPalette.first(where: { $0.hex.lowercased() == hex.lowercased() })?.id {
+            bodyDict["colorId"] = colorId
+        }
+        if isAllDay {
+            let dayFormatter = DateFormatter()
+            dayFormatter.dateFormat = "yyyy-MM-dd"
+            dayFormatter.timeZone = TimeZone.current
+            bodyDict["start"] = ["date": dayFormatter.string(from: startTime)]
+            bodyDict["end"] = ["date": dayFormatter.string(from: endTime)]
+        } else {
+            let isoFormatter = ISO8601DateFormatter()
+            let timeZoneId = timeZoneIdentifier ?? TimeZone.current.identifier
+            bodyDict["start"] = ["dateTime": isoFormatter.string(from: startTime), "timeZone": timeZoneId]
+            bodyDict["end"] = ["dateTime": isoFormatter.string(from: endTime), "timeZone": timeZoneId]
+        }
+        if let desc = description, !desc.isEmpty {
+            bodyDict["description"] = desc
+        }
+        if let loc = location, !loc.isEmpty {
+            bodyDict["location"] = loc
+        }
+        if addMeetLink && !isAllDay {
+            bodyDict["conferenceData"] = [
+                "createRequest": [
+                    "requestId": "morph-\(UUID().uuidString)",
+                    "conferenceSolutionKey": ["type": "hangoutsMeet"]
+                ]
+            ]
+        }
+        return bodyDict
+    }
+
+    public func updateGoogleCalendarEvent(
+        id: String,
+        title: String,
+        startTime: Date,
+        endTime: Date,
+        isAllDay: Bool = false,
+        description: String? = nil,
+        location: String? = nil,
+        addMeetLink: Bool = false,
+        calendarId: String? = nil,
+        colorHex: String? = nil,
+        calendarName: String? = nil,
+        timeZoneIdentifier: String? = nil
+    ) async -> CalendarEvent? {
+        guard let token = await ensureValidAccessToken() else {
+            return nil
+        }
+
+        let rawEventId = id.hasPrefix("gcal_") ? String(id.dropFirst(5)) : id
+        var activeCalId = eventCalendarMap[id] ?? eventCalendarMap[rawEventId] ?? calendarId ?? primaryEmail ?? "primary"
+
+        if let desiredCalId = calendarId, !desiredCalId.isEmpty, desiredCalId != activeCalId,
+           let encSrc = activeCalId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let encEvt = rawEventId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+           let encDst = desiredCalId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+           let moveUrl = URL(string: "https://www.googleapis.com/calendar/v3/calendars/\(encSrc)/events/\(encEvt)/move?destination=\(encDst)") {
+            var moveReq = URLRequest(url: moveUrl)
+            moveReq.httpMethod = "POST"
+            moveReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            if let (_, moveResp) = try? await URLSession.shared.data(for: moveReq),
+               let httpMove = moveResp as? HTTPURLResponse, (200...299).contains(httpMove.statusCode) {
+                activeCalId = desiredCalId
+            }
+        }
+
+        guard let encodedCalId = activeCalId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let encodedEventId = rawEventId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return nil
+        }
+
+        let urlString = addMeetLink && !isAllDay
+            ? "https://www.googleapis.com/calendar/v3/calendars/\(encodedCalId)/events/\(encodedEventId)?conferenceDataVersion=1"
+            : "https://www.googleapis.com/calendar/v3/calendars/\(encodedCalId)/events/\(encodedEventId)"
+        guard let url = URL(string: urlString) else {
+            return nil
+        }
+
+        let bodyDict = buildEventPayload(
+            title: title,
+            startTime: startTime,
+            endTime: endTime,
+            isAllDay: isAllDay,
+            description: description,
+            location: location,
+            addMeetLink: addMeetLink,
+            colorHex: colorHex,
+            timeZoneIdentifier: timeZoneIdentifier
+        )
+        guard let httpBody = try? JSONSerialization.data(withJSONObject: bodyDict, options: []) else {
+            return nil
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "PATCH"
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = httpBody
+
+        do {
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let eventId = json["id"] as? String else {
+                return nil
+            }
+
+            let meet = (json["hangoutLink"] as? String) ?? extractMeetLink(from: description ?? "")
+            let matchedCal = availableCalendars.first(where: { $0.id == activeCalId })
+            let finalCalName = calendarName ?? matchedCal?.summary ?? "Google Calendar"
+            let finalColor = colorHex ?? matchedCal?.colorHex
+            let updatedEvent = CalendarEvent(
+                id: "gcal_\(eventId)",
+                title: title,
+                description: description ?? "Google Calendar Event",
+                startTime: startTime,
+                endTime: endTime,
+                isAllDay: isAllDay,
+                meetLink: isAllDay ? nil : meet,
+                location: location,
+                attendees: [],
+                colorHex: finalColor,
+                calendarName: finalCalName
+            )
+
+            self.eventCalendarMap[eventId] = activeCalId
+            self.eventCalendarMap[updatedEvent.id] = activeCalId
+            if let idx = self.events.firstIndex(where: { $0.id == id || $0.id == "gcal_\(rawEventId)" || $0.id == rawEventId }) {
+                self.events[idx] = updatedEvent
+            } else {
+                self.events.append(updatedEvent)
+            }
+            self.events.sort(by: { $0.startTime < $1.startTime })
+            return updatedEvent
+        } catch {
+            return nil
+        }
+    }
+
     @discardableResult
     public func deleteGoogleCalendarEvent(id: String) async -> Bool {
         guard let token = await ensureValidAccessToken() else {

@@ -74,51 +74,114 @@ public struct GlassProfileView: View {
     }
     
     public var body: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(spacing: 12) {
-                // MARK: - Section 1: User Profile & Basic Information
-                if isEditing {
-                    editProfileCard
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.98)),
-                            removal: .opacity.combined(with: .scale(scale: 0.98))
-                        ))
-                } else {
-                    viewProfileCard
-                        .transition(.asymmetric(
-                            insertion: .opacity.combined(with: .scale(scale: 0.98)),
-                            removal: .opacity.combined(with: .scale(scale: 0.98))
-                        ))
+        VStack(spacing: 8) {
+            profileHeaderView
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(spacing: 8) {
+                    // MARK: - Section 1: User Profile & Connected Services Bento
+                    if isEditing {
+                        editProfileCard
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.98)),
+                                removal: .opacity.combined(with: .scale(scale: 0.98))
+                            ))
+                    } else {
+                        viewProfileCard
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.98)),
+                                removal: .opacity.combined(with: .scale(scale: 0.98))
+                            ))
+                    }
+                    
+                    // MARK: - Section 2: Context-Aware Features (Off-Bar Automation)
+                    contextAwareFeaturesSection
                 }
-                
-                // MARK: - Section 2: Context-Aware Features (Off-Bar Automation)
-                contextAwareFeaturesSection
-                
-                // MARK: - Section 3: All Features On/Off & Color Customization
-                allFeaturesAndColorsSection
+                .padding(.horizontal, 2)
+                .padding(.bottom, 8)
             }
-            .padding(.horizontal, 2)
-            .padding(.bottom, 12)
         }
+        .padding(.horizontal, 4)
+    }
+
+    // MARK: - Stationary 28pt Header (Unified with Calendar, Timer, & Music)
+    private var profileHeaderView: some View {
+        HStack(spacing: 8) {
+            Text("Profile")
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .foregroundColor(.white)
+
+            if let toast = saveToastMessage {
+                Text(toast)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color(hex: "#8ff0b4"))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color(hex: "#8ff0b4").opacity(0.14)))
+                    .transition(.opacity)
+            }
+
+            Spacer(minLength: 4)
+
+            if isEditing {
+                HStack(spacing: 6) {
+                    Button(action: { cancelEditing() }) {
+                        Text("Cancel")
+                            .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                            .foregroundColor(.white.opacity(0.68))
+                            .padding(.horizontal, 9)
+                            .frame(height: 22)
+                            .background(Capsule().fill(Color.white.opacity(0.07)))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button(action: { saveProfile() }) {
+                        Text("Save")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .frame(height: 22)
+                            .background(Capsule().fill(Color(hex: "#3b82f6")))
+                    }
+                    .buttonStyle(.plain)
+                }
+            } else {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    startEditing()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text("Edit")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    }
+                    .foregroundColor(.white.opacity(0.88))
+                    .padding(.horizontal, 10)
+                    .frame(height: 22)
+                    .background(
+                        Capsule()
+                            .fill(Color.white.opacity(0.09))
+                            .overlay(Capsule().stroke(Color.white.opacity(0.16), lineWidth: 0.6))
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Edit your profile information")
+            }
+        }
+        .frame(height: 28)
     }
     
-    // MARK: - View Mode Profile Card
+    // MARK: - View Mode Profile Bento Card
     private var viewProfileCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 12) {
-                // Avatar with glass sheen
+                // Clean monochrome avatar
                 ZStack {
                     Circle()
-                        .fill(
-                            LinearGradient(
-                                colors: [Color(hex: "#a78bfa").opacity(0.45), Color(hex: "#6a5cff").opacity(0.25)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 48, height: 48)
-                        .overlay(Circle().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                        .shadow(color: Color(hex: "#a78bfa").opacity(0.4), radius: 6)
+                        .fill(Color.white.opacity(0.09))
+                        .frame(width: 42, height: 42)
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
                     
                     if let base64 = currentUser.avatarImageBase64,
                        let data = Data(base64Encoded: base64),
@@ -126,121 +189,54 @@ public struct GlassProfileView: View {
                         Image(nsImage: nsImage)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
-                            .frame(width: 48, height: 48)
+                            .frame(width: 42, height: 42)
                             .clipShape(Circle())
                     } else {
                         Text(currentUser.displayInitials)
-                            .font(.system(size: 17, weight: .bold, design: .rounded))
+                            .font(.system(size: 15, weight: .semibold, design: .rounded))
                             .foregroundColor(.white)
                     }
                 }
                 
                 // Name, Email & Role
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(currentUser.displayName)
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        
-                        if let toast = saveToastMessage {
-                            Text(toast)
-                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                                .foregroundColor(Color(hex: "#8ff0b4"))
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color(hex: "#8ff0b4").opacity(0.18))
-                                .clipShape(Capsule())
-                                .transition(.scale.combined(with: .opacity))
-                        }
-                    }
-                    
-                    Text(currentUser.email.isEmpty ? "Local Explorer (No cloud sync)" : currentUser.email)
-                        .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.65))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(currentUser.displayName)
+                        .font(.system(size: 14, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
                         .lineLimit(1)
                     
-                    HStack(spacing: 6) {
-                        // Role Chip
-                        Text(currentUser.targetRole.isEmpty ? "Explorer" : currentUser.targetRole)
-                            .font(.system(size: 10, weight: .semibold, design: .rounded))
-                            .foregroundColor(Color(hex: "#c4b5fd"))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color(hex: "#a78bfa").opacity(0.18))
-                            .clipShape(Capsule())
-                        
-                        // Status Chip
-                        HStack(spacing: 3.5) {
-                            Circle()
-                                .fill(Color(hex: "#8ff0b4"))
-                                .frame(width: 5, height: 5)
-                            Text(currentUser.currentStatus.isEmpty ? "Active" : currentUser.currentStatus)
-                                .font(.system(size: 10, weight: .medium, design: .rounded))
-                                .foregroundColor(Color.white.opacity(0.75))
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.08))
-                        .clipShape(Capsule())
-                    }
+                    Text(currentUser.email.isEmpty ? "Local Explorer" : currentUser.email)
+                        .font(.system(size: 11, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.58))
+                        .lineLimit(1)
                 }
                 
-                Spacer()
-                
-                // Edit Button
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    startEditing()
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "pencil")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("Edit")
-                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                    }
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(
-                        Capsule()
-                            .fill(Color.white.opacity(0.16))
-                            .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 0.8))
-                    )
-                }
-                .buttonStyle(.plain)
-                .help("Edit your profile information")
+                Spacer(minLength: 4)
+
+                Text(currentUser.targetRole.isEmpty ? "Explorer" : currentUser.targetRole)
+                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white.opacity(0.82))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Capsule())
             }
         }
-        .padding(12)
+        .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.09))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.6))
         )
     }
     
     // MARK: - Edit Mode Profile Card
     private var editProfileCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("EDIT BASIC INFORMATION")
-                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                    .foregroundColor(Color(hex: "#c4b5fd"))
-                    .tracking(1.0)
-                
-                Spacer()
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    cancelEditing()
-                }) {
-                    Text("Cancel")
-                        .font(.system(size: 11, weight: .medium, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.6))
-                }
-                .buttonStyle(.plain)
-            }
+            Text("EDIT INFORMATION")
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.55))
+                .tracking(1.0)
             
             // Name Fields (First & Last)
             HStack(spacing: 8) {
@@ -253,38 +249,12 @@ public struct GlassProfileView: View {
             
             // Role Field
             glassInputField(title: "Role / Headline", placeholder: "e.g. Software Engineer, Designer", text: $draftRole)
-            
-            // Status Field
-            glassInputField(title: "Status / Mood", placeholder: "e.g. Deep Work, Ready", text: $draftStatus)
-            
-            // Save Button
-            Button(action: {
-                MorphHaptics.levelChange()
-                saveProfile()
-            }) {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark")
-                        .font(.system(size: 11, weight: .bold))
-                    Text("Save Changes")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                }
-                .foregroundColor(Color(hex: "#1a1636"))
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .background(
-                    Capsule()
-                        .fill(Color(hex: "#a78bfa"))
-                        .shadow(color: Color(hex: "#a78bfa").opacity(0.5), radius: 6)
-                )
-            }
-            .buttonStyle(.plain)
-            .padding(.top, 2)
         }
-        .padding(12)
+        .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.12))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color(hex: "#a78bfa").opacity(0.4), lineWidth: 1))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.6))
         )
     }
     
@@ -315,142 +285,115 @@ public struct GlassProfileView: View {
     // MARK: - Section 2: Context-Aware Features (Off-Bar Automation)
     private var contextAwareFeaturesSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "antenna.radiowaves.left.and.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(Color(hex: "#8ff0b4"))
-                
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("CONTEXT-AWARE FEATURES")
-                        .font(.system(size: 10.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(Color.white.opacity(0.70))
-                        .tracking(1.0)
-                    Text("These work seamlessly in the background even when hidden from the search bar.")
-                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.45))
-                }
-                Spacer()
+            VStack(alignment: .leading, spacing: 2) {
+                Text("CONTEXT-AWARE")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.58))
+                    .tracking(1.0)
+                Text("Automatic background triggers that surface when needed.")
+                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                    .foregroundColor(.white.opacity(0.42))
             }
             .padding(.horizontal, 2)
             
             VStack(spacing: 8) {
-                // Feature 1: Drop Files Shelf (Electric Violet default)
                 contextFeatureCard(
                     icon: "tray.and.arrow.down",
-                    title: "Drop Files Shelf",
-                    featureColorHex: model.featureTintColorHex(.drops),
-                    description: "Dragging files over the top notch automatically activates the shelf to inspect, hold, and AirDrop files. No search bar symbol required.",
-                    isEnabled: model.isDropContextAwareEnabled && model.isFeatureEnabled(.drops),
+                    title: "Drop Shelf",
+                    description: "Dragging files over the notch opens the shelf to stage and share files.",
+                    isEnabled: model.isDropContextAwareEnabled,
                     onToggle: {
                         model.setDropContextAwareEnabled(!model.isDropContextAwareEnabled)
                     }
                 )
                 
-                // Feature 2: Form Detection Assistant (Mint Emerald default)
                 contextFeatureCard(
                     icon: "list.bullet.clipboard",
-                    title: "Form Detection Assistant",
-                    featureColorHex: model.featureTintColorHex(.forms),
-                    description: "Continuously senses login & sign-up forms in your browsers or apps to provide 1-click autofill with your Morph profile. Functions completely off-bar.",
-                    isEnabled: model.isFormContextAwareEnabled && model.isFeatureEnabled(.forms),
+                    title: "Form Assistant",
+                    description: "Detects sign-up and login forms for one-click autofill from your profile.",
+                    isEnabled: model.isFormContextAwareEnabled,
                     onToggle: {
                         model.setFormContextAwareEnabled(!model.isFormContextAwareEnabled)
                     }
                 )
             }
         }
-        .padding(12)
+        .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.07))
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.6))
         )
     }
     
     private func contextFeatureCard(
         icon: String,
         title: String,
-        featureColorHex: String,
         description: String,
         isEnabled: Bool,
         onToggle: @escaping () -> Void
     ) -> some View {
         HStack(alignment: .top, spacing: 10) {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(hex: featureColorHex).opacity(isEnabled ? 0.20 : 0.08))
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.white.opacity(isEnabled ? 0.12 : 0.05))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(Color(hex: featureColorHex).opacity(isEnabled ? 0.50 : 0.15), lineWidth: 0.8)
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(Color.white.opacity(isEnabled ? 0.18 : 0.08), lineWidth: 0.6)
                     )
-                    .frame(width: 34, height: 34)
+                    .frame(width: 32, height: 32)
                 
                 Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(isEnabled ? Color(hex: featureColorHex) : Color.white.opacity(0.35))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white.opacity(isEnabled ? 0.90 : 0.38))
             }
             
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
                     Text(title)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(isEnabled ? .white : Color.white.opacity(0.55))
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(isEnabled ? 0.94 : 0.52))
                     
                     Spacer()
                     
-                    // Switch Button (Clean toggle: no status badge, no flashing dot)
                     Button(action: {
                         MorphHaptics.levelChange()
-                        withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
                             onToggle()
                         }
                     }) {
                         ZStack(alignment: isEnabled ? .trailing : .leading) {
                             Capsule()
-                                .fill(
-                                    isEnabled
-                                    ? LinearGradient(
-                                        colors: [Color(hex: featureColorHex).opacity(0.85), Color(hex: featureColorHex).opacity(0.65)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                    : LinearGradient(
-                                        colors: [Color.white.opacity(0.12), Color.white.opacity(0.08)],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .frame(width: 38, height: 22)
+                                .fill(Color.white.opacity(isEnabled ? 0.28 : 0.10))
+                                .frame(width: 36, height: 20)
                                 .overlay(
                                     Capsule()
-                                        .stroke(isEnabled ? Color(hex: featureColorHex).opacity(0.60) : Color.white.opacity(0.20), lineWidth: 0.8)
+                                        .stroke(Color.white.opacity(isEnabled ? 0.32 : 0.14), lineWidth: 0.6)
                                 )
-                                .shadow(color: isEnabled ? Color(hex: featureColorHex).opacity(0.40) : Color.clear, radius: 4)
                             
                             Circle()
-                                .fill(isEnabled ? Color.white : Color.white.opacity(0.55))
-                                .frame(width: 16, height: 16)
-                                .padding(.horizontal, 3)
-                                .shadow(color: Color.black.opacity(0.2), radius: 2, y: 1)
+                                .fill(.white.opacity(isEnabled ? 0.96 : 0.55))
+                                .frame(width: 15, height: 15)
+                                .padding(.horizontal, 2.5)
                         }
                     }
                     .buttonStyle(.plain)
-                    .help(isEnabled ? "Turn off context-aware trigger for \(title)" : "Turn on context-aware trigger for \(title)")
+                    .help(isEnabled ? "Turn off \(title)" : "Turn on \(title)")
                 }
                 
                 Text(description)
                     .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                    .foregroundColor(Color.white.opacity(0.45))
+                    .foregroundColor(.white.opacity(0.45))
                     .lineSpacing(1.5)
             }
         }
-        .padding(10)
+        .padding(9)
         .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(Color.white.opacity(isEnabled ? 0.05 : 0.02))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(Color.white.opacity(isEnabled ? 0.12 : 0.06), lineWidth: 0.7)
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(Color.white.opacity(isEnabled ? 0.10 : 0.05), lineWidth: 0.6)
                 )
         )
     }
@@ -479,10 +422,10 @@ public struct GlassProfileView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(11)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Color.white.opacity(0.07))
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
                 .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(Color.white.opacity(0.14), lineWidth: 0.8))
         )
     }

@@ -21,82 +21,31 @@ final class TopBarFeaturesAndContextAwareTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "com.morph.form_context_aware_enabled")
     }
     
-    func testTopBarFeaturesStrictlyCappedAtThree() {
+    func testTopBarFeaturesShowsAllNonContextAwareFeatures() {
         let model = NotchModel()
         
-        // Ensure all features are enabled
-        model.enabledFeatures = Set(MorphGlassFeature.allCases)
+        // All non-context-aware features must appear on the top bar without a 3-slot cap
+        XCTAssertEqual(model.topBarFeatures, [.timer, .calendar, .music, .notes])
+        XCTAssertFalse(model.topBarFeatures.contains(.drops))
+        XCTAssertFalse(model.topBarFeatures.contains(.forms))
         
-        // Auto mode
-        model.setTopBarSlotMode(.auto)
-        XCTAssertLessThanOrEqual(model.topBarFeatures.count, 3)
-        XCTAssertEqual(model.topBarFeatures.count, 3)
-        
-        // activeOrTopBarFeatures should also never exceed 3
-        XCTAssertLessThanOrEqual(model.activeOrTopBarFeatures.count, 3)
-        XCTAssertEqual(model.activeOrTopBarFeatures.count, 3)
+        // activeOrTopBarFeatures matches topBarFeatures when no context-aware feature is open
+        model.setGlassIslandState(.prompt)
+        XCTAssertEqual(model.activeOrTopBarFeatures, [.timer, .calendar, .music, .notes])
     }
     
-    func testTopBarFeaturesRankingByUsageFrequency() {
+    func testActiveOrTopBarFeaturesSurfacesActiveContextAwareFeature() {
         let model = NotchModel()
-        model.enabledFeatures = Set(MorphGlassFeature.allCases)
-        model.setTopBarSlotMode(.auto)
         
-        // Default baselines: timer: 42, calendar: 28, music: 19, notes: 12, drops: 8, forms: 5
-        let initialTop = model.topBarFeatures
-        XCTAssertEqual(initialTop, [.timer, .calendar, .music])
-        
-        // Increase notes usage past music (e.g. up to 35 uses)
-        for _ in 0..<25 {
-            model.recordFeatureUsage(.notes)
-        }
-        XCTAssertGreaterThan(model.featureUsageCount(for: .notes), model.featureUsageCount(for: .music))
-        
-        // Notes should now be promoted into the top 3, displacing music
-        let updatedTop = model.topBarFeatures
-        XCTAssertEqual(updatedTop.count, 3)
-        XCTAssertTrue(updatedTop.contains(.notes))
-        XCTAssertFalse(updatedTop.contains(.music))
-        XCTAssertEqual(updatedTop[0], .timer)
-        XCTAssertEqual(updatedTop[1], .notes)
-        XCTAssertEqual(updatedTop[2], .calendar)
-    }
-    
-    func testCustomPinnedFeaturesMode() {
-        let model = NotchModel()
-        model.enabledFeatures = Set(MorphGlassFeature.allCases)
-        
-        model.setTopBarSlotMode(.customPinned)
-        model.setPinnedFeatureSlots([.notes, .drops, .forms])
-        
-        XCTAssertEqual(model.topBarSlotMode, .customPinned)
-        XCTAssertEqual(model.topBarFeatures, [.notes, .drops, .forms])
-        
-        // Toggle pinned feature slot: removing one and adding another
-        model.togglePinnedFeatureSlot(.notes) // removes notes
-        XCTAssertFalse(model.pinnedFeatureSlots.contains(.notes))
-        
-        model.togglePinnedFeatureSlot(.calendar) // adds calendar
-        XCTAssertTrue(model.pinnedFeatureSlots.contains(.calendar))
-        XCTAssertLessThanOrEqual(model.topBarFeatures.count, 3)
-    }
-    
-    func testActiveOrTopBarFeaturesSurfacesActiveFeature() {
-        let model = NotchModel()
-        model.enabledFeatures = Set(MorphGlassFeature.allCases)
-        model.setTopBarSlotMode(.auto)
-        
-        // Top 3 are [.timer, .calendar, .music]
+        // Drops is context-aware and not on the default bar
         XCTAssertFalse(model.topBarFeatures.contains(.drops))
         
         // User opens drop shelf (e.g. via drag or context)
         model.setGlassIslandState(.drops)
         
-        // activeOrTopBarFeatures should temporarily surface .drops in slot 3
+        // activeOrTopBarFeatures surfaces .drops alongside all 4 core features
         let activeBar = model.activeOrTopBarFeatures
-        XCTAssertEqual(activeBar.count, 3)
-        XCTAssertTrue(activeBar.contains(.drops))
-        XCTAssertEqual(activeBar[2], .drops)
+        XCTAssertEqual(activeBar, [.timer, .calendar, .music, .notes, .drops])
     }
     
     func testContextAwareDropShelfWorksWhenNotOnBar() {

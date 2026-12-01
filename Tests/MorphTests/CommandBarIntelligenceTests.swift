@@ -57,12 +57,12 @@ final class CommandBarIntelligenceTests: XCTestCase {
         )
         XCTAssertFalse(
             model.isPromptPeekActive,
-            "isPromptPeekActive must be false so the command bar stays compact at 56pt"
+            "isPromptPeekActive must be false so the command bar stays compact at 146pt"
         )
         XCTAssertEqual(
             model.glassIslandHeight,
-            56,
-            "Island height must remain 56pt without redundant boxes below"
+            146 + model.notchExpandedTopInset,
+            "Island height must remain 146pt + notch inset without redundant boxes below"
         )
         
         model.glassPromptText = "what is my next meeting?"
@@ -71,7 +71,7 @@ final class CommandBarIntelligenceTests: XCTestCase {
             "Typing questions must not return an 'Ask...' peek preview"
         )
         XCTAssertFalse(model.isPromptPeekActive)
-        XCTAssertEqual(model.glassIslandHeight, 56)
+        XCTAssertEqual(model.glassIslandHeight, 146 + model.notchExpandedTopInset)
         
         // Note shortcut preview is an actionable hint, but must not say 'Ask' or 'stored in Memory'
         model.glassPromptText = "note: important idea"

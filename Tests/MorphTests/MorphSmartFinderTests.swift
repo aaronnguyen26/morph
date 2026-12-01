@@ -253,13 +253,13 @@ final class MorphSmartFinderTests: XCTestCase {
         defer { controller.teardown() }
 
         model.setGlassIslandState(.prompt)
-        XCTAssertEqual(model.glassIslandHeight, 56.0)
+        XCTAssertEqual(model.glassIslandHeight, 146.0 + model.notchExpandedTopInset)
         XCTAssertFalse(model.isSmartFinderPanelVisible)
 
         // Type query into bar
         model.glassPromptText = "budget"
-        // Synchronous height immediately after assignment stays 56pt
-        XCTAssertEqual(model.glassIslandHeight, 56.0)
+        // Synchronous height immediately after assignment stays 146pt
+        XCTAssertEqual(model.glassIslandHeight, 146.0 + model.notchExpandedTopInset)
 
         // Wait for debounced search to populate results below bar & panel height to sync
         let deadline = Date().addingTimeInterval(5.0)
@@ -273,21 +273,21 @@ final class MorphSmartFinderTests: XCTestCase {
         }
         XCTAssertTrue(model.isSmartFinderPanelVisible)
 
-        // Expected height for 2 results without peek: 48 (top bar) + 89 (drawer chrome) + (2*44 + 4) = 229pt
-        XCTAssertEqual(model.glassIslandHeight, 229.0, accuracy: 0.5)
-        XCTAssertEqual(controller.panel.frame.height, 229.0, accuracy: 1.0)
+        // Expected height for 2 results without peek: 48 (top bar) + 89 (drawer chrome) + (2*44 + 4) = 229pt + notchInset
+        XCTAssertEqual(model.glassIslandHeight, 229.0 + model.notchExpandedTopInset, accuracy: 0.5)
+        XCTAssertEqual(controller.panel.frame.height, 229.0 + model.notchExpandedTopInset, accuracy: 1.0)
 
-        // Clearing prompt text immediately clears results & collapses height AND panel frame back to 56pt
+        // Clearing prompt text immediately clears results & collapses height AND panel frame back to 146pt + notchInset
         model.glassPromptText = ""
         XCTAssertTrue(model.finderResults.isEmpty)
         XCTAssertFalse(model.isSmartFinderPanelVisible)
-        XCTAssertEqual(model.glassIslandHeight, 56.0)
+        XCTAssertEqual(model.glassIslandHeight, 146.0 + model.notchExpandedTopInset)
 
         let shrinkDeadline = Date().addingTimeInterval(1.0)
-        while controller.panel.frame.height > 57.0 && Date() < shrinkDeadline {
+        while controller.panel.frame.height > (147.0 + model.notchExpandedTopInset) && Date() < shrinkDeadline {
             try await Task.sleep(nanoseconds: 15_000_000)
         }
-        XCTAssertEqual(controller.panel.frame.height, 56.0, accuracy: 1.0)
+        XCTAssertEqual(controller.panel.frame.height, 146.0 + model.notchExpandedTopInset, accuracy: 1.0)
     }
 
     func testPromptPeekPlusSmartFinderUsesCompactThreeRowCapAndResetsExplicitSelectionOnType() async throws {
@@ -316,8 +316,8 @@ final class MorphSmartFinderTests: XCTestCase {
 
         XCTAssertTrue(model.isPromptPeekActive)
         XCTAssertEqual(model.smartFinderMaxVisibleRows, 3)
-        // Top bar + Peek = 94pt, Drawer Chrome = 89pt, 3 rows = 3*44 + 2*4 = 140pt -> total = 323pt
-        XCTAssertEqual(model.glassIslandHeight, 323.0, accuracy: 0.5)
+        // Top bar + Peek = 94pt, Drawer Chrome = 89pt, 3 rows = 3*44 + 2*4 = 140pt -> total = 323pt + notchInset
+        XCTAssertEqual(model.glassIslandHeight, 323.0 + model.notchExpandedTopInset, accuracy: 0.5)
 
         // Move selection down explicitly, then change query -> explicit selection must reset immediately
         model.moveFinderSelection(delta: 2)
@@ -572,7 +572,7 @@ final class MorphSmartFinderTests: XCTestCase {
 
         // Height for 3 results: 48 + 89 + (3*44 + 2*4) = 277pt
         XCTAssertEqual(model.currentWidth, 460.0)
-        XCTAssertEqual(model.currentHeight, 277.0, accuracy: 0.5)
+        XCTAssertEqual(model.currentHeight, 277.0 + model.notchExpandedTopInset, accuracy: 0.5)
         XCTAssertFalse(controller.shouldIgnoreMouseEvents)
         XCTAssertFalse(controller.panel.ignoresMouseEvents)
 

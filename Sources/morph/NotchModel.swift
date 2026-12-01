@@ -212,7 +212,7 @@ public struct MorphUniversalAnimation {
     public static let stateElongation = Animation.spring(response: 0.32, dampingFraction: 0.96)
     
     /// State 2 <-> State 3 or State 1 <-> State 3: Fluid 4-sided squircle modal expansion
-    public static let stateExpansion = Animation.spring(response: 0.34, dampingFraction: 0.96)
+    public static let stateExpansion = Animation.spring(response: 0.30, dampingFraction: 0.86, blendDuration: 0.08)
     
     /// State 3 -> State 2 or State 3 -> State 1: Crisp controlled modal retraction (critically damped: zero bounce)
     public static let stateRetraction = Animation.spring(response: 0.28, dampingFraction: 1.0)
@@ -395,6 +395,15 @@ public enum MorphGlassFeature: String, CaseIterable, Identifiable, Codable {
         }
     }
     
+    public var isContextAware: Bool {
+        switch self {
+        case .forms, .drops:
+            return true
+        case .timer, .calendar, .music, .notes:
+            return false
+        }
+    }
+
     public var tintColorHex: String {
         switch self {
         case .timer: return "#ff9a7a"
@@ -823,36 +832,17 @@ public final class NotchModel: ObservableObject {
         syncFormTrackerFeatureState()
     }
     
-    /// Exactly up to 3 features visible on the top search bar based on user preference or usage frequency
+    /// All non-context-aware features visible on the top bar
     public var topBarFeatures: [MorphGlassFeature] {
-        if topBarSlotMode == .customPinned {
-            let valid = pinnedFeatureSlots.filter { isFeatureEnabled($0) }
-            if valid.count >= 3 {
-                return Array(valid.prefix(3))
-            }
-            let remaining = MorphGlassFeature.allCases
-                .filter { isFeatureEnabled($0) && !valid.contains($0) }
-                .sorted { featureUsageCount(for: $0) > featureUsageCount(for: $1) }
-            return Array((valid + remaining).prefix(3))
-        } else {
-            let sorted = MorphGlassFeature.allCases
-                .filter { isFeatureEnabled($0) }
-                .sorted { featureUsageCount(for: $0) > featureUsageCount(for: $1) }
-            return Array(sorted.prefix(3))
-        }
+        return MorphGlassFeature.allCases.filter { !$0.isContextAware }
     }
     
-    /// Top bar features ensuring that if an unpinned feature is actively open, it surfaces in slot 3
+    /// Top bar features ensuring that if a context-aware feature is actively open, it surfaces alongside the core features
     public var activeOrTopBarFeatures: [MorphGlassFeature] {
         let base = topBarFeatures
         if let activeFeature = MorphGlassFeature.allCases.first(where: { $0.state == glassIslandState }),
-           isFeatureEnabled(activeFeature),
            !base.contains(activeFeature) {
-            if base.count >= 3 {
-                return [base[0], base[1], activeFeature]
-            } else {
-                return base + [activeFeature]
-            }
+            return base + [activeFeature]
         }
         return base
     }
@@ -1299,7 +1289,7 @@ public final class NotchModel: ObservableObject {
             } else if hasMusic {
                 return 196
             } else {
-                return 176
+                return hasPhysicalNotch ? idleWidth : 176
             }
         case .prompt, .timer, .calendar, .music, .notes, .forms, .drops, .reply, .profile:
             if glassIslandState == .music && media.isInlineSignInActive {
@@ -1309,43 +1299,61 @@ public final class NotchModel: ObservableObject {
         }
     }
     
+    public var notchExpandedTopInset: CGFloat {
+        guard isGlassIslandEnabled && glassIslandState != .idle && hasPhysicalNotch else { return 0 }
+        return max(idleHeight, 32)
+    }
+
+    public var isQuietNotchIdle: Bool {
+        guard isGlassIslandEnabled && glassIslandState == .idle else { return false }
+        let hasDrops = dropShelf.isDraggingOverNotch || isBackgroundDropActive
+        let hasForm = isBackgroundFormActive
+        let hasTimer = isGlassTimerActive && isFeatureEnabled(.timer)
+        let hasMusic = isGlassMusicPlaying && isFeatureEnabled(.music)
+        return !hasDrops && !hasForm && !hasTimer && !hasMusic
+    }
+
     public var glassIslandHeight: CGFloat {
+        let topInset = notchExpandedTopInset
         switch glassIslandState {
         case .idle:
+            if hasPhysicalNotch {
+                return isQuietNotchIdle ? idleHeight : max(idleHeight, 36)
+            }
             return 38
         case .prompt:
             if isSmartFinderPanelVisible {
                 let topArea: CGFloat = isPromptPeekActive ? 94 : 48
-                return topArea + smartFinderPanelHeight
+                return topInset + topArea + smartFinderPanelHeight
             }
-            return isPromptPeekActive ? 108 : 56
+            return topInset + (isPromptPeekActive ? 156 : 146)
         case .timer:
-            return 258
+            return topInset + 214
         case .calendar:
-            return 308
+            return topInset + 264
         case .music:
-            return media.isInlineSignInActive ? 560 : 384
+            return topInset + (media.isInlineSignInActive ? 516 : 340)
         case .notes:
-            return 284
+            return topInset + 240
         case .forms:
-            return 284
+            return topInset + 240
         case .drops:
-            return 284
+            return topInset + 240
         case .reply:
-            return glassReplyQuickActions.isEmpty ? 152 : 176
+            return topInset + (glassReplyQuickActions.isEmpty ? 108 : 132)
         case .profile:
-            return 380
+            return topInset + 336
         }
     }
     
     public var glassIslandRadius: CGFloat {
         switch glassIslandState {
         case .idle:
-            return 19
+            return hasPhysicalNotch ? 10 : 19
         case .prompt:
-            return 28
+            return 24
         case .timer, .calendar, .music, .notes, .forms, .drops, .reply, .profile:
-            return 34
+            return 26
         }
     }
     
@@ -2960,6 +2968,9 @@ public final class NotchModel: ObservableObject {
             recordFeatureUsage(feature)
         }
         self.glassIslandState = state
+        if state == .calendar && !MorphEnvironment.isTestingEnvironment {
+            self.calendar.syncWithGoogle()
+        }
         if state != .reply {
             self.glassReplyDomainColorHex = nil
         }

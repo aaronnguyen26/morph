@@ -117,16 +117,14 @@ public final class NotchPanel: NSPanel {
     
     public func updatePosition(screen: NSScreen, width: CGFloat, height: CGFloat, animate: Bool = false) {
         let x = floor(screen.frame.midX - (width / 2))
-        let topBarHeight = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
-        let topClearance: CGFloat = 14.0
-        let y = floor(screen.frame.maxY - topBarHeight - topClearance - height)
+        let y = floor(screen.frame.maxY - height)
         let newFrame = NSRect(x: x, y: y, width: width.rounded(), height: height.rounded())
         
         if self.frame != newFrame {
             if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.32
-                    context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    context.duration = 0.28
+                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                     context.allowsImplicitAnimation = true
                     self.animator().setFrame(newFrame, display: false)
                 }
