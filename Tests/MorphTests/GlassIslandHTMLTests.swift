@@ -58,19 +58,22 @@ final class GlassIslandHTMLTests: XCTestCase {
         // Idle with Live Timer
         model.previewGlassTimer(status: .running)
         model.isGlassMusicPlaying = false
-        XCTAssertEqual(model.currentWidth, 208.0, "Idle live timer width must be 208 pt")
+        let expectedTimerW: CGFloat = model.hasPhysicalNotch ? max(model.idleWidth + 168, 348.0) : 208.0
+        XCTAssertEqual(model.currentWidth, expectedTimerW, "Idle live timer width must clear physical notch or be 208 pt")
         XCTAssertEqual(model.currentHeight, expectedIdleActiveH)
         
         // Idle with Live Music
         model.previewGlassTimer(status: .ready)
         model.isGlassMusicPlaying = true
-        XCTAssertEqual(model.currentWidth, 196.0, "Idle live music width must be 196 pt")
+        let expectedMusicW: CGFloat = model.hasPhysicalNotch ? max(model.idleWidth + 208, 388.0) : 196.0
+        XCTAssertEqual(model.currentWidth, expectedMusicW, "Idle live music width must clear physical notch or be 196 pt")
         XCTAssertEqual(model.currentHeight, expectedIdleActiveH)
         
         // Idle with Dual Active (Timer + Music)
         model.previewGlassTimer(status: .running)
         model.isGlassMusicPlaying = true
-        XCTAssertEqual(model.currentWidth, 268.0, "Idle dual live activities width must be 268 pt")
+        let expectedDualW: CGFloat = model.hasPhysicalNotch ? max(model.idleWidth + 268, 448.0) : 268.0
+        XCTAssertEqual(model.currentWidth, expectedDualW, "Idle dual live activities width must clear physical notch or be 268 pt")
         XCTAssertEqual(model.currentHeight, expectedIdleActiveH)
         
         // Prompt Bar

@@ -218,10 +218,10 @@ final class ClickThroughAndHoverIntentTests: XCTestCase {
         XCTAssertEqual(model.glassIslandWidth, 186, "Quiet collapsed state must match physical notch width exactly")
         XCTAssertEqual(model.glassIslandHeight, 32, "Quiet collapsed state must match physical notch height exactly")
 
-        // When a background timer is active in idle, it expands cleanly out of the notch
+        // When a background timer is active in idle, it expands cleanly to flanking ears outside the physical notch
         model.glassTimerStatus = .running
         XCTAssertFalse(model.isQuietNotchIdle)
-        XCTAssertEqual(model.glassIslandWidth, 208)
+        XCTAssertEqual(model.glassIslandWidth, 354, "Flanking-ear timer width must clear the 186 pt physical notch")
         XCTAssertEqual(model.glassIslandHeight, 36)
     }
 }
