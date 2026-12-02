@@ -45,6 +45,7 @@ public struct MorphIslandView: View {
     @State private var newAdaptiveQuestionText: String = ""
     @State private var newAdaptiveAnswerText: String = ""
     @State private var copiesSearchQuery: String = ""
+    @State private var showGlassVolumePopover: Bool = false
     @Namespace private var navTabNamespace
     
     public init(model: NotchModel, onMouseEnter: @escaping () -> Void = {}, onMouseExit: @escaping () -> Void = {}) {
@@ -1879,9 +1880,11 @@ public struct MorphIslandView: View {
                                 endPoint: .bottomTrailing
                             )
                         )
-                    Text("Morph")
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.92))
+                    if model.glassIslandState == .prompt {
+                        Text("Morph")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.92))
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -5766,18 +5769,15 @@ public struct MorphIslandView: View {
                     glassMusicHeaderView
                     
                     ZStack {
-                        switch model.glassMusicSubtab {
-                        case .playing:
-                            glassMusicNowPlayingView
-                        case .library:
+                        if model.glassMusicSubtab == .library {
                             glassMusicLibraryView
-                        case .queue:
-                            glassMusicQueueView
+                        } else {
+                            glassMusicNowPlayingView
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     
-                    if model.glassMusicSubtab != .playing {
+                    if model.glassMusicSubtab == .library && !model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         glassMusicMiniPlayerView
                     }
                 }
@@ -5817,23 +5817,45 @@ public struct MorphIslandView: View {
     
     private var glassMusicHeaderView: some View {
         HStack(spacing: 8) {
+            Text(model.glassMusicSubtab == .library ? "Library" : "Music")
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .foregroundColor(.white)
+                .lineLimit(1)
+            
+            Spacer(minLength: 4)
+            
             HStack(spacing: 2) {
                 glassMusicSegmentButton(tab: .playing)
                 glassMusicSegmentButton(tab: .library)
-                glassMusicSegmentButton(tab: .queue)
             }
             .padding(2)
             .background(
                 Capsule()
-                    .fill(Color.white.opacity(0.08))
-                    .overlay(Capsule().stroke(Color.white.opacity(0.15), lineWidth: 0.8))
+                    .fill(Color.white.opacity(0.07))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
             )
             
-            Spacer(minLength: 4)
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.media.engine.showPlayerWindow()
+            }) {
+                Image(systemName: "arrow.up.right.square")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.75))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(Color.white.opacity(0.08))
+                            .overlay(Circle().stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Open YouTube Music Window")
             
             glassMusicProfileButton
         }
-        .frame(height: 32)
+        .frame(height: 28)
     }
     
     private var glassMusicProfileButton: some View {
@@ -5886,25 +5908,26 @@ public struct MorphIslandView: View {
     }
     
     private func glassMusicSegmentButton(tab: GlassMusicSubtab) -> some View {
-        let isSelected = model.glassMusicSubtab == tab
+        let isSelected = (tab == .playing)
+            ? (model.glassMusicSubtab != .library)
+            : (model.glassMusicSubtab == tab)
         return Button(action: {
-            MorphHaptics.levelChange()
-            withAnimation(.easeInOut(duration: 0.2)) {
+            MorphHaptics.alignment()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
                 model.setGlassMusicSubtab(tab)
             }
         }) {
             Text(tab.title)
-                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
-                .foregroundColor(isSelected ? .white : Color.white.opacity(0.78))
-                .padding(.horizontal, 12)
-                .frame(height: 28)
+                .font(.system(size: 10, weight: isSelected ? .bold : .medium, design: .rounded))
+                .foregroundColor(isSelected ? .white : Color.white.opacity(0.62))
+                .padding(.horizontal, 11)
+                .frame(height: 22)
                 .background(
                     Group {
                         if isSelected {
                             Capsule()
-                                .fill(Color.white.opacity(0.28))
-                                .overlay(Capsule().stroke(Color.white.opacity(0.65), lineWidth: 1))
-                                .shadow(color: Color(hex: "#ff7ab8").opacity(0.65), radius: 8, y: 1)
+                                .fill(Color.white.opacity(0.18))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6))
                         } else {
                             Color.clear
                         }
@@ -5947,318 +5970,503 @@ public struct MorphIslandView: View {
     }
     
     private var glassMusicNowPlayingView: some View {
-        VStack(spacing: 12) {
-            Spacer(minLength: 4)
+        HStack(spacing: 8) {
+            glassNowPlayingLeftCard
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .layoutPriority(1.08)
             
-            HStack(spacing: 16) {
-                glassNowPlayingArtView
-                
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(model.glassMusicTitle)
-                                .font(.system(size: 16, weight: .semibold, design: .rounded))
-                                .foregroundColor(.white)
-                                .lineLimit(1)
-                            
-                            Text(model.glassMusicArtist)
-                                .font(.system(size: 12.5, weight: .regular, design: .rounded))
-                                .foregroundColor(Color.white.opacity(0.66))
-                                .lineLimit(1)
-                        }
-                        
-                        Spacer()
-                        
-                        // Like, Dislike, Mute & Equalizer strip
-                        HStack(spacing: 6) {
-                            Button(action: {
-                                MorphHaptics.levelChange()
-                                model.media.toggleLike()
-                            }) {
-                                Image(systemName: model.media.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(model.media.isLiked ? Color(hex: "#ff7ab8") : Color.white.opacity(0.70))
-                                    .frame(width: 26, height: 26)
-                                    .background(
-                                        Circle()
-                                            .fill(model.media.isLiked ? Color(hex: "#ff7ab8").opacity(0.18) : Color.white.opacity(0.08))
-                                            .overlay(Circle().stroke(Color.white.opacity(model.media.isLiked ? 0.40 : 0.18), lineWidth: 0.7))
-                                    )
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(model.media.isLiked ? "Unlike" : "Like")
-                            
-                            Button(action: {
-                                MorphHaptics.levelChange()
-                                model.media.toggleDislike()
-                            }) {
-                                Image(systemName: model.media.isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(model.media.isDisliked ? Color(hex: "#ff7ab8") : Color.white.opacity(0.65))
-                                    .frame(width: 26, height: 26)
-                                    .background(
-                                        Circle()
-                                            .fill(model.media.isDisliked ? Color.white.opacity(0.16) : Color.white.opacity(0.08))
-                                            .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
-                                    )
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Dislike")
-                            
-                            Button(action: {
-                                MorphHaptics.levelChange()
-                                model.media.toggleMute()
-                            }) {
-                                Image(systemName: model.media.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(model.media.isMuted ? Color(hex: "#ff7ab8") : Color.white.opacity(0.70))
-                                    .frame(width: 26, height: 26)
-                                    .background(
-                                        Circle()
-                                            .fill(Color.white.opacity(0.08))
-                                            .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.7))
-                                    )
-                                    .contentShape(Circle())
-                            }
-                            .buttonStyle(.plain)
-                            .help(model.media.isMuted ? "Unmute" : "Mute")
-                            
-                            GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 16, barColor: Color(hex: "#ff7ab8"))
-                        }
+            glassUpNextRightCard
+                .frame(width: 204)
+                .frame(maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    
+    private var glassNowPlayingLeftCard: some View {
+        let rawTitle = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasLiveTrack = !rawTitle.isEmpty && rawTitle != "YouTube Music" && rawTitle != "YouTube Music Connected"
+        let displayTitle = hasLiveTrack ? rawTitle : model.glassMusicTitle
+        let displayArtist = hasLiveTrack
+            ? (model.media.artistName.isEmpty ? "YouTube Music" : model.media.artistName)
+            : model.glassMusicArtist
+        let isEmptyState = displayTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || displayTitle == "No Track Selected"
+        
+        return VStack(spacing: 0) {
+            if model.media.isAdPlaying {
+                Spacer(minLength: 4)
+                VStack(spacing: 10) {
+                    Text("ADVERTISEMENT")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.50))
+                        .tracking(0.8)
+                    Text("Ad Playing")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                    Text(model.media.formatTime(max(0, model.media.duration - model.media.currentTime)))
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.58))
+                    Button(action: {
+                        MorphHaptics.levelChange()
+                        model.media.engine.ensurePlayback()
+                    }) {
+                        Text("Ad Auto-Skipping...")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
                     }
-                    
-                    let totalDur = max(0.0, model.media.duration > 0 ? model.media.duration : Double(model.currentGlassTrack?.duration ?? 0))
-                    let liveSec = model.media.currentTime > 0 || model.media.duration > 0
-                        ? max(0.0, model.media.currentTime)
-                        : Double(max(0, model.glassTrackCurrentSeconds))
-                    let displaySec = glassScrubSeconds ?? liveSec
-                    let clampedProgress = totalDur > 0 ? min(1.0, max(0.0, displaySec / totalDur)) : 0.0
-                    let formattedCurrent: String = {
-                        let s = Int(displaySec.rounded(.down))
-                        return String(format: "%d:%02d", max(0, s) / 60, max(0, s) % 60)
-                    }()
-                    
-                    HStack(spacing: 8) {
-                        Text(formattedCurrent)
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color.white.opacity(0.75))
-                            .frame(minWidth: 34, alignment: .leading)
-                        
-                        GeometryReader { geo in
-                            let safeWidth = max(1.0, geo.size.width)
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.14))
-                                    .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
-                                    .frame(height: glassScrubSeconds != nil ? 7 : 5)
-                                
-                                Capsule()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [Color.white, Color(hex: "#ff7ab8").opacity(0.90)],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    )
-                                    .frame(width: max(0, safeWidth * CGFloat(clampedProgress)), height: glassScrubSeconds != nil ? 7 : 5)
-                                
-                                if totalDur > 0 {
-                                    Circle()
-                                        .fill(Color.white)
-                                        .frame(width: glassScrubSeconds != nil ? 12 : 9, height: glassScrubSeconds != nil ? 12 : 9)
-                                        .shadow(color: Color(hex: "#ff7ab8").opacity(0.55), radius: 3)
-                                        .offset(x: max(0, min(safeWidth - 10, safeWidth * CGFloat(clampedProgress) - 5)))
-                                }
-                            }
-                            .frame(height: 18)
-                            .contentShape(Rectangle())
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { value in
-                                        let effectiveDur = totalDur > 0 ? totalDur : 180.0
-                                        let fraction = max(0.0, min(1.0, Double(value.location.x / safeWidth)))
-                                        model.setGlassMusicScrubbing(true)
-                                        glassScrubSeconds = fraction * effectiveDur
-                                    }
-                                    .onEnded { value in
-                                        let effectiveDur = totalDur > 0 ? totalDur : 180.0
-                                        let fraction = max(0.0, min(1.0, Double(value.location.x / safeWidth)))
-                                        let targetSeconds = fraction * effectiveDur
-                                        glassScrubSeconds = nil
-                                        model.seekGlassMusic(toSeconds: targetSeconds)
-                                        model.setGlassMusicScrubbing(false)
-                                    }
-                            )
-                            .onDisappear {
-                                if glassScrubSeconds != nil {
-                                    glassScrubSeconds = nil
-                                    model.setGlassMusicScrubbing(false)
-                                }
-                            }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+            } else if isEmptyState {
+                Spacer(minLength: 4)
+                VStack(spacing: 8) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 20, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.45))
+                    Text("Nothing Playing")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                    Text("Pick a song or playlist from Library")
+                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.52))
+                        .multilineTextAlignment(.center)
+                    Button(action: {
+                        MorphHaptics.alignment()
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                            model.setGlassMusicSubtab(.library)
                         }
-                        .frame(height: 18)
-                    .id("glass-progress-\(model.glassMusicTitle)-\(model.media.activeTrackVideoId ?? "")")
-                    .onChange(of: model.glassMusicTitle) { _, _ in
-                        if glassScrubSeconds != nil {
+                    }) {
+                        Text("Open Library")
+                            .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.12))
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.6))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+            } else {
+                // Top Track Row: 56x56 art + Title + Clickable Artist
+                HStack(spacing: 10) {
+                    glassCoverThumbnail(url: model.media.albumArtURL, size: 56, cornerRadius: 12, fallbackIcon: "music.note")
+                    
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayTitle)
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                            .lineLimit(2)
+                        
+                        Button(action: {
+                            let q = displayArtist.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !q.isEmpty, q != "YouTube Music" else { return }
+                            MorphHaptics.alignment()
+                            model.glassMusicSearchText = q
+                            withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
+                                model.setGlassMusicSubtab(.library)
+                            }
+                        }) {
+                            Text(displayArtist)
+                                .font(.system(size: 11, weight: .regular, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.60))
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Search \(displayArtist) in Library")
+                    }
+                    Spacer(minLength: 0)
+                }
+                
+                Spacer(minLength: 8)
+                
+                glassNowPlayingScrubber(displayTitle: displayTitle)
+                
+                Spacer(minLength: 8)
+                
+                glassNowPlayingTransportRow
+                
+                Spacer(minLength: 8)
+                
+                glassNowPlayingUtilityCapsule
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+    
+    private func glassNowPlayingScrubber(displayTitle: String) -> some View {
+        let totalDur = max(0.0, model.media.duration > 0 ? model.media.duration : Double(model.currentGlassTrack?.duration ?? 0))
+        let liveSec = model.media.currentTime > 0 || model.media.duration > 0
+            ? max(0.0, model.media.currentTime)
+            : Double(max(0, model.glassTrackCurrentSeconds))
+        let displaySec = glassScrubSeconds ?? liveSec
+        let clampedProgress = totalDur > 0 ? min(1.0, max(0.0, displaySec / totalDur)) : 0.0
+        
+        return VStack(spacing: 2) {
+            GeometryReader { geo in
+                let safeWidth = max(1.0, geo.size.width)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(height: glassScrubSeconds != nil ? 5 : 3)
+                    
+                    Capsule()
+                        .fill(Color.white.opacity(0.92))
+                        .frame(width: max(0, safeWidth * CGFloat(clampedProgress)), height: glassScrubSeconds != nil ? 5 : 3)
+                    
+                    if totalDur > 0 && glassScrubSeconds != nil {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 9, height: 9)
+                            .offset(x: max(0, min(safeWidth - 9, safeWidth * CGFloat(clampedProgress) - 4.5)))
+                    }
+                }
+                .frame(height: 14)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let effectiveDur = totalDur > 0 ? totalDur : 180.0
+                            let fraction = max(0.0, min(1.0, Double(value.location.x / safeWidth)))
+                            model.setGlassMusicScrubbing(true)
+                            glassScrubSeconds = fraction * effectiveDur
+                        }
+                        .onEnded { value in
+                            let effectiveDur = totalDur > 0 ? totalDur : 180.0
+                            let fraction = max(0.0, min(1.0, Double(value.location.x / safeWidth)))
                             glassScrubSeconds = nil
+                            model.seekGlassMusic(toSeconds: fraction * effectiveDur)
                             model.setGlassMusicScrubbing(false)
                         }
-                    }
-                        
-                        Text(model.formattedGlassTrackDuration)
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color.white.opacity(0.75))
-                            .frame(minWidth: 34, alignment: .trailing)
-                    }
-                    
-                    HStack(spacing: 12) {
-                        // Loop / Repeat button (left of Prev)
-                        Button(action: {
-                            MorphHaptics.levelChange()
-                            withAnimation(.spring(response: 0.25, dampingFraction: 0.7)) {
-                                model.media.toggleRepeat()
-                            }
-                        }) {
-                            ZStack(alignment: .bottomTrailing) {
-                                Image(systemName: model.media.repeatMode.iconName)
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundColor(model.media.repeatMode != .off ? .white : Color.white.opacity(0.45))
-                                if model.media.repeatMode == .all {
-                                    Circle()
-                                        .fill(Color(hex: "#ff7ab8"))
-                                        .frame(width: 5, height: 5)
-                                        .offset(x: 2, y: 2)
-                                }
-                            }
-                            .frame(width: 36, height: 36)
-                            .background(
-                                Circle()
-                                    .fill(model.media.repeatMode != .off
-                                          ? Color.white.opacity(0.18)
-                                          : Color.clear)
-                                    .overlay(
-                                        Circle().stroke(
-                                            model.media.repeatMode != .off
-                                                ? Color.white.opacity(0.35)
-                                                : Color.clear,
-                                            lineWidth: 0.8
-                                        )
-                                    )
-                            )
-                            .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Loop: \(model.media.repeatMode.hudTitle) (Click to cycle)")
-                        .contextMenu {
-                            Button(action: { model.media.setRepeatMode(.off) }) {
-                                Label("Loop Off", systemImage: model.media.repeatMode == .off ? "checkmark" : "")
-                            }
-                            Button(action: { model.media.setRepeatMode(.all) }) {
-                                Label("Loop All", systemImage: model.media.repeatMode == .all ? "checkmark" : "")
-                            }
-                            Button(action: { model.media.setRepeatMode(.one) }) {
-                                Label("Loop Current Track", systemImage: model.media.repeatMode == .one ? "checkmark" : "")
-                            }
-                        }
-                        
-                        Spacer()
-                        
-                        Button(action: {
-                            MorphHaptics.levelChange()
-                            model.prevGlassMusic()
-                        }) {
-                            Image(systemName: "backward.fill")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 40, height: 40)
-                                .background(
-                                    Circle()
-                                        .fill(Color.white.opacity(0.12))
-                                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
-                                )
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        
-                        Button(action: {
-                            MorphHaptics.generic()
-                            model.toggleGlassMusicPlay()
-                        }) {
-                            Image(systemName: model.isGlassMusicPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 48, height: 48)
-                                .background(
-                                    Circle()
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [Color.white.opacity(0.50), Color.white.opacity(0.24)],
-                                                startPoint: .top,
-                                                endPoint: .bottom
-                                            )
-                                        )
-                                        .overlay(Circle().stroke(Color.white.opacity(0.65), lineWidth: 1))
-                                        .shadow(color: Color(hex: "#ff7ab8").opacity(0.5), radius: 8, y: 3)
-                                )
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        
-                        Button(action: {
-                            MorphHaptics.levelChange()
-                            model.skipGlassMusic(1)
-                        }) {
-                            Image(systemName: "forward.fill")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundColor(.white)
-                                .frame(width: 40, height: 40)
-                                .background(
-                                    Circle()
-                                        .fill(Color.white.opacity(0.12))
-                                        .overlay(Circle().stroke(Color.white.opacity(0.25), lineWidth: 0.8))
-                                )
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        
-                        Spacer()
-                        
-                        // Shuffle button (right of Next, symmetric with Loop)
-                        Button(action: {
-                            MorphHaptics.levelChange()
-                            model.media.toggleShuffle()
-                        }) {
-                            Image(systemName: "shuffle")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundColor(model.media.isShuffle ? .white : Color.white.opacity(0.45))
-                                .frame(width: 36, height: 36)
-                                .background(
-                                    Circle()
-                                        .fill(model.media.isShuffle
-                                              ? Color.white.opacity(0.18)
-                                              : Color.clear)
-                                        .overlay(
-                                            Circle().stroke(
-                                                model.media.isShuffle
-                                                    ? Color.white.opacity(0.35)
-                                                    : Color.clear,
-                                                lineWidth: 0.8
-                                            )
-                                        )
-                                )
-                                .contentShape(Circle())
-                        }
-                        .buttonStyle(.plain)
-                        .help(model.media.isShuffle ? "Shuffle On" : "Shuffle Off")
+                )
+                .onDisappear {
+                    if glassScrubSeconds != nil {
+                        glassScrubSeconds = nil
+                        model.setGlassMusicScrubbing(false)
                     }
                 }
             }
-            .padding(.horizontal, 4)
+            .frame(height: 14)
+            .id("glass-progress-\(displayTitle)-\(model.media.activeTrackVideoId ?? "")")
+            .onChange(of: model.glassMusicTitle) { _, _ in
+                if glassScrubSeconds != nil {
+                    glassScrubSeconds = nil
+                    model.setGlassMusicScrubbing(false)
+                }
+            }
             
-            Spacer(minLength: 4)
+            HStack {
+                Text(model.media.formatTime(displaySec))
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.55))
+                Spacer()
+                Text(totalDur > 0 ? model.media.formatTime(totalDur) : model.formattedGlassTrackDuration)
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.55))
+            }
         }
+    }
+    
+    private var glassNowPlayingTransportRow: some View {
+        HStack(spacing: 22) {
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.prevGlassMusic()
+            }) {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(Color.white.opacity(0.88))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Previous Track (F7 / ⌘[)")
+            
+            Button(action: {
+                MorphHaptics.generic()
+                model.toggleGlassMusicPlay()
+            }) {
+                Image(systemName: model.isGlassMusicPlaying ? "pause.fill" : "play.fill")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(Color(red: 0.05, green: 0.06, blue: 0.09))
+                    .frame(width: 40, height: 40)
+                    .background(Circle().fill(Color.white))
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.isGlassMusicPlaying ? "Pause (F8 / ⌘⏎)" : "Play (F8 / ⌘⏎)")
+            
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.skipGlassMusic(1)
+            }) {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(Color.white.opacity(0.88))
+                    .frame(width: 30, height: 30)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("Next Track (F9 / ⌘])")
+        }
+    }
+    
+    @ViewBuilder
+    private var glassNowPlayingUtilityCapsule: some View {
+        if showGlassVolumePopover {
+            HStack(spacing: 8) {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.toggleMute()
+                }) {
+                    Image(systemName: model.media.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                }
+                .buttonStyle(.plain)
+                
+                Slider(
+                    value: Binding(
+                        get: { model.media.isMuted ? 0.0 : model.media.volume },
+                        set: { model.media.setVolume($0) }
+                    ),
+                    in: 0.0...1.0
+                )
+                .tint(.white)
+                
+                Button(action: {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showGlassVolumePopover = false
+                    }
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(Color.white.opacity(0.60))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 28)
+            .background(
+                Capsule()
+                    .fill(Color.white.opacity(0.08))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+            )
+        } else {
+            HStack(spacing: 0) {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.toggleDislike()
+                }) {
+                    Image(systemName: model.media.isDisliked ? "hand.thumbsdown.fill" : "hand.thumbsdown")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(model.media.isDisliked ? .white : Color.white.opacity(0.55))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .help("Dislike")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.toggleLike()
+                }) {
+                    Image(systemName: model.media.isLiked ? "hand.thumbsup.fill" : "hand.thumbsup")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(model.media.isLiked ? .white : Color.white.opacity(0.55))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .help(model.media.isLiked ? "Unlike (⌘L)" : "Like (⌘L)")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.toggleShuffle()
+                }) {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(model.media.isShuffle ? .white : Color.white.opacity(0.50))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .help(model.media.isShuffle ? "Shuffle On" : "Shuffle Off")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.toggleRepeat()
+                }) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Image(systemName: model.media.repeatMode.iconName)
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(model.media.repeatMode != .off ? .white : Color.white.opacity(0.50))
+                        if model.media.repeatMode == .all {
+                            Circle()
+                                .fill(Color.white)
+                                .frame(width: 4, height: 4)
+                                .offset(x: 2, y: 1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .help("Repeat: \(model.media.repeatMode.hudTitle)")
+                .contextMenu {
+                    Button(action: { model.media.setRepeatMode(.off) }) {
+                        Label("Loop Off", systemImage: model.media.repeatMode == .off ? "checkmark" : "")
+                    }
+                    Button(action: { model.media.setRepeatMode(.all) }) {
+                        Label("Loop All", systemImage: model.media.repeatMode == .all ? "checkmark" : "")
+                    }
+                    Button(action: { model.media.setRepeatMode(.one) }) {
+                        Label("Loop Current Track", systemImage: model.media.repeatMode == .one ? "checkmark" : "")
+                    }
+                }
+                
+                Button(action: {
+                    MorphHaptics.alignment()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showGlassVolumePopover = true
+                    }
+                }) {
+                    Image(systemName: model.media.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(model.media.isMuted ? Color.white.opacity(0.42) : Color.white.opacity(0.65))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .help("Volume (⌘↑/⌘↓, ⌘U Mute)")
+            }
+            .frame(height: 28)
+            .background(
+                Capsule()
+                    .fill(Color.white.opacity(0.06))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
+            )
+        }
+    }
+    
+    private var glassUpNextRightCard: some View {
+        let queue = model.media.playlist
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("UP NEXT")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.50))
+                    .tracking(0.7)
+                if !queue.isEmpty {
+                    Text("\(queue.count)")
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.45))
+                }
+                Spacer()
+                if !queue.isEmpty {
+                    Button(action: {
+                        MorphHaptics.generic()
+                        model.media.clearQueue()
+                    }) {
+                        Text("Clear")
+                            .font(.system(size: 9, weight: .semibold, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.68))
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.08))
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.6))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear Queue")
+                }
+            }
+            
+            if queue.isEmpty {
+                Spacer()
+                VStack(spacing: 6) {
+                    Text("Queue is empty")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.75))
+                    Text("Play a song or playlist to fill Up Next")
+                        .font(.system(size: 9.5, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.45))
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 4) {
+                        ForEach(queue) { track in
+                            let active = isTrackActive(track)
+                            Button(action: {
+                                MorphHaptics.levelChange()
+                                model.media.playQueueTrack(track)
+                            }) {
+                                HStack(spacing: 7) {
+                                    glassCoverThumbnail(url: track.thumbnailURL, size: 26, cornerRadius: 6, fallbackIcon: "music.note")
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(track.title)
+                                            .font(.system(size: 10.5, weight: active ? .semibold : .medium, design: .rounded))
+                                            .foregroundColor(active ? .white : Color.white.opacity(0.88))
+                                            .lineLimit(1)
+                                        if !track.artist.isEmpty {
+                                            Text(track.artist)
+                                                .font(.system(size: 9, weight: .regular, design: .rounded))
+                                                .foregroundColor(Color.white.opacity(0.48))
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                    Spacer(minLength: 4)
+                                    if active {
+                                        GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 11, barColor: .white)
+                                    } else if !track.duration.isEmpty {
+                                        Text(track.duration)
+                                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                            .foregroundColor(Color.white.opacity(0.42))
+                                    }
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 4)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(active ? Color.white.opacity(0.08) : Color.clear)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Play Now") { model.media.playQueueTrack(track) }
+                                Button("Play Next") { model.media.playNext(track) }
+                                Button("Start Radio") { model.media.playQuickPick(track, startRadio: true) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
     }
     
     // MARK: - Redesigned YouTube Music First-Time Sign-In & Direct Connection View
@@ -6680,15 +6888,15 @@ extension MorphIslandView {
     
     private var glassMusicLibraryView: some View {
         VStack(spacing: 8) {
-            // Search Bar (searches YouTube Music catalog + user library)
-            HStack(spacing: 8) {
+            // Search Bar (searches YouTube Music catalog + user library + URL paste)
+            HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(isGlassMusicSearchFocused ? Color(hex: "#ff7ab8") : Color.white.opacity(0.70))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(isGlassMusicSearchFocused ? .white : Color.white.opacity(0.55))
                 
-                TextField("Search songs, artists, albums", text: $model.glassMusicSearchText)
+                TextField("Search songs, artists, or paste YouTube Music URL...", text: $model.glassMusicSearchText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 13, weight: .medium, design: .rounded))
+                    .font(.system(size: 11.5, weight: .medium, design: .rounded))
                     .foregroundColor(.white)
                     .focused($isGlassMusicSearchFocused)
                     .onAppear {
@@ -6730,15 +6938,15 @@ extension MorphIslandView {
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 12)
-            .frame(height: 34)
+            .padding(.horizontal, 11)
+            .frame(height: 28)
             .background(
                 Capsule()
-                    .fill(Color.white.opacity(isGlassMusicSearchFocused ? 0.14 : 0.10))
+                    .fill(Color.white.opacity(isGlassMusicSearchFocused ? 0.10 : 0.06))
                     .overlay(
                         Capsule().stroke(
-                            isGlassMusicSearchFocused ? Color(hex: "#ff7ab8").opacity(0.55) : Color.white.opacity(0.24),
-                            lineWidth: 0.8
+                            isGlassMusicSearchFocused ? Color.white.opacity(0.30) : Color.white.opacity(0.12),
+                            lineWidth: 0.6
                         )
                     )
             )
@@ -7164,16 +7372,29 @@ extension MorphIslandView {
                 
                 Button(action: {
                     MorphHaptics.levelChange()
+                    model.playGlassSelectedPlaylistAll(shuffle: false)
+                }) {
+                    Image(systemName: "play.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(Color(red: 0.05, green: 0.06, blue: 0.09))
+                        .frame(width: 28, height: 28)
+                        .background(Circle().fill(Color.white))
+                }
+                .buttonStyle(.plain)
+                .help("Play All")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
                     model.playGlassSelectedPlaylistAll(shuffle: true)
                 }) {
                     Image(systemName: "shuffle")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: 11, weight: .bold))
                         .foregroundColor(.white)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                         .background(
                             Circle()
-                                .fill(Color.white.opacity(0.14))
-                                .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
+                                .fill(Color.white.opacity(0.12))
+                                .overlay(Circle().stroke(Color.white.opacity(0.20), lineWidth: 0.6))
                         )
                 }
                 .buttonStyle(.plain)
@@ -7339,134 +7560,259 @@ extension MorphIslandView {
                     Spacer()
                 }
             } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        // ── Quick Picks shelf (YouTube Music style) ──────────────────
-                        if !quickPicks.isEmpty {
-                            glassQuickPicksShelf(picks: quickPicks)
+                HStack(spacing: 8) {
+                    glassLibraryQuickPicksCard(quickPicks: quickPicks)
+                    glassLibraryPlaylistsCard(filtered: filtered, isLoading: isLoading)
+                }
+            }
+        }
+    }
+    
+    private func glassLibraryQuickPicksCard(quickPicks: [YTMPlaylistItem]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if model.media.isOffline {
+                HStack(spacing: 6) {
+                    Text("DOWNLOADS")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.50))
+                        .tracking(0.7)
+                    Spacer()
+                    Text("Offline")
+                        .font(.system(size: 8.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.65))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                }
+                if model.media.downloadedTracks.isEmpty {
+                    Spacer()
+                    Text("No cached tracks")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.50))
+                        .frame(maxWidth: .infinity)
+                    Spacer()
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 4) {
+                            ForEach(model.media.downloadedTracks) { track in
+                                Button(action: {
+                                    MorphHaptics.levelChange()
+                                    model.media.playDownloadedTrack(track)
+                                }) {
+                                    HStack(spacing: 7) {
+                                        glassCoverThumbnail(url: track.thumbnailURL, size: 26, cornerRadius: 6, fallbackIcon: "arrow.down.circle.fill")
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(track.title)
+                                                .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                                                .foregroundColor(.white.opacity(0.90))
+                                                .lineLimit(1)
+                                            if !track.artist.isEmpty {
+                                                Text(track.artist)
+                                                    .font(.system(size: 9, weight: .regular, design: .rounded))
+                                                    .foregroundColor(Color.white.opacity(0.48))
+                                                    .lineLimit(1)
+                                            }
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 3)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
-                        
-                        // ── Playlists Section ──
-                        if !allPlaylists.isEmpty {
-                            VStack(alignment: .leading, spacing: 8) {
-                                // Header Row
-                                HStack {
-                                    Text("YOUR LIBRARY")
-                                        .font(.system(size: 10, weight: .heavy, design: .rounded))
-                                        .foregroundColor(Color.white.opacity(0.45))
-                                        .tracking(1.2)
-                                    Text("\(allPlaylists.count)")
-                                        .font(.system(size: 9, weight: .bold, design: .rounded))
-                                        .foregroundColor(Color.white.opacity(0.70))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(Color.white.opacity(0.12)))
-                                    Spacer()
-                                    glassLibrarySortPills
-                                }
-                                .padding(.top, 2)
-                                
-                                // Compact Filter Search Bar (if > 4 playlists)
-                                if allPlaylists.count > 4 {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: "magnifyingglass")
-                                            .font(.system(size: 9.5, weight: .medium))
-                                            .foregroundColor(isPlaylistFilterFocused ? Color(hex: "#ff7ab8") : Color.white.opacity(0.45))
-                                        TextField("Filter playlists...", text: $playlistFilterText)
-                                            .textFieldStyle(.plain)
-                                            .font(.system(size: 11, weight: .regular, design: .rounded))
-                                            .foregroundColor(.white)
-                                            .focused($isPlaylistFilterFocused)
-                                        if !playlistFilterText.isEmpty {
-                                            Button(action: { playlistFilterText = "" }) {
-                                                Image(systemName: "xmark.circle.fill")
-                                                    .font(.system(size: 10))
-                                                    .foregroundColor(Color.white.opacity(0.50))
+                    }
+                }
+            } else {
+                HStack(spacing: 6) {
+                    Text("QUICK PICKS")
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.50))
+                        .tracking(0.7)
+                    Spacer()
+                    Button(action: {
+                        MorphHaptics.levelChange()
+                        model.media.refreshQuickPicks()
+                    }) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(Color.white.opacity(0.55))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Refresh Quick Picks")
+                }
+                if quickPicks.isEmpty {
+                    Spacer()
+                    Text(model.media.isLoadingQuickPicks ? "Loading..." : "No Quick Picks")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.50))
+                        .frame(maxWidth: .infinity)
+                    Spacer()
+                } else {
+                    ScrollView(.vertical, showsIndicators: false) {
+                        LazyVStack(spacing: 4) {
+                            ForEach(quickPicks.prefix(12)) { track in
+                                let active = isTrackActive(track)
+                                Button(action: {
+                                    MorphHaptics.levelChange()
+                                    model.media.playQuickPick(track, startRadio: true)
+                                }) {
+                                    HStack(spacing: 7) {
+                                        glassCoverThumbnail(url: track.thumbnailURL, size: 26, cornerRadius: 6, fallbackIcon: "music.note")
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(track.title)
+                                                .font(.system(size: 10.5, weight: active ? .semibold : .medium, design: .rounded))
+                                                .foregroundColor(active ? .white : Color.white.opacity(0.90))
+                                                .lineLimit(1)
+                                            if !track.artist.isEmpty {
+                                                Text(track.artist)
+                                                    .font(.system(size: 9, weight: .regular, design: .rounded))
+                                                    .foregroundColor(Color.white.opacity(0.48))
+                                                    .lineLimit(1)
                                             }
-                                            .buttonStyle(.plain)
+                                        }
+                                        Spacer(minLength: 4)
+                                        if active {
+                                            GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 10, barColor: .white)
+                                        } else {
+                                            Text("Radio")
+                                                .font(.system(size: 8.5, weight: .medium, design: .rounded))
+                                                .foregroundColor(Color.white.opacity(0.55))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Capsule().fill(Color.white.opacity(0.07)))
                                         }
                                     }
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4.5)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 3)
                                     .background(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                            .fill(Color.white.opacity(isPlaylistFilterFocused ? 0.12 : 0.06))
-                                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(isPlaylistFilterFocused ? Color(hex: "#ff7ab8").opacity(0.50) : Color.white.opacity(0.14), lineWidth: 0.6))
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .fill(active ? Color.white.opacity(0.08) : Color.clear)
                                     )
-                                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .onTapGesture {
-                                        isPlaylistFilterFocused = true
-                                        if let ctrl = MorphController.shared, !MorphEnvironment.isTestingEnvironment {
-                                            NSApp.activate(ignoringOtherApps: true)
-                                            ctrl.panel.makeKeyAndOrderFront(nil)
-                                        }
-                                    }
+                                    .contentShape(Rectangle())
                                 }
-                                
-                                // Top 4 Compact 2x2 Grid (Non-endless layout)
-                                let topPlaylists = Array(filtered.prefix(4))
-                                LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
-                                    ForEach(topPlaylists) { pl in
-                                        glassCompactPlaylistGridCard(playlist: pl)
-                                    }
-                                }
-                                
-                                // If any top 4 playlist is expanded, show song viewer directly beneath the grid
-                                if let expId = expandedPlaylistId, let expandedPl = topPlaylists.first(where: { $0.id == expId }) {
-                                    glassExpandedPlaylistSongViewer(playlist: expandedPl)
-                                }
-                                
-                                // More Playlists Section (Collapsible inside outer ScrollView)
-                                if filtered.count > 4 {
-                                    let remaining = Array(filtered.dropFirst(4))
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        HStack {
-                                            Text("MORE PLAYLISTS (\(remaining.count))")
-                                                .font(.system(size: 9.5, weight: .bold, design: .rounded))
-                                                .foregroundColor(Color.white.opacity(0.45))
-                                                .tracking(0.8)
-                                            Spacer()
-                                            Button(action: {
-                                                MorphHaptics.levelChange()
-                                                withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
-                                                    showAllPlaylists.toggle()
-                                                }
-                                            }) {
-                                                HStack(spacing: 3) {
-                                                    Text(showAllPlaylists ? "Show Less" : "Show All")
-                                                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                                                    Image(systemName: showAllPlaylists ? "chevron.up" : "chevron.down")
-                                                        .font(.system(size: 8.5, weight: .bold))
-                                                }
-                                                .foregroundColor(Color(hex: "#ff7ab8"))
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 3)
-                                                .background(
-                                                    Capsule()
-                                                        .fill(Color.white.opacity(0.08))
-                                                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
-                                                )
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                        .padding(.top, 4)
-                                        
-                                        if showAllPlaylists || !playlistFilterText.isEmpty {
-                                            LazyVStack(spacing: 6) {
-                                                ForEach(remaining) { pl in
-                                                    glassPlaylistCard(playlist: pl)
-                                                }
-                                            }
-                                        }
-                                    }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Play Now") { model.media.playQuickPick(track, startRadio: true) }
+                                    Button("Play Next") { model.media.playNext(track) }
                                 }
                             }
                         }
                     }
-                    .padding(.vertical, 2)
                 }
             }
         }
+        .padding(9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+    
+    private func glassLibraryPlaylistsCard(filtered: [YTMPlaylist], isLoading: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Text("PLAYLISTS")
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundColor(Color.white.opacity(0.50))
+                    .tracking(0.7)
+                Spacer(minLength: 2)
+                glassLibraryCompactSortPills
+            }
+            
+            if filtered.isEmpty {
+                Spacer()
+                Text(isLoading ? "Loading playlists..." : "No playlists")
+                    .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                    .foregroundColor(Color.white.opacity(0.50))
+                    .frame(maxWidth: .infinity)
+                Spacer()
+            } else {
+                ScrollView(.vertical, showsIndicators: false) {
+                    LazyVStack(spacing: 4) {
+                        ForEach(filtered) { pl in
+                            glassLibraryPlaylistRow(pl)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+                )
+        )
+    }
+    
+    private var glassLibraryCompactSortPills: some View {
+        HStack(spacing: 2) {
+            ForEach(LibrarySortMode.allCases) { mode in
+                let sel = (model.media.librarySortMode == mode)
+                let shortTitle: String = {
+                    switch mode {
+                    case .recentActivity: return "Recent"
+                    case .mostPlayed: return "Most"
+                    case .alphabetical: return "A–Z"
+                    }
+                }()
+                Button(action: {
+                    MorphHaptics.alignment()
+                    model.media.librarySortMode = mode
+                }) {
+                    Text(shortTitle)
+                        .font(.system(size: 8.5, weight: sel ? .semibold : .medium, design: .rounded))
+                        .foregroundColor(sel ? .white : Color.white.opacity(0.50))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule().fill(sel ? Color.white.opacity(0.16) : Color.clear)
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+    
+    private func glassLibraryPlaylistRow(_ pl: YTMPlaylist) -> some View {
+        let count = pl.trackCount ?? pl.tracks.count
+        let trackStr = count > 0 ? "\(count) tracks" : (pl.subtitle.isEmpty ? "Playlist" : pl.subtitle)
+        return Button(action: {
+            MorphHaptics.levelChange()
+            model.selectGlassPlaylist(pl)
+        }) {
+            HStack(spacing: 7) {
+                glassCoverThumbnail(url: pl.thumbnailURL, size: 28, cornerRadius: 6, fallbackIcon: "music.note.list")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(pl.title)
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.90))
+                        .lineLimit(1)
+                    Text(trackStr)
+                        .font(.system(size: 9, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.48))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Color.white.opacity(0.35))
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
     
     private var glassLibrarySortPills: some View {
@@ -7986,30 +8332,37 @@ extension MorphIslandView {
     }
     
     private var glassMusicMiniPlayerView: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button(action: {
-                MorphHaptics.levelChange()
-                withAnimation(.easeInOut(duration: 0.2)) {
+                MorphHaptics.alignment()
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.84)) {
                     model.setGlassMusicSubtab(.playing)
                 }
             }) {
-                HStack(spacing: 10) {
-                    glassCoverThumbnail(url: model.media.albumArtURL, size: 36, cornerRadius: 11)
+                HStack(spacing: 8) {
+                    glassCoverThumbnail(url: model.media.albumArtURL, size: 24, cornerRadius: 6)
                     
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(model.glassMusicTitle)
-                            .font(.system(size: 13, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white)
-                            .lineLimit(1)
-                        
-                        Text(model.glassMusicArtist)
-                            .font(.system(size: 11.5, weight: .regular, design: .rounded))
-                            .foregroundColor(Color.white.opacity(0.62))
-                            .lineLimit(1)
-                    }
+                    Text("\(model.glassMusicTitle)\(model.glassMusicArtist.isEmpty ? "" : " · \(model.glassMusicArtist)")")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.92))
+                        .lineLimit(1)
                     
-                    Spacer()
+                    GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 10, barColor: .white)
+                    
+                    Spacer(minLength: 4)
                 }
+            }
+            .buttonStyle(.plain)
+            
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.prevGlassMusic()
+            }) {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white.opacity(0.80))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             
@@ -8018,15 +8371,11 @@ extension MorphIslandView {
                 model.toggleGlassMusicPlay()
             }) {
                 Image(systemName: model.isGlassMusicPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .background(
-                        Circle()
-                            .fill(Color.white.opacity(0.26))
-                            .overlay(Circle().stroke(Color.white.opacity(0.60), lineWidth: 1))
-                            .shadow(color: Color(hex: "#ff7ab8").opacity(0.40), radius: 6)
-                    )
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundColor(Color(red: 0.05, green: 0.06, blue: 0.09))
+                    .frame(width: 24, height: 24)
+                    .background(Circle().fill(Color.white))
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
             
@@ -8035,24 +8384,22 @@ extension MorphIslandView {
                 model.skipGlassMusic(1)
             }) {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white)
-                    .frame(width: 36, height: 36)
-                    .background(
-                        Circle()
-                            .fill(Color.white.opacity(0.12))
-                            .overlay(Circle().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
-                    )
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundColor(.white.opacity(0.80))
+                    .frame(width: 22, height: 22)
+                    .contentShape(Circle())
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 10)
-        .frame(height: 50)
+        .padding(.horizontal, 8)
+        .frame(height: 36)
         .background(
-            Capsule()
-                .fill(Color.white.opacity(0.12))
-                .overlay(Capsule().stroke(Color.white.opacity(0.28), lineWidth: 0.9))
-                .shadow(color: Color.black.opacity(0.35), radius: 8, y: 2)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.05))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
+                )
         )
     }
     

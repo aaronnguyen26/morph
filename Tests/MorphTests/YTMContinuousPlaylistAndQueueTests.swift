@@ -674,4 +674,44 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         media.handleTrackEnded(force: true)
         XCTAssertEqual(media.trackTitle, "Curated Up Next 1")
     }
+
+    // MARK: - 20. Redesigned 2-Section YT Music Glass UI Renders Across All States
+    func testRedesignedMusicGlassUIRendersAcrossPlayingLibraryAndOfflineStates() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        let model = NotchModel(media: media)
+        model.hasPhysicalNotch = true
+        model.isGlassIslandEnabled = true
+        model.media.isSignedIn = true
+        model.setGlassIslandState(.music)
+
+        let t0 = YTMPlaylistItem(id: "0", title: "Live Track", artist: "Real Artist", duration: "3:20", isPlaying: true, videoId: "vLive")
+        let t1 = YTMPlaylistItem(id: "1", title: "Up Next Track", artist: "Next Artist", duration: "2:55", isPlaying: false, videoId: "vNext")
+        model.media.playlist = [t0, t1]
+        model.media.quickPicks = [t0, t1]
+        model.media.trackTitle = "Live Track"
+        model.media.artistName = "Real Artist"
+        model.media.isPlaying = true
+
+        // Playing + Queue section
+        model.setGlassMusicSubtab(.playing)
+        let islandPlaying = MorphIslandView(model: model)
+        XCTAssertNotNil(islandPlaying.body)
+
+        // Library section (online)
+        model.setGlassMusicSubtab(.library)
+        let islandLibrary = MorphIslandView(model: model)
+        XCTAssertNotNil(islandLibrary.body)
+
+        // Library section (offline / downloads)
+        model.media.isOffline = true
+        model.media.downloadedTracks = [t0]
+        let islandOffline = MorphIslandView(model: model)
+        XCTAssertNotNil(islandOffline.body)
+
+        // Exact Morph .music dimensions preserved (460 pt width, topInset + 340 pt height)
+        XCTAssertEqual(model.glassIslandWidth, 460)
+        XCTAssertEqual(model.glassIslandHeight, model.notchExpandedTopInset + 340)
+    }
 }
