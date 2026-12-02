@@ -670,6 +670,16 @@ public final class NotchModel: ObservableObject {
         return dropShelf.hasItems || dropShelf.isDraggingOverNotch
     }
     
+    public var isBackgroundCalendarActive: Bool {
+        guard isFeatureEnabled(.calendar) else { return false }
+        return calendar.showNotchAlert
+    }
+    
+    public var isBackgroundNotesActive: Bool {
+        guard isFeatureEnabled(.notes) else { return false }
+        return isNotePinnedToNotch
+    }
+    
     public var contextualOpenState: GlassIslandState {
         // Priority: active background tasks (timer/music) always take precedence over
         // form detection so hovering opens the thing already visible on the stealth pill.
@@ -685,8 +695,10 @@ public final class NotchModel: ObservableObject {
         } else if isBackgroundFormActive {
             // isBackgroundFormActive already checks isFeatureEnabled(.forms)
             return .forms
-        } else if calendar.showNotchAlert && isFeatureEnabled(.calendar) {
+        } else if isBackgroundCalendarActive {
             return .calendar
+        } else if isBackgroundNotesActive {
+            return .notes
         } else {
             return .prompt
         }
@@ -1251,9 +1263,72 @@ public final class NotchModel: ObservableObject {
         return glassTimerStatus == .running || glassTimerStatus == .paused
     }
     
+    public var activeIdleFeatures: [MorphGlassFeature] {
+        var result: [MorphGlassFeature] = []
+        if isBackgroundDropActive { result.append(.drops) }
+        if isGlassTimerActive && isFeatureEnabled(.timer) { result.append(.timer) }
+        if isBackgroundCalendarActive { result.append(.calendar) }
+        if isGlassMusicPlaying && isFeatureEnabled(.music) { result.append(.music) }
+        if isBackgroundFormActive { result.append(.forms) }
+        if isBackgroundNotesActive { result.append(.notes) }
+        return result
+    }
+    
+    /// Assigns active collapsed features to Left Ear, Right Ear, and optional Under-Notch Chin Overflow (3+ features).
+    /// Left-preferred (Temporal/Input): .timer, .calendar, .drops
+    /// Right-preferred (Media/Context/Output): .music, .forms, .notes
+    public var idleEarAssignment: (left: MorphGlassFeature?, right: MorphGlassFeature?, overflow: [MorphGlassFeature]) {
+        let active = activeIdleFeatures
+        guard !active.isEmpty else { return (nil, nil, []) }
+        if active.count == 1 {
+            return (active[0], nil, [])
+        }
+        let first = active[0]
+        let second = active[1]
+        let overflow = Array(active.dropFirst(2))
+        let leftPreferred: Set<MorphGlassFeature> = [.timer, .calendar, .drops]
+        let firstPrefersLeft = leftPreferred.contains(first)
+        let secondPrefersLeft = leftPreferred.contains(second)
+        if !firstPrefersLeft && secondPrefersLeft {
+            return (second, first, overflow)
+        }
+        return (first, second, overflow)
+    }
+    
     public var glassIslandWidth: CGFloat {
         switch glassIslandState {
         case .idle:
+            if hasPhysicalNotch {
+                if dropShelf.isDraggingOverNotch {
+                    return max(idleWidth + 168, 348)
+                }
+                let active = activeIdleFeatures
+                if active.isEmpty {
+                    return idleWidth
+                } else if active.count == 1 {
+                    switch active[0] {
+                    case .timer, .drops:
+                        return max(idleWidth + 168, 348)
+                    case .music:
+                        return max(idleWidth + 208, 388)
+                    case .notes, .forms:
+                        return max(idleWidth + 216, 396)
+                    case .calendar:
+                        return max(idleWidth + 224, 404)
+                    }
+                } else if active.count == 2 {
+                    let pair = Set(active)
+                    if pair.contains(.forms) && (pair.contains(.music) || pair.contains(.calendar)) {
+                        return max(idleWidth + 276, 456)
+                    } else if pair.contains(.forms) || pair.contains(.calendar) || pair.contains(.music) {
+                        return max(idleWidth + 268, 448)
+                    } else {
+                        return max(idleWidth + 256, 436)
+                    }
+                } else {
+                    return max(idleWidth + 276, 456)
+                }
+            }
             if dropShelf.isDraggingOverNotch {
                 return 280
             }
@@ -1261,12 +1336,14 @@ public final class NotchModel: ObservableObject {
             let hasForm = isBackgroundFormActive
             let hasTimer = isGlassTimerActive && isFeatureEnabled(.timer)
             let hasMusic = isGlassMusicPlaying && isFeatureEnabled(.music)
+            let hasCalendar = isBackgroundCalendarActive
+            let hasNotes = isBackgroundNotesActive
             if hasDrops {
                 if hasForm {
                     return 390
                 } else if hasTimer && hasMusic {
                     return 360
-                } else if hasTimer || hasMusic {
+                } else if hasTimer || hasMusic || hasCalendar || hasNotes {
                     return 300
                 } else {
                     return 220
@@ -1279,17 +1356,29 @@ public final class NotchModel: ObservableObject {
                     return 380
                 } else if hasTimer {
                     return 370
+                } else if hasCalendar || hasNotes {
+                    return 370
                 } else {
                     return 300
                 }
             } else if hasTimer && hasMusic {
                 return 268
+            } else if hasTimer && (hasCalendar || hasNotes) {
+                return 310
+            } else if hasMusic && (hasCalendar || hasNotes) {
+                return 320
+            } else if hasCalendar && hasNotes {
+                return 320
             } else if hasTimer {
                 return 208
             } else if hasMusic {
                 return 196
+            } else if hasCalendar {
+                return 240
+            } else if hasNotes {
+                return 236
             } else {
-                return hasPhysicalNotch ? idleWidth : 176
+                return 176
             }
         case .prompt, .timer, .calendar, .music, .notes, .forms, .drops, .reply, .profile:
             if glassIslandState == .music && media.isInlineSignInActive {
@@ -1306,21 +1395,22 @@ public final class NotchModel: ObservableObject {
 
     public var isQuietNotchIdle: Bool {
         guard isGlassIslandEnabled && glassIslandState == .idle else { return false }
-        let hasDrops = dropShelf.isDraggingOverNotch || isBackgroundDropActive
-        let hasForm = isBackgroundFormActive
-        let hasTimer = isGlassTimerActive && isFeatureEnabled(.timer)
-        let hasMusic = isGlassMusicPlaying && isFeatureEnabled(.music)
-        return !hasDrops && !hasForm && !hasTimer && !hasMusic
+        return activeIdleFeatures.isEmpty && !dropShelf.isDraggingOverNotch
     }
 
     public var glassIslandHeight: CGFloat {
         let topInset = notchExpandedTopInset
         switch glassIslandState {
         case .idle:
+            let hasOverflowChin = !dropShelf.isDraggingOverNotch && activeIdleFeatures.count >= 3
             if hasPhysicalNotch {
-                return isQuietNotchIdle ? idleHeight : max(idleHeight, 36)
+                if isQuietNotchIdle {
+                    return idleHeight
+                }
+                let baseH = max(idleHeight, 36)
+                return hasOverflowChin ? (baseH + 26) : baseH
             }
-            return 38
+            return hasOverflowChin ? 64 : 38
         case .prompt:
             if isSmartFinderPanelVisible {
                 let topArea: CGFloat = isPromptPeekActive ? 94 : 48
