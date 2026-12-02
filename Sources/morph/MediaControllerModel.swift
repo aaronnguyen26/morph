@@ -1348,8 +1348,16 @@ public final class MediaControllerModel: ObservableObject {
             }
         }
         if isDirectEngineActive || isDirectEngineConnected {
+            userIntentionallyPaused = false
+            isPlaying = true
+            playResumeLockoutUntil = Date().addingTimeInterval(4.5)
+            let prevTitle = trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prevTitle.isEmpty && prevTitle != "YouTube Music" && Self.normalizeTitle(prevTitle) != Self.normalizeTitle(item.title) {
+                stalePreviousTitle = Self.normalizeTitle(prevTitle)
+                trackTransitionLockoutUntil = Date().addingTimeInterval(3.5)
+            }
             markPlaying(item)
-            let qIdx = Int(item.id) ?? index
+            let qIdx = playlist.firstIndex(where: { $0.id == item.id }) ?? Int(item.id) ?? index
             engine.playQueueIndex(qIdx, videoId: item.videoId, title: item.title, artist: item.artist)
         } else {
             playQueueTrack(item)
@@ -3362,14 +3370,25 @@ public final class MediaControllerModel: ObservableObject {
             triggerOfflineHandling(for: item.title)
             return
         }
+        isQueueCleared = false
+        suppressedQueueFingerprint = nil
+        userIntentionallyPaused = false
+        isPlaying = true
+        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
+        let prevTitle = trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !prevTitle.isEmpty && prevTitle != "YouTube Music" && Self.normalizeTitle(prevTitle) != Self.normalizeTitle(item.title) {
+            stalePreviousTitle = Self.normalizeTitle(prevTitle)
+            trackTransitionLockoutUntil = Date().addingTimeInterval(3.5)
+        }
+        recordCurrentTrackInHistoryIfNeeded(beforeSwitchingTo: item.title)
         activePlaybackPlaylist = nil
         markPlaying(item)
         
-        let qIdx = Int(item.id) ?? playlist.firstIndex(where: { $0.id == item.id })
+        let qIdx = playlist.firstIndex(where: { $0.id == item.id }) ?? Int(item.id)
         if let idx = qIdx {
             engine.playQueueIndex(idx, videoId: item.videoId, title: item.title, artist: item.artist)
         } else if let vid = item.videoId, !vid.isEmpty {
-            startExactTrack(item, listId: nil)
+            startExactTrack(item, listId: nil, curateUpNext: false)
         } else {
             playSearch(item.title + " " + item.artist)
         }

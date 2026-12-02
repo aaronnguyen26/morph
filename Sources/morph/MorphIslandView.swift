@@ -6359,7 +6359,13 @@ public struct MorphIslandView: View {
     }
     
     private var glassUpNextRightCard: some View {
-        let queue = model.media.playlist
+        let queue = model.media.playlist.filter { !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let rawLiveTitle = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasLiveTrack = !rawLiveTitle.isEmpty && rawLiveTitle != "YouTube Music" && rawLiveTitle != "YouTube Music Connected"
+        let activeQueueIdx = queue.firstIndex(where: { isTrackActive($0) })
+        let showPinnedNowPlaying = hasLiveTrack && activeQueueIdx == nil
+        let activeScrollId: String? = activeQueueIdx.map { "upnext_\($0)_\(queue[$0].id)" }
+        
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text("UP NEXT")
@@ -6393,7 +6399,7 @@ public struct MorphIslandView: View {
                 }
             }
             
-            if queue.isEmpty {
+            if queue.isEmpty && !showPinnedNowPlaying {
                 Spacer()
                 VStack(spacing: 6) {
                     Text("Queue is empty")
@@ -6407,50 +6413,30 @@ public struct MorphIslandView: View {
                 .frame(maxWidth: .infinity)
                 Spacer()
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 4) {
-                        ForEach(queue) { track in
-                            let active = isTrackActive(track)
-                            Button(action: {
-                                MorphHaptics.levelChange()
-                                model.media.playQueueTrack(track)
-                            }) {
-                                HStack(spacing: 7) {
-                                    glassCoverThumbnail(url: track.thumbnailURL, size: 26, cornerRadius: 6, fallbackIcon: "music.note")
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(track.title)
-                                            .font(.system(size: 10.5, weight: active ? .semibold : .medium, design: .rounded))
-                                            .foregroundColor(active ? .white : Color.white.opacity(0.88))
-                                            .lineLimit(1)
-                                        if !track.artist.isEmpty {
-                                            Text(track.artist)
-                                                .font(.system(size: 9, weight: .regular, design: .rounded))
-                                                .foregroundColor(Color.white.opacity(0.48))
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    Spacer(minLength: 4)
-                                    if active {
-                                        GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 11, barColor: .white)
-                                    } else if !track.duration.isEmpty {
-                                        Text(track.duration)
-                                            .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                            .foregroundColor(Color.white.opacity(0.42))
-                                    }
-                                }
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(active ? Color.white.opacity(0.08) : Color.clear)
-                                )
-                                .contentShape(Rectangle())
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: false) {
+                        VStack(spacing: 3) {
+                            if showPinnedNowPlaying {
+                                glassUpNextPinnedNowPlayingRow(title: rawLiveTitle)
                             }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button("Play Now") { model.media.playQueueTrack(track) }
-                                Button("Play Next") { model.media.playNext(track) }
-                                Button("Start Radio") { model.media.playQuickPick(track, startRadio: true) }
+                            
+                            ForEach(Array(queue.enumerated()), id: \.offset) { idx, track in
+                                glassUpNextTrackRow(index: idx, track: track, isActive: activeQueueIdx == idx)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .onAppear {
+                        if let target = activeScrollId {
+                            DispatchQueue.main.async {
+                                proxy.scrollTo(target, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: activeScrollId) { _, target in
+                        if let target = target {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(target, anchor: .center)
                             }
                         }
                     }
@@ -6467,6 +6453,107 @@ public struct MorphIslandView: View {
                         .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
                 )
         )
+    }
+
+    private func glassUpNextPinnedNowPlayingRow(title: String) -> some View {
+        HStack(spacing: 7) {
+            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                .fill(Color.white)
+                .frame(width: 2.5, height: 18)
+            glassCoverThumbnail(url: model.media.albumArtURL, size: 26, cornerRadius: 6, fallbackIcon: "music.note")
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                if !model.glassMusicArtist.isEmpty {
+                    Text(model.glassMusicArtist)
+                        .font(.system(size: 9, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.55))
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            Text("NOW")
+                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                .foregroundColor(.white.opacity(0.90))
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1.5)
+                .background(Capsule().fill(Color.white.opacity(0.14)))
+            GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 11, barColor: .white)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.white.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.white.opacity(0.16), lineWidth: 0.6)
+                )
+        )
+        .id("upnext_pinned_now")
+    }
+
+    private func glassUpNextTrackRow(index: Int, track: YTMPlaylistItem, isActive: Bool) -> some View {
+        let rowId = "upnext_\(index)_\(track.id)"
+        return Button(action: {
+            MorphHaptics.levelChange()
+            model.media.playQueueTrack(track)
+        }) {
+            HStack(spacing: 7) {
+                if isActive {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(Color.white)
+                        .frame(width: 2.5, height: 18)
+                }
+                glassCoverThumbnail(url: track.thumbnailURL, size: 26, cornerRadius: 6, fallbackIcon: "music.note")
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(track.title)
+                        .font(.system(size: 10.5, weight: isActive ? .semibold : .medium, design: .rounded))
+                        .foregroundColor(isActive ? .white : Color.white.opacity(0.88))
+                        .lineLimit(1)
+                    if !track.artist.isEmpty {
+                        Text(track.artist)
+                            .font(.system(size: 9, weight: .regular, design: .rounded))
+                            .foregroundColor(isActive ? Color.white.opacity(0.58) : Color.white.opacity(0.48))
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if isActive {
+                    Text("NOW")
+                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.90))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                    GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 11, barColor: .white)
+                } else if !track.duration.isEmpty {
+                    Text(track.duration)
+                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                        .foregroundColor(Color.white.opacity(0.42))
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isActive ? Color.white.opacity(0.10) : Color.clear)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(isActive ? Color.white.opacity(0.16) : Color.clear, lineWidth: 0.6)
+                    )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(rowId)
+        .contextMenu {
+            Button("Play Now") { model.media.playQueueTrack(track) }
+            Button("Play Next") { model.media.playNext(track) }
+            Button("Start Radio") { model.media.playQuickPick(track, startRadio: true) }
+        }
     }
     
     // MARK: - Redesigned YouTube Music First-Time Sign-In & Direct Connection View
@@ -8492,11 +8579,10 @@ extension MorphIslandView {
     }
     
     private func isTrackActive(_ track: YTMPlaylistItem) -> Bool {
-        guard model.isGlassMusicPlaying || model.media.isPlaying else { return false }
         let curTitle = MediaControllerModel.normalizeTitle(model.glassMusicTitle)
         guard !curTitle.isEmpty && curTitle != "no track playing" && curTitle != "youtube music" else { return false }
         let trTitle = MediaControllerModel.normalizeTitle(track.title)
-        guard curTitle == trTitle else { return false }
+        guard !trTitle.isEmpty && curTitle == trTitle else { return false }
         
         // Exact videoId verification if available
         if let trVid = track.videoId, !trVid.isEmpty,
@@ -8510,7 +8596,7 @@ extension MorphIslandView {
         if !isGenericArtist && !trArtist.isEmpty && trArtist != "youtube music" {
             return curArtist == trArtist || curArtist.contains(trArtist) || trArtist.contains(curArtist)
         }
-        return track.isPlaying
+        return track.isPlaying || model.isGlassMusicPlaying || model.media.isPlaying || model.media.duration > 0
     }
     
     private var musicFallbackArtView: some View {

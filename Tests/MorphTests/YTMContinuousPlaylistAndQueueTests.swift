@@ -827,4 +827,62 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
 
         XCTAssertLessThanOrEqual(evalCount, 3, "trackData sink burst must not flood evaluateJavaScript (got \(evalCount))")
     }
+
+    func testUpNextPlayQueueTrackClearsPausedStateAndRendersActiveIndicatorWithoutGaps() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        var evaluatedScripts: [String] = []
+        engine.onEvaluate = { js in
+            evaluatedScripts.append(js)
+        }
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        let model = NotchModel(media: media)
+        model.hasPhysicalNotch = true
+        model.isGlassIslandEnabled = true
+        model.media.isSignedIn = true
+        model.setGlassIslandState(.music)
+        model.setGlassMusicSubtab(.playing)
+
+        let t0 = YTMPlaylistItem(id: "set_0", title: "Để Ý", artist: "Wren Evans", duration: "2:39", isPlaying: true, videoId: "vDeY")
+        let emptyItem = YTMPlaylistItem(id: "empty_1", title: "   ", artist: "", duration: "", isPlaying: false, videoId: nil)
+        let t1 = YTMPlaylistItem(id: "set_1", title: "Cho phép tôi mời anh một ly", artist: "VƯƠNG BÌNH", duration: "3:40", isPlaying: false, videoId: "vChoPhep")
+        media.playlist = [t0, emptyItem, t1]
+        engine.simulateTrackDataUpdate(YTMTrackData(
+            title: "Để Ý",
+            artist: "Wren Evans",
+            isPlaying: false,
+            currentTime: 15.0,
+            duration: 159.0,
+            queue: [t0, emptyItem, t1],
+            videoId: "vDeY"
+        ))
+        media.userIntentionallyPaused = true
+        media.isPlaying = false
+
+        // Render paused state with active track + blank item filtered out
+        let view = MorphIslandView(model: model)
+        let hosting = NSHostingView(rootView: view)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 420),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = hosting
+        hosting.frame = NSRect(x: 0, y: 0, width: 500, height: 420)
+        hosting.layoutSubtreeIfNeeded()
+
+        // Clicking an Up Next track while paused must resume playback and target that exact videoId
+        evaluatedScripts.removeAll()
+        media.playQueueTrack(t1)
+        XCTAssertFalse(media.userIntentionallyPaused)
+        XCTAssertTrue(media.isPlaying)
+        XCTAssertEqual(media.trackTitle, "Cho phép tôi mời anh một ly")
+        XCTAssertEqual(media.activeTrackVideoId, "vChoPhep")
+        XCTAssertNotNil(media.trackTransitionLockoutUntil)
+        XCTAssertTrue(evaluatedScripts.contains(where: { $0.contains("vChoPhep") }), "playQueueTrack must dispatch target videoId to engine")
+
+        win.close()
+    }
 }

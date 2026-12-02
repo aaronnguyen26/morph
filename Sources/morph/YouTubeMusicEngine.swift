@@ -2272,7 +2272,18 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func playQueueIndex(_ index: Int, videoId: String? = nil, title: String? = nil, artist: String? = nil) {
-        let vidArg = videoId.map { "'\($0.replacingOccurrences(of: "'", with: "\\'"))'" } ?? "null"
+        ensureHomeLoadedIfNeeded()
+        isResumeRequested = true
+        let cleanVid = videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let vid = cleanVid, !vid.isEmpty,
+           !(webView.url?.host?.hasSuffix("music.youtube.com") ?? false),
+           !MorphEnvironment.isTestingEnvironment,
+           let url = URL(string: "https://music.youtube.com/watch?v=\(vid)") {
+            webView.load(URLRequest(url: url))
+            scheduleResumeRetries()
+            return
+        }
+        let vidArg = cleanVid.map { "'\($0.replacingOccurrences(of: "'", with: "\\'"))'" } ?? "null"
         let titleArg = title.map { "'\($0.replacingOccurrences(of: "'", with: "\\'"))'" } ?? "null"
         let artistArg = artist.map { "'\($0.replacingOccurrences(of: "'", with: "\\'"))'" } ?? "null"
         
@@ -2435,6 +2446,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         })();
         """
         evaluate(script)
+        scheduleResumeRetries()
     }
     
     // MARK: - Account Information & Single-Profile Sync
@@ -4926,8 +4938,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         qItems = document.querySelectorAll('ytmusic-player-queue #contents ytmusic-player-queue-item');
                     }
                     if (qItems && qItems.length > 0) {
-                        for (var i = 0; i < Math.min(qItems.length, 30); i++) {
+                        for (var i = 0; i < Math.min(qItems.length, 65); i++) {
                             var it = qItems[i];
+                            var qSelected = it.hasAttribute('selected') || it.getAttribute('aria-selected') === 'true' || it.classList.contains('selected');
                             var qTitleEl = it.querySelector('.song-title') || it.querySelector('.title') || it.querySelector('yt-formatted-string.song-title');
                             var qArtistEl = it.querySelector('.byline') || it.querySelector('.artist') || it.querySelector('yt-formatted-string.byline');
                             var qDurEl = it.querySelector('.duration') || it.querySelector('yt-formatted-string.duration');
@@ -4964,7 +4977,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                         title: qTitle,
                                         artist: qArtist,
                                         duration: qDur,
-                                        isPlaying: false,
+                                        isPlaying: qSelected,
                                         videoId: qVid || null,
                                         thumbnailURL: qThumb
                                     });
