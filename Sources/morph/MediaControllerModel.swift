@@ -163,6 +163,9 @@ public final class MediaControllerModel: ObservableObject {
     private var playResumeLockoutUntil: Date? = nil
     private var curatedQueueVideoId: String? = nil
     private var upNextCurationTask: Task<Void, Never>? = nil
+    private var isApplyingEngineTrackUpdate: Bool = false
+    private var lastEnsurePlaybackDispatchTime: Date = .distantPast
+    private var lastVolumeAutoCorrectTime: Date = .distantPast
     
     // Offline status & Downloads management
     public let networkMonitor: NetworkMonitor
@@ -402,7 +405,9 @@ public final class MediaControllerModel: ObservableObject {
         // Observe direct WebKit engine track updates synchronously on MainActor
         engine.$trackData
             .sink { [weak self] data in
-                guard let self = self else { return }
+                guard let self = self, !self.isApplyingEngineTrackUpdate else { return }
+                self.isApplyingEngineTrackUpdate = true
+                defer { self.isApplyingEngineTrackUpdate = false }
                 
                 if data.accountTier != .unknown && self.accountTier != data.accountTier {
                     self.accountTier = data.accountTier
@@ -458,7 +463,9 @@ public final class MediaControllerModel: ObservableObject {
                     } else if let lockout = self.playResumeLockoutUntil, now < lockout {
                         // Hold resumed UI state and nudge WebKit out of offscreen buffering/suspension while unpausing settles
                         self.isPlaying = true
-                        if !self.isTestingEnvironment || self.isTestingSimulation {
+                        if (!self.isTestingEnvironment || self.isTestingSimulation),
+                           now.timeIntervalSince(self.lastEnsurePlaybackDispatchTime) >= 0.25 {
+                            self.lastEnsurePlaybackDispatchTime = now
                             let eng = self.engine
                             DispatchQueue.main.async { [weak self] in
                                 guard let self = self, !self.userIntentionallyPaused, let activeLock = self.playResumeLockoutUntil, Date() < activeLock else { return }
@@ -468,7 +475,9 @@ public final class MediaControllerModel: ObservableObject {
                     } else if wasInTransitionLockout && !self.userIntentionallyPaused && data.duration > 0 {
                         // Keep playing state active while WebKit finishes loading the newly requested track
                         self.isPlaying = true
-                        if !self.isTestingEnvironment || self.isTestingSimulation {
+                        if (!self.isTestingEnvironment || self.isTestingSimulation),
+                           now.timeIntervalSince(self.lastEnsurePlaybackDispatchTime) >= 0.25 {
+                            self.lastEnsurePlaybackDispatchTime = now
                             let eng = self.engine
                             DispatchQueue.main.async { [weak self] in
                                 guard let self = self, !self.userIntentionallyPaused, !eng.trackData.isPlaying else { return }
@@ -527,14 +536,23 @@ public final class MediaControllerModel: ObservableObject {
                     
                     // Auto-correct YouTube Music player if web player drifted from the correlated volume (never overwrite user mute state during ads)
                     let isIncomingDirectActive = !data.title.isEmpty && data.title != "YouTube Music" && data.duration > 0
-                    if abs(data.volume - self.volume) > 0.08 && !self.isTestingEnvironment && data.duration > 0 {
-                        if isIncomingDirectActive {
-                            self.engine.setVolume(self.volume)
-                        }
-                    }
-                    if data.isMuted != self.isMuted && !self.isTestingEnvironment && data.duration > 0 {
-                        if isIncomingDirectActive {
-                            self.engine.setMuted(self.isMuted)
+                    if isIncomingDirectActive && !self.isTestingEnvironment && data.duration > 0 && now.timeIntervalSince(self.lastVolumeAutoCorrectTime) >= 0.4 {
+                        let needsVolFix = abs(data.volume - self.volume) > 0.08
+                        let needsMuteFix = (data.isMuted != self.isMuted)
+                        if needsVolFix || needsMuteFix {
+                            self.lastVolumeAutoCorrectTime = now
+                            let targetVol = self.volume
+                            let targetMuted = self.isMuted
+                            let eng = self.engine
+                            DispatchQueue.main.async { [weak self] in
+                                guard let self = self, !self.isAdPlaying else { return }
+                                if needsVolFix {
+                                    eng.setVolume(targetVol)
+                                }
+                                if needsMuteFix {
+                                    eng.setMuted(targetMuted)
+                                }
+                            }
                         }
                     }
                     if trackTitleChanged {

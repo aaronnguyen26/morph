@@ -601,6 +601,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     private var windowDelegate: PlayerWindowDelegate?
     private var resumeRetryWorkItems: [DispatchWorkItem] = []
     private var isResumeRequested: Bool = false
+    private var lastEnsurePlaybackAt: Date = .distantPast
     @Published public var activeProfile: YTMProfile? = nil
     
     private let kHandlerName = "morphYTM"
@@ -1647,6 +1648,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func ensurePlayback() {
+        let now = Date()
+        if !MorphEnvironment.isTestingEnvironment && now.timeIntervalSince(lastEnsurePlaybackAt) < 0.05 {
+            return
+        }
+        lastEnsurePlaybackAt = now
         let script = """
         (function() {
             if (window._morphUserPaused) return;

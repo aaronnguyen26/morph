@@ -1,4 +1,5 @@
 import XCTest
+import SwiftUI
 @testable import morph
 
 @MainActor
@@ -713,5 +714,117 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         // Exact Morph .music dimensions preserved (460 pt width, topInset + 340 pt height)
         XCTAssertEqual(model.glassIslandWidth, 460)
         XCTAssertEqual(model.glassIslandHeight, model.notchExpandedTopInset + 340)
+    }
+
+    func testStartSongInHostingViewDoesNotCrashOrFloodJS() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        var evalCount = 0
+        engine.onEvaluate = { _ in evalCount += 1 }
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+        let model = NotchModel(media: media)
+        model.hasPhysicalNotch = true
+        model.isGlassIslandEnabled = true
+        model.media.isSignedIn = true
+        model.setGlassIslandState(.music)
+        model.setGlassMusicSubtab(.playing)
+
+        let t0 = YTMPlaylistItem(id: "0", title: "Last Christmas", artist: "Wham!", duration: "4:23", isPlaying: false, videoId: "vWham", thumbnailURL: "https://example.com/art1.jpg")
+        let t1 = YTMPlaylistItem(id: "1", title: "Up Next Track", artist: "Next Artist", duration: "2:55", isPlaying: false, videoId: "vNext", thumbnailURL: "https://example.com/art2.jpg")
+        model.media.playlist = [t0, t1]
+        model.media.quickPicks = [t0, t1]
+        model.media.playlists = [YTMPlaylist(id: "pl1", title: "My Mix", subtitle: "2 songs", tracks: [t0, t1])]
+
+        let view = MorphIslandView(model: model)
+        let hosting = NSHostingView(rootView: view)
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 420),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.contentView = hosting
+        hosting.frame = NSRect(x: 0, y: 0, width: 500, height: 420)
+        hosting.layoutSubtreeIfNeeded()
+
+        evalCount = 0
+        model.toggleGlassMusicPlay()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        hosting.layoutSubtreeIfNeeded()
+
+        model.setGlassMusicSubtab(.library)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        hosting.layoutSubtreeIfNeeded()
+
+        model.media.playQuickPick(t0, startRadio: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        hosting.layoutSubtreeIfNeeded()
+
+        model.playGlassLibraryTrack(t1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        hosting.layoutSubtreeIfNeeded()
+
+        model.media.playQueueTrack(t0)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        hosting.layoutSubtreeIfNeeded()
+
+        // Simulate trackUpdate arriving from WebKit
+        engine.simulateTrackDataUpdate(YTMTrackData(
+            title: "Up Next Track",
+            artist: "Next Artist",
+            albumArtURL: "https://example.com/art2.jpg",
+            isPlaying: true,
+            currentTime: 1.0,
+            duration: 175.0,
+            volume: 0.7,
+            isMuted: false,
+            queue: [t0, t1],
+            videoId: "vNext"
+        ))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        hosting.layoutSubtreeIfNeeded()
+
+        // Also render CollapsedNotchView with active playing track
+        let collapsedHosting = NSHostingView(rootView: CollapsedNotchView(model: model, notchBlindWidth: 180))
+        collapsedHosting.frame = NSRect(x: 0, y: 0, width: 420, height: 44)
+        collapsedHosting.layoutSubtreeIfNeeded()
+
+        XCTAssertLessThan(evalCount, 50, "Starting a song must not flood evaluateJavaScript (got \(evalCount))")
+        win.close()
+    }
+
+    func testTrackDataSinkDoesNotReenterOrFloodEnsurePlayback() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        var evalCount = 0
+        engine.onEvaluate = { _ in
+            evalCount += 1
+        }
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let track = YTMPlaylistItem(id: "0", title: "Test Track", artist: "Test Artist", duration: "3:20", isPlaying: false, videoId: "vTest")
+        media.startExactTrack(track, listId: nil)
+        evalCount = 0
+
+        // Burst 30 paused trackData updates during resume lockout: ensurePlayback must be throttled, not flooded 30x
+        for i in 0..<30 {
+            engine.simulateTrackDataUpdate(YTMTrackData(
+                title: "Test Track",
+                artist: "Test Artist",
+                isPlaying: false,
+                currentTime: Double(i) * 0.01,
+                duration: 200.0,
+                volume: 0.0,
+                isMuted: true,
+                queue: [track],
+                videoId: "vTest"
+            ))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        XCTAssertLessThanOrEqual(evalCount, 3, "trackData sink burst must not flood evaluateJavaScript (got \(evalCount))")
     }
 }
