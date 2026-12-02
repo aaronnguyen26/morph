@@ -104,7 +104,7 @@ public struct MorphIslandView: View {
     
     // Notch blind-spot geometry
     private var notchBlindWidth: CGFloat {
-        max(model.idleWidth + 10, 185)
+        max(model.idleWidth + 16, 196)
     }
     
     private var notchBlindHeight: CGFloat {
@@ -271,44 +271,15 @@ public struct MorphIslandView: View {
     @ViewBuilder
     private var glassIdleBackgroundSurface: some View {
         if model.hasPhysicalNotch && model.isQuietNotchIdle {
-            // Fit invisibly and flush inside the physical MacBook notch with zero halo/shadow protrusion
+            // Completely hidden behind the physical MacBook notch: zero pixels, zero border, zero shadow
+            Color.clear
+        } else if model.hasPhysicalNotch {
+            // Pure pitch-black notch extension: zero white fading, zero outline, zero material sheen
             baseNotchShape
-                .fill(Color.black.opacity(0.001))
+                .fill(Color.black)
         } else {
             baseNotchShape
-                .fill(Color(red: 18/255, green: 18/255, blue: 28/255).opacity(0.04))
-                .background(baseNotchShape.fill(.ultraThinMaterial.opacity(0.35)))
-                .overlay(
-                    LinearGradient(
-                        stops: [
-                            .init(color: Color.white.opacity(0.06), location: 0.0),
-                            .init(color: Color.white.opacity(0.01), location: 0.45),
-                            .init(color: Color.white.opacity(0.04), location: 1.0)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-                    .clipShape(baseNotchShape)
-                    .allowsHitTesting(false)
-                )
-                .overlay(
-                    baseNotchShape
-                        .stroke(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: Color.white.opacity(0.26), location: 0.0),
-                                    .init(color: Color.white.opacity(0.10), location: 0.28),
-                                    .init(color: Color.white.opacity(0.03), location: 0.55),
-                                    .init(color: Color.white.opacity(0.12), location: 0.80),
-                                    .init(color: Color.white.opacity(0.20), location: 1.0)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            ),
-                            lineWidth: 0.9
-                        )
-                )
-                .shadow(color: Color.black.opacity(0.16), radius: 6, x: 0, y: 2)
+                .fill(Color.black.opacity(0.94))
         }
     }
     
@@ -1539,72 +1510,10 @@ public struct MorphIslandView: View {
         }
     }
     
-    // MARK: - Idle Capsule View (176 x 38 pt resting, up to 280 pt with Live Activity)
-    // MARK: - Idle Capsule View (176 x 38 pt resting, up to 410 pt with Live Activity)
-    @ViewBuilder
+    // MARK: - Idle / Collapsed Notch View (Hybrid Notch Cockpit: Flanking Ears + Overflow Chin)
+    // MARK: - Idle / Collapsed Notch View (Hybrid Notch Cockpit: Flanking Ears + Overflow Chin)
     private var glassIdleView: some View {
-        if model.dropShelf.isDraggingOverNotch {
-            miniDragOverDropView
-        } else {
-            let hasDrops = model.isBackgroundDropActive
-            let hasForm = model.isBackgroundFormActive
-            let hasMusic = model.isGlassMusicPlaying && model.isFeatureEnabled(.music)
-            let hasTimer = model.isGlassTimerActive && model.isFeatureEnabled(.timer)
-            HStack(spacing: 8) {
-                if hasDrops {
-                    miniDropShelfView
-                    if hasForm {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 1, height: 14)
-                        miniFormView
-                    } else if hasMusic {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 1, height: 14)
-                        miniMusicView
-                    } else if hasTimer {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 1, height: 14)
-                        miniTimerView
-                    }
-                } else if hasForm {
-                    if hasMusic {
-                        miniMusicView
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 1, height: 14)
-                        miniFormView
-                    } else if hasTimer {
-                        miniTimerView
-                        Rectangle()
-                            .fill(Color.white.opacity(0.18))
-                            .frame(width: 1, height: 14)
-                        miniFormView
-                    } else {
-                        miniFormView
-                    }
-                } else if hasTimer && hasMusic {
-                    miniTimerView
-                    Rectangle()
-                        .fill(Color.white.opacity(0.18))
-                        .frame(width: 1, height: 14)
-                    miniMusicView
-                } else if hasTimer {
-                    miniTimerView
-                } else if hasMusic {
-                    miniMusicView
-                } else if !model.hasPhysicalNotch {
-                    Image(systemName: "sparkles")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundColor(Color(hex: "#cfd8ff").opacity(0.85))
-                        .frame(maxWidth: .infinity, alignment: .center)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-        }
+        CollapsedNotchView(model: model, notchBlindWidth: notchBlindWidth)
     }
     
     private var miniDragOverDropView: some View {
@@ -1979,16 +1888,20 @@ public struct MorphIslandView: View {
             .buttonStyle(.plain)
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            // Center hardware notch clearance
-            Spacer()
-                .frame(width: max(model.idleWidth + 12, 192))
+            // Center hardware notch clearance (rigid, never compressed by flanking ears)
+            Color.clear
+                .frame(width: notchBlindWidth, height: 1)
+                .fixedSize()
 
-            // Right Ear: Feature icons & Avatar
-            HStack(spacing: 4) {
+            // Right Ear: Feature icons & Avatar (sized to strictly fit outside camera notch)
+            let totalRightItems = model.activeOrTopBarFeatures.count + 1
+            let compactSpacing: CGFloat = totalRightItems > 5 ? 2 : 3
+            let compactSize: CGFloat = totalRightItems > 5 ? 18 : 20
+            HStack(spacing: compactSpacing) {
                 ForEach(model.activeOrTopBarFeatures) { feature in
-                    tabButton(state: feature.state, icon: feature.iconName, label: feature.title, compact: true)
+                    tabButton(state: feature.state, icon: feature.iconName, label: feature.title, compact: true, compactSize: compactSize)
                 }
-                tabButton(state: .profile, icon: "person.crop.circle", label: "Profile & Settings", compact: true)
+                tabButton(state: .profile, icon: "person.crop.circle", label: "Profile & Settings", compact: true, compactSize: compactSize)
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
@@ -2359,11 +2272,11 @@ public struct MorphIslandView: View {
         )
     }
     
-    private func tabButton(state: GlassIslandState, icon: String, label: String, compact: Bool = false) -> some View {
+    private func tabButton(state: GlassIslandState, icon: String, label: String, compact: Bool = false, compactSize: CGFloat = 20) -> some View {
         let isActive = model.glassIslandState == state
-        let btnW: CGFloat = compact ? 24 : 36
-        let btnH: CGFloat = compact ? 24 : 32
-        let radius: CGFloat = compact ? 8 : 16
+        let btnW: CGFloat = compact ? compactSize : 36
+        let btnH: CGFloat = compact ? compactSize : 32
+        let radius: CGFloat = compact ? 7 : 16
         return Button(action: {
             MorphHaptics.levelChange()
             withAnimation(MorphUniversalAnimation.stateExpansion) {
@@ -2376,11 +2289,11 @@ public struct MorphIslandView: View {
                         image: supabase.currentUser.avatarImage,
                         imageURL: supabase.currentUser.avatarURL,
                         initials: supabase.currentUser.displayInitials,
-                        size: compact ? 19 : 22
+                        size: compact ? max(15, compactSize - 3) : 22
                     )
                 } else {
                     Image(systemName: icon)
-                        .font(.system(size: compact ? 13 : 15.5, weight: isActive ? .semibold : .medium))
+                        .font(.system(size: compact ? max(11, compactSize * 0.6) : 15.5, weight: isActive ? .semibold : .medium))
                         .foregroundColor(isActive ? .white : Color.white.opacity(0.82))
                 }
             }
