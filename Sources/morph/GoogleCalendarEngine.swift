@@ -63,20 +63,16 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         self.webView.customUserAgent = kCustomUserAgent
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
-        
-        // Host in window so webView.window != nil (prevents WebKit background throttling)
-        _ = ensureCalendarWindow()
-        
-        // Initial load
-        refresh()
     }
     
     private func setupPeriodicSync() {
-        // Automatically sync every 3 minutes
-        syncTimer = Timer.publish(every: 180, on: .main, in: .common)
+        // Automatically sync every 5 minutes (coalesced) only when signed in or window is visible
+        syncTimer = Timer.publish(every: 300, tolerance: 60, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
-                self?.refresh()
+                guard let self = self else { return }
+                guard self.isSignedIn || self.isCalendarWindowVisible else { return }
+                self.refresh()
             }
     }
     
@@ -343,6 +339,9 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
             NSApp.activate(ignoringOtherApps: false)
         }
         self.isCalendarWindowVisible = true
+        if webView.url == nil && !Self.isTestingEnvironment {
+            refresh()
+        }
     }
     
     public func hideCalendarWindow() {

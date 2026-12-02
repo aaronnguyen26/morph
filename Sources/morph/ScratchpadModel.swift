@@ -72,7 +72,7 @@ public final class ScratchpadModel: ObservableObject {
         text = ""
         
         undoTimer?.cancel()
-        undoTimer = Timer.publish(every: 8.0, on: .main, in: .common)
+        undoTimer = Timer.publish(every: 8.0, tolerance: 2.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.canUndoClear = false

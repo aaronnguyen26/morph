@@ -275,4 +275,403 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         XCTAssertFalse(media.userIntentionallyPaused)
         XCTAssertTrue(evaluatedScript?.contains("next-button") == true, "Must invoke engine.nextTrack() to continue autoplay")
     }
+
+    // MARK: - 10. Real parseIncomingPayload isEnded Advances Queue & Updates Collapsed Notch
+    func testParseIncomingPayloadTrackEndedAdvancesQueueAndKeepsCollapsedNotchAccurate() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let model = NotchModel(media: media)
+        model.hasPhysicalNotch = true
+        model.isGlassIslandEnabled = true
+        model.setGlassIslandState(.idle)
+
+        let queuePayload: [[String: Any]] = [
+            [
+                "id": "0",
+                "title": "Song A",
+                "artist": "Artist A",
+                "duration": "3:00",
+                "isPlaying": true,
+                "videoId": "vidA",
+                "thumbnailURL": "https://example.com/a.jpg"
+            ],
+            [
+                "id": "1",
+                "title": "Song B",
+                "artist": "Artist B",
+                "duration": "3:30",
+                "isPlaying": false,
+                "videoId": "vidB",
+                "thumbnailURL": "https://example.com/b.jpg"
+            ]
+        ]
+
+        // 1. Song A is actively playing
+        engine.parseIncomingPayload([
+            "title": "Song A",
+            "artist": "Artist A",
+            "albumArt": "https://example.com/a.jpg",
+            "isPlaying": true,
+            "currentTime": 10.0,
+            "duration": 180.0,
+            "videoId": "vidA",
+            "queue": queuePayload
+        ])
+
+        XCTAssertEqual(media.trackTitle, "Song A")
+        XCTAssertTrue(media.isPlaying)
+        XCTAssertTrue(model.isGlassMusicPlaying)
+        XCTAssertTrue(model.activeIdleFeatures.contains(.music))
+
+        var evaluatedScripts: [String] = []
+        engine.onEvaluate = { script in
+            evaluatedScripts.append(script)
+        }
+
+        // 2. Song A finishes (isEnded: true, isPlaying: false)
+        var endedQueue = queuePayload
+        endedQueue[0]["isPlaying"] = false
+        engine.parseIncomingPayload([
+            "title": "Song A",
+            "artist": "Artist A",
+            "albumArt": "https://example.com/a.jpg",
+            "isPlaying": false,
+            "currentTime": 180.0,
+            "duration": 180.0,
+            "isEnded": true,
+            "videoId": "vidA",
+            "queue": endedQueue
+        ])
+
+        XCTAssertEqual(media.trackTitle, "Song B", "Song A ending must immediately advance to Song B on the queue")
+        XCTAssertEqual(media.artistName, "Artist B")
+        XCTAssertEqual(media.albumArtURL, "https://example.com/b.jpg")
+        XCTAssertTrue(media.isPlaying, "Playback state must remain active without dropping to false")
+        XCTAssertTrue(model.isGlassMusicPlaying, "Collapsed notch music indicator must stay active during transition")
+        XCTAssertTrue(model.activeIdleFeatures.contains(.music), "Collapsed notch must continue displaying music ear with Song B")
+        XCTAssertTrue(evaluatedScripts.contains(where: { $0.contains("vidB") }), "Engine must be instructed to play Song B")
+
+        let collapsedView = CollapsedNotchView(model: model, notchBlindWidth: 180)
+        XCTAssertNotNil(collapsedView.body)
+    }
+
+    // MARK: - 11. Play Next Honored Even When Active Playlist Is Playing
+    func testPlayNextHonoredEvenWhenActivePlaybackPlaylistIsSet() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+
+        let p0 = YTMPlaylistItem(id: "p0", title: "Playlist Song 1", artist: "Artist", duration: "3:00", videoId: "vp0")
+        let p1 = YTMPlaylistItem(id: "p1", title: "Playlist Song 2", artist: "Artist", duration: "3:00", videoId: "vp1")
+        let pl = YTMPlaylist(id: "PL_test", title: "My Playlist", tracks: [p0, p1])
+        media.selectedPlaylist = pl
+        media.playEntireSelectedPlaylist()
+        XCTAssertEqual(media.trackTitle, "Playlist Song 1")
+
+        let manualNext = YTMPlaylistItem(id: "m1", title: "Manual Up Next", artist: "Guest Artist", duration: "2:45", videoId: "vm1")
+        media.playNext(manualNext)
+
+        // Finish Playlist Song 1 -> must play Manual Up Next first
+        media.handleTrackEnded(force: true)
+        XCTAssertEqual(media.trackTitle, "Manual Up Next", "Manual Play Next item must take priority over activePlaybackPlaylist")
+        XCTAssertTrue(media.isPlaying)
+
+        // Finish Manual Up Next -> must resume Playlist Song 2
+        media.handleTrackEnded(force: true)
+        XCTAssertEqual(media.trackTitle, "Playlist Song 2", "After Manual Up Next finishes, activePlaybackPlaylist must continue")
+    }
+
+    // MARK: - 12. Picking Song in Queue Clears Active Playlist & Advances in Queue
+    func testPickingSongInQueueClearsActivePlaybackPlaylistAndAdvancesInQueue() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+
+        let p0 = YTMPlaylistItem(id: "p0", title: "Playlist Song", artist: "Artist", duration: "3:00", videoId: "vp0")
+        let p1 = YTMPlaylistItem(id: "p1", title: "Other Playlist Song", artist: "Artist", duration: "3:00", videoId: "vp1")
+        let pl = YTMPlaylist(id: "PL_old", title: "Old Playlist", tracks: [p0, p1])
+        media.selectedPlaylist = pl
+        media.playEntireSelectedPlaylist()
+        XCTAssertNotNil(media.activePlaybackPlaylist)
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Queue Track 0", artist: "QA", videoId: "vq0")
+        let q1 = YTMPlaylistItem(id: "1", title: "Queue Track 1", artist: "QB", videoId: "vq1")
+        let q2 = YTMPlaylistItem(id: "2", title: "Queue Track 2", artist: "QC", videoId: "vq2")
+        media.playlist = [q0, q1, q2]
+        media.selectedPlaylist = media.nowPlayingQueuePlaylist
+
+        media.playSongInSelectedPlaylist(q1)
+        XCTAssertNil(media.activePlaybackPlaylist, "Picking a song from Queue must clear previous activePlaybackPlaylist")
+        XCTAssertEqual(media.trackTitle, "Queue Track 1")
+
+        media.handleTrackEnded(force: true)
+        XCTAssertEqual(media.trackTitle, "Queue Track 2", "Next song after Queue Track 1 must be Queue Track 2")
+    }
+
+    // MARK: - 13. Non-empty Queue Advances to First Item Even When Direct Engine Connected and Current Track Missing
+    func testMissingCurrentTrackInQueueAdvancesToFirstQueuedSong() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isDirectEngineConnected = true
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Queued Next", artist: "Artist B", videoId: "vq0")
+        let q1 = YTMPlaylistItem(id: "1", title: "Queued After", artist: "Artist C", videoId: "vq1")
+        media.playlist = [q0, q1]
+        media.trackTitle = "Finished Live Song"
+        media.isPlaying = true
+
+        media.handleTrackEnded(force: true)
+        XCTAssertEqual(media.trackTitle, "Queued Next", "Must advance to first queued item even when direct engine is connected")
+        XCTAssertTrue(media.isPlaying)
+    }
+
+    // MARK: - 14. Stale isPlaying Flag Never Hijacks Next or Previous Track
+    func testStaleIsPlayingFlagOnEarlierTrackDoesNotBreakNextOrPreviousTrack() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Song A", artist: "Artist A", isPlaying: true, videoId: "vA")
+        let q1 = YTMPlaylistItem(id: "1", title: "Song B", artist: "Artist B", isPlaying: false, videoId: "vB")
+        let q2 = YTMPlaylistItem(id: "2", title: "Song C", artist: "Artist C", isPlaying: false, videoId: "vC")
+        media.playlist = [q0, q1, q2]
+        media.trackTitle = "Song B"
+        media.artistName = "Artist B"
+        media.isPlaying = true
+        media.currentTime = 1.0
+
+        media.nextTrack()
+        XCTAssertEqual(media.trackTitle, "Song C", "nextTrack must resolve active song B and advance to Song C even if Song A had stale isPlaying")
+
+        media.currentTime = 1.0
+        media.previousTrack()
+        XCTAssertEqual(media.trackTitle, "Song B", "previousTrack must step back from Song C to Song B")
+
+        media.currentTime = 1.0
+        media.previousTrack()
+        XCTAssertEqual(media.trackTitle, "Song A", "previousTrack must step back from Song B to Song A")
+    }
+
+    // MARK: - 15. Previous Track Falls Back to Playback History at Index 0
+    func testPreviousTrackFallsBackToPlaybackHistoryWhenAtStartOfQueue() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+
+        let songX = YTMPlaylistItem(id: "x0", title: "Prior Song X", artist: "Artist X", duration: "3:00", videoId: "vX")
+        media.startExactTrack(songX)
+        XCTAssertEqual(media.trackTitle, "Prior Song X")
+
+        let q0 = YTMPlaylistItem(id: "0", title: "New Queue Song Y", artist: "Artist Y", isPlaying: true, videoId: "vY")
+        let q1 = YTMPlaylistItem(id: "1", title: "New Queue Song Z", artist: "Artist Z", isPlaying: false, videoId: "vZ")
+        media.playlist = [q0, q1]
+        media.playQueueTrack(q0)
+        XCTAssertEqual(media.trackTitle, "New Queue Song Y")
+        media.currentTime = 1.0
+        media.repeatMode = .off
+
+        media.previousTrack()
+        XCTAssertEqual(media.trackTitle, "Prior Song X", "At index 0 with repeat off, previousTrack must return to prior song in playbackHistory")
+        XCTAssertTrue(media.isPlaying)
+    }
+
+    // MARK: - 16. playQueueIndex Includes Play Sequence Token and Normalized Title Matcher
+    func testPlayQueueIndexIncludesPlaySequenceTokenAndNormalizedTitleMatcher() {
+        let engine = YouTubeMusicEngine()
+        var evaluatedScript: String?
+        engine.onEvaluate = { script in
+            evaluatedScript = script
+        }
+
+        engine.playQueueIndex(1, videoId: "vid_123", title: "Track Title (Official Video)", artist: "Artist")
+
+        XCTAssertNotNil(evaluatedScript)
+        XCTAssertTrue(evaluatedScript?.contains("window._morphPlaySeq") == true, "Must stamp a play sequence token to cancel stale fallback timers")
+        XCTAssertTrue(evaluatedScript?.contains("window._morphPlaySeq !== mySeq") == true, "Must guard delayed loadVideoById fallback with mySeq")
+        XCTAssertTrue(evaluatedScript?.contains("cleanTitle(") == true, "Must normalize DOM queue item titles when matching")
+    }
+
+    // MARK: - 17. Multi-Song Queue End With Repeat Off Delegates to Engine Next Instead of Stopping
+    func testMultiSongQueueEndWithRepeatOffDelegatesToEngineNextInsteadOfStopping() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Queue Song 1", artist: "Artist A", isPlaying: false, videoId: "vq1")
+        let q1 = YTMPlaylistItem(id: "1", title: "Queue Song 2", artist: "Artist B", isPlaying: true, videoId: "vq2")
+        media.playlist = [q0, q1]
+        media.activePlaybackPlaylist = nil
+        media.repeatMode = .off
+        media.trackTitle = "Queue Song 2"
+        media.isPlaying = true
+
+        var evaluatedScript: String?
+        engine.onEvaluate = { script in
+            evaluatedScript = script
+        }
+
+        media.handleTrackEnded(force: true)
+
+        XCTAssertTrue(media.isPlaying, "Reaching end of scraped DOM queue without activePlaybackPlaylist must delegate to engine.nextTrack() and never stop")
+        XCTAssertFalse(media.userIntentionallyPaused)
+        XCTAssertTrue(evaluatedScript?.contains("next-button") == true, "Must invoke engine.nextTrack() to continue YouTube Music autoplay")
+    }
+
+    // MARK: - 18. Track Ended During Transition Lockout Only Ignores Stale Previous Title
+    func testTrackEndedDuringTransitionLockoutOnlyIgnoredForStalePreviousTitle() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let q0 = YTMPlaylistItem(id: "0", title: "Song A", artist: "Artist A", isPlaying: false, videoId: "vA")
+        let q1 = YTMPlaylistItem(id: "1", title: "Song B", artist: "Artist B", isPlaying: true, videoId: "vB")
+        let q2 = YTMPlaylistItem(id: "2", title: "Song C", artist: "Artist C", isPlaying: false, videoId: "vC")
+        media.playlist = [q0, q1, q2]
+        media.trackTitle = "Song A"
+        media.isPlaying = true
+
+        // Advance to Song B (sets trackTransitionLockoutUntil and stalePreviousTitle = "song a")
+        media.nextTrack()
+        XCTAssertEqual(media.trackTitle, "Song B")
+        XCTAssertNotNil(media.trackTransitionLockoutUntil)
+
+        // Stale ended event from Song A must be ignored
+        engine.parseIncomingPayload([
+            "title": "Song A",
+            "artist": "Artist A",
+            "isPlaying": false,
+            "currentTime": 180.0,
+            "duration": 180.0,
+            "isEnded": true,
+            "videoId": "vA"
+        ])
+        XCTAssertEqual(media.trackTitle, "Song B", "Stale ended event from Song A must be ignored during transition lockout")
+
+        // Genuine ended event from Song B (e.g. short track) must NOT be ignored and must advance to Song C
+        engine.parseIncomingPayload([
+            "title": "Song B",
+            "artist": "Artist B",
+            "isPlaying": false,
+            "currentTime": 180.0,
+            "duration": 180.0,
+            "isEnded": true,
+            "videoId": "vB"
+        ])
+        XCTAssertEqual(media.trackTitle, "Song C", "Ended event for current track Song B must advance to Song C")
+    }
+
+    // MARK: - 19. Choosing a Different Song Curates a Fresh UP NEXT Queue
+    func testChoosingNewSongCuratesFreshUpNextQueueAndReplacesOldQueue() async throws {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        // 1. Existing queue from previous song
+        let old1 = YTMPlaylistItem(id: "old1", title: "Old Song 1", artist: "Old Artist", isPlaying: true, videoId: "vOld1")
+        let old2 = YTMPlaylistItem(id: "old2", title: "Old Song 2", artist: "Old Artist", isPlaying: false, videoId: "vOld2")
+        media.playlist = [old1, old2]
+        media.selectedPlaylist = media.nowPlayingQueuePlaylist
+
+        // Mock InnerTube /next endpoint returning a curated UP NEXT queue for vChosen
+        var capturedEndpoint: String?
+        var capturedPlaylistId: String?
+        engine.innerTubeOverride = { endpoint, body in
+            capturedEndpoint = endpoint
+            capturedPlaylistId = body["playlistId"] as? String
+            return [
+                "contents": [
+                    "singleColumnMusicWatchNextResultsRenderer": [
+                        "tabbedRenderer": [
+                            "watchNextTabbedResultsRenderer": [
+                                "tabs": [
+                                    [
+                                        "tabRenderer": [
+                                            "content": [
+                                                "musicQueueRenderer": [
+                                                    "content": [
+                                                        "playlistPanelRenderer": [
+                                                            "contents": [
+                                                                [
+                                                                    "playlistPanelVideoRenderer": [
+                                                                        "videoId": "vChosen",
+                                                                        "title": ["runs": [["text": "Chosen Song"]]],
+                                                                        "longBylineText": ["runs": [["text": "Chosen Artist"], ["text": " • "], ["text": "3:15"]]],
+                                                                        "lengthText": ["runs": [["text": "3:15"]]],
+                                                                        "selected": true
+                                                                    ]
+                                                                ],
+                                                                [
+                                                                    "playlistPanelVideoRenderer": [
+                                                                        "videoId": "vNext1",
+                                                                        "title": ["runs": [["text": "Curated Up Next 1"]]],
+                                                                        "longBylineText": ["runs": [["text": "Artist 1"]]],
+                                                                        "lengthText": ["runs": [["text": "3:40"]]],
+                                                                        "selected": false
+                                                                    ]
+                                                                ],
+                                                                [
+                                                                    "playlistPanelVideoRenderer": [
+                                                                        "videoId": "vNext2",
+                                                                        "title": ["runs": [["text": "Curated Up Next 2"]]],
+                                                                        "longBylineText": ["runs": [["text": "Artist 2"]]],
+                                                                        "lengthText": ["runs": [["text": "4:05"]]],
+                                                                        "selected": false
+                                                                    ]
+                                                                ]
+                                                            ]
+                                                        ]
+                                                    ]
+                                                ]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        }
+
+        // 2. User chooses a completely different song
+        let chosen = YTMPlaylistItem(id: "c0", title: "Chosen Song", artist: "Chosen Artist", duration: "3:15", videoId: "vChosen")
+        media.startExactTrack(chosen)
+
+        // Immediately clears old queue so Old Song 1/2 never linger
+        XCTAssertEqual(media.playlist.map(\.title), ["Chosen Song"], "Old queue must be cleared immediately when choosing a new song")
+
+        // Stale WebKit DOM queue from old song must NOT overwrite the newly curated queue
+        engine.parseIncomingPayload([
+            "title": "Chosen Song",
+            "artist": "Chosen Artist",
+            "isPlaying": true,
+            "currentTime": 1.0,
+            "duration": 195.0,
+            "videoId": "vChosen",
+            "queue": [
+                ["id": "0", "title": "Old Song 1", "artist": "Old Artist", "duration": "3:00", "isPlaying": false, "videoId": "vOld1"],
+                ["id": "1", "title": "Old Song 2", "artist": "Old Artist", "duration": "3:10", "isPlaying": false, "videoId": "vOld2"]
+            ]
+        ])
+        XCTAssertFalse(media.playlist.contains(where: { $0.videoId == "vOld1" }), "Stale DOM queue must not overwrite curated queue")
+
+        // Allow async fetchUpNextQueue Task to complete
+        try await Task.sleep(nanoseconds: 150_000_000)
+
+        XCTAssertEqual(capturedEndpoint, "next")
+        XCTAssertEqual(capturedPlaylistId, "RDAMVMvChosen")
+        XCTAssertEqual(media.playlist.map(\.title), ["Chosen Song", "Curated Up Next 1", "Curated Up Next 2"])
+        XCTAssertEqual(media.selectedPlaylist?.tracks.map(\.title), ["Chosen Song", "Curated Up Next 1", "Curated Up Next 2"])
+
+        // Finishing Chosen Song must advance to Curated Up Next 1
+        media.handleTrackEnded(force: true)
+        XCTAssertEqual(media.trackTitle, "Curated Up Next 1")
+    }
 }

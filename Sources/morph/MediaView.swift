@@ -1000,14 +1000,14 @@ public struct MediaView: View {
                 
                 Spacer()
                 
-                Text(media.formattedDuration)
+                Text(media.formatTime(effectiveDuration))
                     .font(.system(size: 8, weight: .medium, design: .monospaced))
                     .foregroundColor(theme.textTertiary)
             }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Playback Scrubber")
-        .accessibilityValue("\(effectiveCurrentTime) of \(media.formattedDuration)")
+        .accessibilityValue("\(effectiveCurrentTime) of \(media.formatTime(effectiveDuration))")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:
@@ -1339,7 +1339,7 @@ public struct MediaView: View {
             // Section Switcher Pills
             HStack(spacing: 2.5) {
                 ForEach(media.availableRightDeckSections, id: \.self) { section in
-                    let isSelected = (media.rightDeckSection == section && (section != .playlists || media.selectedPlaylist == nil))
+                    let isSelected = (media.rightDeckSection == section)
                     Button(action: {
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                             media.switchRightDeck(to: section)
@@ -1562,7 +1562,7 @@ public struct MediaView: View {
         
         return Button(action: {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                media.playQuickPick(track, startRadio: false)
+                media.playQuickPick(track, startRadio: true)
             }
         }) {
             HStack(spacing: 7) {

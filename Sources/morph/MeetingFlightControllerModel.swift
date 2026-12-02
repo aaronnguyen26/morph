@@ -219,8 +219,8 @@ public struct DefaultMeetingAppDetector: MeetingAppDetector {
     /// Queries running web browsers to detect active Google Meet or Zoom tabs
     @MainActor private static func inspectBrowserTabsForMeetings(isAlreadyDetected: Bool = false) -> DetectedMeetingInfo? {
         let now = ProcessInfo.processInfo.systemUptime
-        // Throttled: if no meeting is currently active, only scan all browser tabs via AppleScript max once per 10s
-        if !isAlreadyDetected && (now - lastBrowserMeetingTabScanTimestamp < 10.0) {
+        // Throttled: if no meeting is currently active, only scan all browser tabs via AppleScript max once per 30s
+        if !isAlreadyDetected && (now - lastBrowserMeetingTabScanTimestamp < 30.0) {
             return nil
         }
         lastBrowserMeetingTabScanTimestamp = now
@@ -312,6 +312,13 @@ public final class MeetingFlightControllerModel: ObservableObject {
     @Published public var isPreMeetingWindow: Bool = false
     @Published public var isInCall: Bool = false {
         didSet {
+            if isInCall {
+                if !Self.isTestingEnvironment {
+                    startPeriodicCallTimer()
+                }
+            } else {
+                stopPeriodicCallTimer()
+            }
             updateActiveOrDetectedState()
         }
     }
@@ -388,7 +395,6 @@ public final class MeetingFlightControllerModel: ObservableObject {
         setupEngineObservers()
         
         if !Self.isTestingEnvironment {
-            startPeriodicCallTimer()
             startPeriodicAppScanning()
         }
     }
@@ -406,7 +412,12 @@ public final class MeetingFlightControllerModel: ObservableObject {
                 guard let self = self else { return }
                 if self.isInCall != inCall {
                     self.isInCall = inCall
-                    if !inCall {
+                    if inCall {
+                        if !Self.isTestingEnvironment {
+                            self.startPeriodicCallTimer()
+                        }
+                    } else {
+                        self.stopPeriodicCallTimer()
                         self.callStartedAt = nil
                         self.activeCallDuration = 0
                         self.formattedCallDuration = "00:00"
@@ -485,9 +496,14 @@ public final class MeetingFlightControllerModel: ObservableObject {
         return false
     }
     
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     public func extractMeetingURL(from text: String) -> URL? {
-        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
-        let matches = detector?.matches(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count))
+        guard !text.isEmpty,
+              text.contains("://") || text.contains("zoom.us") || text.contains("meet.google.com") || text.contains("teams.microsoft.com") || text.contains("webex.com") else {
+            return nil
+        }
+        let matches = Self.linkDetector?.matches(in: text, options: [], range: NSRange(location: 0, length: text.utf16.count))
         
         for match in matches ?? [] {
             if let url = match.url {
@@ -568,6 +584,9 @@ public final class MeetingFlightControllerModel: ObservableObject {
         self.activeCallDuration = 0
         self.formattedCallDuration = "00:00"
         self.isPreMeetingWindow = false
+        if !Self.isTestingEnvironment {
+            startPeriodicCallTimer()
+        }
         updateActiveOrDetectedState()
     }
     
@@ -632,6 +651,7 @@ public final class MeetingFlightControllerModel: ObservableObject {
     
     /// Ends the active call and disconnects Google Meet or Zoom (wired into browser, native app, or in-app stage)
     public func endCall() {
+        stopPeriodicCallTimer()
         self.isInCall = false
         self.isMeetingDetected = false
         self.detectedMeetingInfo = nil
@@ -910,16 +930,24 @@ public final class MeetingFlightControllerModel: ObservableObject {
     
     // MARK: - Timers
     
+    internal var isCallTimerRunningForTesting: Bool { timerCancellable != nil }
+
     private func startPeriodicCallTimer() {
-        timerCancellable = Timer.publish(every: 1.0, on: .main, in: .common)
+        guard timerCancellable == nil else { return }
+        timerCancellable = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.tickCallTimer()
             }
     }
+
+    private func stopPeriodicCallTimer() {
+        timerCancellable?.cancel()
+        timerCancellable = nil
+    }
     
     private func startPeriodicAppScanning() {
-        scanCancellable = Timer.publish(every: 3.0, on: .main, in: .common)
+        scanCancellable = Timer.publish(every: 10.0, tolerance: 3.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.checkRunningMeetingApps()

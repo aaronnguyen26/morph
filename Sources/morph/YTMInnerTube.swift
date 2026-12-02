@@ -389,6 +389,42 @@ public enum YTMParser {
         return page
     }
     
+    // MARK: Up Next Queue (/youtubei/v1/next)
+    public static func parseUpNextQueue(_ doc: [String: Any]) -> [YTMPlaylistItem] {
+        let renderers = collect(doc, key: "playlistPanelVideoRenderer")
+        var out: [YTMPlaylistItem] = []
+        for (idx, item) in renderers.enumerated() {
+            let navVid = dict(dict(item["navigationEndpoint"])?["watchEndpoint"])?["videoId"] as? String
+            let vid = (item["videoId"] as? String) ?? navVid ?? videoId(of: item)
+            let title = text(item["title"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !title.isEmpty else { continue }
+            
+            var artist = ""
+            let byline = text(item["longBylineText"] ?? item["shortBylineText"])
+            for seg in segments(byline) {
+                if isDuration(seg) || isPlayCount(seg) || typeWords.contains(seg.lowercased()) { continue }
+                artist = seg
+                break
+            }
+            let duration = text(item["lengthText"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let thumb = thumbnail(item["thumbnail"]) ?? thumbnail(item["thumbnails"])
+            let setId = item["playlistSetVideoId"] as? String
+            let isSelected = (item["selected"] as? Bool) ?? false
+            let effectiveId = setId ?? (vid.map { "\($0)#\(idx)" } ?? "\(idx)_\(abs(title.hashValue))")
+            
+            out.append(YTMPlaylistItem(
+                id: effectiveId,
+                title: title,
+                artist: artist,
+                duration: duration,
+                isPlaying: isSelected,
+                videoId: vid,
+                thumbnailURL: thumb
+            ))
+        }
+        return YTMPlaylistItem.deduplicate(out)
+    }
+    
     // MARK: Library playlists
     public static func parseLibraryPlaylists(_ doc: [String: Any]) -> (playlists: [YTMPlaylist], continuation: String?) {
         var out: [YTMPlaylist] = []

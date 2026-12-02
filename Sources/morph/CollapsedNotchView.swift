@@ -243,7 +243,8 @@ private struct SingleFeatureRightEar: View {
                     GlassIslandEqualizerView(
                         isPlaying: model.isGlassMusicPlaying,
                         height: 12,
-                        barColor: Color(hex: model.featureTintColorHex(.music))
+                        barColor: Color(hex: model.featureTintColorHex(.music)),
+                        animateContinuously: false
                     )
                     Button(action: {
                         MorphHaptics.generic()
@@ -374,7 +375,8 @@ private struct CompactFeaturePillContent: View {
                     GlassIslandEqualizerView(
                         isPlaying: model.isGlassMusicPlaying,
                         height: 11,
-                        barColor: Color(hex: model.featureTintColorHex(.music))
+                        barColor: Color(hex: model.featureTintColorHex(.music)),
+                        animateContinuously: false
                     )
                 }
             case .calendar:
@@ -563,6 +565,7 @@ private struct IdleMusicArtwork: View {
                         fallback
                     }
                 }
+                .id(artUrl)
                 .frame(width: size, height: size)
                 .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
             } else {

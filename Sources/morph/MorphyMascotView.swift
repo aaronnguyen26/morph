@@ -521,7 +521,7 @@ public struct MorphyMascotView: View {
     private func startBlinkTimer() {
         blinkTimer?.invalidate()
         let interval = (style == .spotlightPill) ? 2.8 : 4.2
-        blinkTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { _ in
             Task { @MainActor in
                 withAnimation(.easeInOut(duration: 0.10)) {
                     isBlinking = true
@@ -533,6 +533,8 @@ public struct MorphyMascotView: View {
                 }
             }
         }
+        timer.tolerance = 0.5
+        blinkTimer = timer
     }
     
     private func triggerTapBounce() {

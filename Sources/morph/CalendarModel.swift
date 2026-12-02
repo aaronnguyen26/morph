@@ -355,15 +355,16 @@ public final class CalendarModel: ObservableObject {
     
     private func startAlertWatcher() {
         // Watch for events starting within the next 15 minutes and trigger notch notification
-        alertTimer = Timer.publish(every: 10, on: .main, in: .common)
+        alertTimer = Timer.publish(every: 30, tolerance: 10, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
-                self?.evaluateUpcomingAlerts()
+                guard let self = self, !self.events.isEmpty else { return }
+                self.evaluateUpcomingAlerts()
             }
 
-        // Periodically poll Google Calendar REST API so browser edits reflect in Morph
+        // Periodically poll Google Calendar REST API so browser edits reflect in Morph (3 min coalesced)
         guard !Self.isTestingEnvironment else { return }
-        liveSyncTimer = Timer.publish(every: 15, on: .main, in: .common)
+        liveSyncTimer = Timer.publish(every: 180, tolerance: 30, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self = self else { return }

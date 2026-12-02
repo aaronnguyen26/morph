@@ -808,7 +808,7 @@ public struct MorphIslandView: View {
                 MorphHaptics.generic()
                 model.media.togglePlayPause()
             }) {
-                Image(systemName: model.media.isPlaying ? "pause.fill" : "play.fill")
+                Image(systemName: model.media.isEffectivelyPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundColor(.white)
                     .frame(width: 22, height: 22)
@@ -816,8 +816,8 @@ public struct MorphIslandView: View {
             }
             .buttonStyle(.plain)
             .contentShape(Rectangle())
-            .help(model.media.isPlaying ? "Pause Music (F8, Space, K, ⌘⏎)" : "Play Music (F8, Space, K, ⌘⏎)")
-            .accessibilityLabel(model.media.isPlaying ? "Pause Music" : "Play Music")
+            .help(model.media.isEffectivelyPlaying ? "Pause Music (F8, Space, K, ⌘⏎)" : "Play Music (F8, Space, K, ⌘⏎)")
+            .accessibilityLabel(model.media.isEffectivelyPlaying ? "Pause Music" : "Play Music")
             
             Button(action: {
                 MorphHaptics.generic()
@@ -1990,7 +1990,7 @@ public struct MorphIslandView: View {
                     MorphHaptics.generic()
                     model.media.togglePlayPause()
                 }) {
-                    Image(systemName: model.media.isPlaying ? "pause.fill" : "play.fill")
+                    Image(systemName: model.media.isEffectivelyPlaying ? "pause.fill" : "play.fill")
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundColor(.white)
                         .frame(width: 26, height: 22)
@@ -2000,7 +2000,7 @@ public struct MorphIslandView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(model.media.isPlaying ? "Pause" : "Play")
+                .help(model.media.isEffectivelyPlaying ? "Pause" : "Play")
 
                 Button(action: {
                     MorphHaptics.generic()
@@ -10310,6 +10310,7 @@ struct GlassIslandEqualizerView: View {
     let isPlaying: Bool
     var height: CGFloat = 16
     var barColor: Color = Color(hex: "#ff7ab8")
+    var animateContinuously: Bool = true
     
     @State private var animate = false
     
@@ -10323,14 +10324,14 @@ struct GlassIslandEqualizerView: View {
         }
         .frame(height: height, alignment: .bottom)
         .onAppear {
-            if isPlaying {
+            if isPlaying && animateContinuously && !ProcessInfo.processInfo.isLowPowerModeEnabled {
                 withAnimation(Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
                     animate = true
                 }
             }
         }
         .onChange(of: isPlaying) { _, playing in
-            if playing {
+            if playing && animateContinuously && !ProcessInfo.processInfo.isLowPowerModeEnabled {
                 withAnimation(Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
                     animate = true
                 }

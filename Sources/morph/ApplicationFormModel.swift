@@ -4370,7 +4370,7 @@ public final class FormInputAutoTracker: @unchecked Sendable {
         }
         
         if axSyncTimer == nil {
-            axSyncTimer = Timer.publish(every: 0.1, on: .main, in: .common)
+            axSyncTimer = Timer.publish(every: 0.15, tolerance: 0.05, on: .main, in: .common)
                 .autoconnect()
                 .sink { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -4382,7 +4382,7 @@ public final class FormInputAutoTracker: @unchecked Sendable {
         }
         
         if fullScanTimer == nil {
-            fullScanTimer = Timer.publish(every: 0.25, on: .main, in: .common)
+            fullScanTimer = Timer.publish(every: 0.5, tolerance: 0.15, on: .main, in: .common)
                 .autoconnect()
                 .sink { [weak self] _ in
                     Task { @MainActor [weak self] in
@@ -10018,12 +10018,17 @@ public final class ApplicationFormModel: ObservableObject {
             }
         }
         
-        // 4. Periodic 0.6s backup monitor (off-main-actor) complementing event-driven AXObserver
-        pollTimer = Timer.publish(every: 0.6, on: .main, in: .common)
+        // 4. Periodic 3.0s coalesced backup monitor (off-main-actor) complementing event-driven AXObserver.
+        // Skips background detection completely when no browser is frontmost and no form is currently detected.
+        pollTimer = Timer.publish(every: 3.0, tolerance: 1.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
-                self?.refreshBrowserAXObserverIfNeeded()
-                self?.scheduleBackgroundActiveApplicationCheck()
+                guard let self = self, self.isFormFeatureEnabled else { return }
+                self.refreshBrowserAXObserverIfNeeded()
+                let frontIsBrowser = NSWorkspace.shared.frontmostApplication.map { DefaultApplicationFormDetector.isBrowserApplication($0) } ?? false
+                if frontIsBrowser || self.isFormDetected {
+                    self.scheduleBackgroundActiveApplicationCheck()
+                }
             }
         
         refreshBrowserAXObserverIfNeeded()
@@ -10066,8 +10071,9 @@ public final class ApplicationFormModel: ObservableObject {
     private func handleBrowserAXEvent() {
         guard isFormFeatureEnabled, !MorphEnvironment.isTestingEnvironment else { return }
         axObserverDebounceTask?.cancel()
+        let debounceNs: UInt64 = isFormDetected ? 120_000_000 : 250_000_000
         axObserverDebounceTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 25_000_000)
+            try? await Task.sleep(nanoseconds: debounceNs)
             guard !Task.isCancelled else { return }
             self?.scheduleBackgroundActiveApplicationCheck()
         }

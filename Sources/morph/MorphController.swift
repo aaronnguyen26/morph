@@ -25,6 +25,8 @@ public final class MorphController: NSObject {
     private var lastClickTimestamp: TimeInterval = 0
     private var lastUnderlyingKeyTimestamp: TimeInterval = 0
     private var lastUnderlyingScrollTimestamp: TimeInterval = 0
+    private var lastGlobalMouseCheckTimestamp: TimeInterval = 0
+    private var lastDragMonitorTimestamp: TimeInterval = 0
     public private(set) var lastUnderlyingInteractionTimestamp: TimeInterval = 0
     public private(set) var isExplicitlyDismissed: Bool = false
     public private(set) var lastDismissalTimestamp: TimeInterval = 0
@@ -36,6 +38,7 @@ public final class MorphController: NSObject {
     private var scrollMonitor: Any?
     private var appSwitchObserver: NSObjectProtocol?
     private var mousePollTimer: Timer?
+    internal var isMousePollTimerActiveForTesting: Bool { mousePollTimer != nil }
     
     public init(model: NotchModel? = nil) {
         if let model = model {
@@ -414,45 +417,60 @@ public final class MorphController: NSObject {
         }
     }
     
-    private func setupMouseMonitors() {
-        guard !MorphEnvironment.isTestingEnvironment else { return }
-        
-        // 1. Adaptive 50ms active mouse location poller.
-        // Direct main thread read from macOS WindowServer via RunLoop.common.
-        // Skips execution when Morph is resting and cursor is in the lower workspace.
-        let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+    private func startMousePollTimerIfNeeded() {
+        guard !MorphEnvironment.isTestingEnvironment, mousePollTimer == nil else { return }
+        let timer = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             MainActor.assumeIsolated {
                 let mouseLoc = NSEvent.mouseLocation
-                // Adaptive polling: if Morph is collapsed and mouse is far below the notch, skip polling
-                if !self.model.isExpanded && !self.model.isSpotlightBarActive && !self.model.isTimerPopupActive &&
-                   (self.model.glassIslandState == .idle || !self.model.isGlassIslandEnabled) &&
-                   !self.model.dropShelf.isDraggingOverNotch && !self.isFileDragActive() {
+                let isIdleCollapsed = !self.model.isExpanded && !self.model.isHovered &&
+                    !self.model.isSpotlightBarActive && !self.model.isTimerPopupActive &&
+                    (self.model.glassIslandState == .idle || !self.model.isGlassIslandEnabled) &&
+                    !self.model.dropShelf.isDraggingOverNotch
+                if isIdleCollapsed && !self.isFileDragActive() {
                     let screen = self.targetScreen()
                     if mouseLoc.y < (screen.frame.maxY - 120) {
+                        self.stopMousePollTimer()
                         return
                     }
                 }
                 self.checkMousePosition(mouseLoc)
             }
         }
+        timer.tolerance = 0.025
         RunLoop.main.add(timer, forMode: .common)
         self.mousePollTimer = timer
+    }
+
+    private func stopMousePollTimer() {
+        mousePollTimer?.invalidate()
+        mousePollTimer = nil
+    }
+
+    private func setupMouseMonitors() {
+        guard !MorphEnvironment.isTestingEnvironment else { return }
         
-        // 2. Global event monitor for mouse moves and drags
+        // 1. Global event monitor for mouse moves and drags (throttled to ~28Hz to avoid 120Hz trackpad dispatch storms).
+        // When the cursor enters the notch zone or Morph becomes active, an on-demand 10Hz poll timer handles exit/drag edge cases
+        // and automatically shuts off when Morph returns to resting state.
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] _ in
             guard let self = self else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - self.lastGlobalMouseCheckTimestamp >= 0.035 else { return }
+            self.lastGlobalMouseCheckTimestamp = now
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 let mouseLoc = NSEvent.mouseLocation
-                if !self.model.isExpanded && !self.model.isSpotlightBarActive && !self.model.isTimerPopupActive &&
+                if !self.model.isExpanded && !self.model.isHovered && !self.model.isSpotlightBarActive && !self.model.isTimerPopupActive &&
                    (self.model.glassIslandState == .idle || !self.model.isGlassIslandEnabled) &&
                    !self.model.dropShelf.isDraggingOverNotch && !self.isFileDragActive() {
                     let screen = self.targetScreen()
                     if mouseLoc.y < (screen.frame.maxY - 120) {
+                        self.stopMousePollTimer()
                         return
                     }
                 }
+                self.startMousePollTimerIfNeeded()
                 self.checkMousePosition(mouseLoc)
             }
         }
@@ -471,11 +489,20 @@ public final class MorphController: NSObject {
             .leftMouseDragged, .rightMouseDragged, .otherMouseDragged
         ]) { [weak self] event in
             guard let self = self else { return }
+            let isDrag = (event.type == .leftMouseDragged || event.type == .rightMouseDragged || event.type == .otherMouseDragged)
+            if isDrag {
+                let now = ProcessInfo.processInfo.systemUptime
+                guard now - self.lastDragMonitorTimestamp >= 0.05 else { return }
+                self.lastDragMonitorTimestamp = now
+            }
             let mouseLoc = NSEvent.mouseLocation
+            let screen = self.targetScreen()
+            let nearTopZone = mouseLoc.y >= (screen.frame.maxY - 140)
             
-            if event.type == .leftMouseDragged && self.isFileDragActive() {
+            if event.type == .leftMouseDragged && nearTopZone && self.isFileDragActive() {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
+                    self.startMousePollTimerIfNeeded()
                     self.panel?.ignoresMouseEvents = false
                     if self.isMouseInsideMorphUI(mouseLoc) {
                         if !self.model.dropShelf.isDraggingOverNotch {
@@ -485,17 +512,23 @@ public final class MorphController: NSObject {
                         }
                     }
                 }
-            } else if self.isMouseInsideMorphUI(mouseLoc) {
+            } else if nearTopZone && self.isMouseInsideMorphUI(mouseLoc) {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self else { return }
                     if self.isExplicitlyDismissed { return }
+                    self.startMousePollTimerIfNeeded()
                     self.panel?.ignoresMouseEvents = false
                     if self.model.islandState == .resting {
                         self.handleMouseEnter()
                     }
                 }
-            } else {
+            } else if !isDrag {
                 self.registerUnderlyingAppInteraction()
+            } else {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastUnderlyingInteractionTimestamp >= 0.15 {
+                    self.registerUnderlyingAppInteraction()
+                }
             }
         }
         

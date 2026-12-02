@@ -144,4 +144,43 @@ final class BackgroundEfficiencyAndZeroLagTests: XCTestCase {
         notch.resetGlassTimer()
         XCTAssertFalse(notch.isGlassTimerRunning, "Timer must stay cleaned up when reset")
     }
+
+    // MARK: - 6. Glass Timer Sets Coalescing Tolerance
+    func testGlassTimerHasCoalescingTolerance() {
+        let notch = NotchModel()
+        notch.startGlassTimer()
+        XCTAssertGreaterThanOrEqual(notch.glassTimerTimer?.tolerance ?? 0, 0.1, "Timers should set tolerance for macOS wakeup coalescing")
+        notch.resetGlassTimer()
+    }
+
+    // MARK: - 7. Playback Ticker Only Runs When Playing
+    func testPlaybackTickerOnlyRunsWhenPlaying() {
+        let media = MediaControllerModel()
+        media.isPlaying = false
+        media.syncPlaybackTicker()
+        XCTAssertFalse(media.isPlaybackTickerRunningForTesting, "Playback ticker must not run when idle/paused")
+    }
+
+    // MARK: - 8. GoogleCalendarEngine Lazy Initialization
+    func testGoogleCalendarEngineLazyLoadsWithoutHiddenWindowOnInit() {
+        let engine = GoogleCalendarEngine()
+        XCTAssertNil(engine.webView.url, "GoogleCalendarEngine must not eagerly load calendar.google.com on init")
+        XCTAssertFalse(engine.isCalendarWindowVisible, "Calendar window must not be visible on init")
+    }
+
+    // MARK: - 9. YouTubeMusicEngine Lazy Initialization
+    func testYouTubeMusicEngineDoesNotEagerlyLoadHomeOnInit() {
+        let engine = YouTubeMusicEngine()
+        XCTAssertNil(engine.webView.url, "YouTubeMusicEngine must not eagerly load music.youtube.com on init")
+    }
+
+    // MARK: - 10. MeetingFlightControllerModel Call Timer & URL Extraction
+    func testMeetingControllerCallTimerOnlyRunsDuringActiveCall() {
+        let controller = MeetingFlightControllerModel()
+        XCTAssertFalse(controller.isCallTimerRunningForTesting, "Call timer must not run when not in a call")
+        XCTAssertNil(controller.extractMeetingURL(from: ""), "Empty text should fast-exit without URL")
+        XCTAssertNil(controller.extractMeetingURL(from: "Weekly team sync in Room B"), "Plain text without URL should fast-exit")
+        let meetURL = controller.extractMeetingURL(from: "Join at https://meet.google.com/abc-defg-hij")
+        XCTAssertEqual(meetURL?.absoluteString, "https://meet.google.com/abc-defg-hij")
+    }
 }

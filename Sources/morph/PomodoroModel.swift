@@ -134,7 +134,7 @@ public final class PomodoroModel: ObservableObject {
         isCompleted = false
         MorphHaptics.levelChange()
         
-        timerCancellable = Timer.publish(every: 1.0, on: .main, in: .common)
+        timerCancellable = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in

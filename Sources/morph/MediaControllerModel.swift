@@ -161,6 +161,8 @@ public final class MediaControllerModel: ObservableObject {
     private var stalePreviousTitle: String = ""
     private var lastTrackEndedTime: Date? = nil
     private var playResumeLockoutUntil: Date? = nil
+    private var curatedQueueVideoId: String? = nil
+    private var upNextCurationTask: Task<Void, Never>? = nil
     
     // Offline status & Downloads management
     public let networkMonitor: NetworkMonitor
@@ -295,10 +297,17 @@ public final class MediaControllerModel: ObservableObject {
                 self?.syncVisualizerTimer()
             }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest($isPlaying, $userIntentionallyPaused)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncPlaybackTicker()
+            }
+            .store(in: &cancellables)
             
         if !isTestingEnvironment {
             startVisualizer()
-            startPlaybackTicker()
+            syncPlaybackTicker()
             startBrowserPolling()
             systemAudio.startMonitoring()
             if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
@@ -310,8 +319,23 @@ public final class MediaControllerModel: ObservableObject {
         }
     }
     
+    internal var isPlaybackTickerRunningForTesting: Bool { playbackTicker != nil }
+
+    public func syncPlaybackTicker() {
+        let shouldRun = !isTestingEnvironment && (isPlaying || isEffectivelyPlaying) && !userIntentionallyPaused
+        if shouldRun {
+            if playbackTicker == nil {
+                startPlaybackTicker()
+            }
+        } else {
+            playbackTicker?.cancel()
+            playbackTicker = nil
+        }
+    }
+
     private func startPlaybackTicker() {
-        playbackTicker = Timer.publish(every: 1.0, on: .main, in: .common)
+        guard playbackTicker == nil else { return }
+        playbackTicker = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -554,8 +578,16 @@ public final class MediaControllerModel: ObservableObject {
                     
                     var queueChanged = false
                     if !self.isQueueCleared {
-                        if data.queue.isEmpty && !self.playlist.isEmpty && self.activePlaybackPlaylist != nil {
-                            // Keep playlist-seeded queue intact when WebKit DOM queue is empty
+                        let isStaleDOMQueueForCuratedTrack: Bool = {
+                            guard let curatedVid = self.curatedQueueVideoId, !self.playlist.isEmpty else { return false }
+                            if data.queue.isEmpty { return true }
+                            if self.playlist.count > 1 && data.queue.count <= 1 { return true }
+                            return !data.queue.contains(where: { $0.videoId == curatedVid && $0.id != "current_live_track" })
+                        }()
+                        if isStaleDOMQueueForCuratedTrack {
+                            // Keep curated Up Next queue intact when WebKit DOM still holds the previous song's queue
+                        } else if data.queue.isEmpty && !self.playlist.isEmpty && (self.activePlaybackPlaylist != nil || !self.manualUpNextItems.isEmpty || wasInTransitionLockout) {
+                            // Keep playlist/queue intact when WebKit DOM queue is temporarily empty
                         } else if newFingerprint != self.lastProcessedQueueFingerprint {
                             queueChanged = true
                             self.lastProcessedQueueFingerprint = newFingerprint
@@ -806,12 +838,10 @@ public final class MediaControllerModel: ObservableObject {
             }
             .store(in: &cancellables)
             
-        // Observe direct WebKit track completion to drive continuous sequential playlist playback
+        // Observe direct WebKit track completion synchronously on MainActor to drive continuous sequential playback without UI flicker
         engine.trackEndedPublisher
             .sink { [weak self] in
-                Task { @MainActor [weak self] in
-                    self?.handleTrackEnded()
-                }
+                self?.handleTrackEnded()
             }
             .store(in: &cancellables)
     }
@@ -928,8 +958,14 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func formatTime(_ time: TimeInterval) -> String {
-        let mins = Int(time) / 60
-        let secs = Int(time) % 60
+        guard time.isFinite else { return "0:00" }
+        let total = max(0, Int(time))
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
         return String(format: "%d:%02d", mins, secs)
     }
     
@@ -1041,16 +1077,20 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func handleTrackEnded(force: Bool = false) {
-        guard (!isTestingEnvironment && !isTestingSimulation) || force else { return }
+        guard (!isTestingEnvironment || isTestingSimulation) || force else { return }
         
         // Never treat an ad fast-forward end as song completion
         if !force && (isAdPlaying || engine.trackData.isAdPlaying) {
             return
         }
         
-        // Exact Track Guarantee: If a new song was just started, ignore any stale ended event from the previous song!
+        // Exact Track Guarantee: If a new song was just started, only ignore a stale ended event from the previous song!
         if !force, let lockout = trackTransitionLockoutUntil, Date() < lockout {
-            return
+            let incomingEndedTitle = engine.lastEndedTrackTitle.isEmpty ? engine.trackData.title : engine.lastEndedTrackTitle
+            let incomingNorm = Self.normalizeTitle(incomingEndedTitle)
+            if !stalePreviousTitle.isEmpty && (incomingNorm == stalePreviousTitle || incomingNorm.isEmpty) {
+                return
+            }
         }
         
         // Debounce track ended triggers to prevent double advance
@@ -1130,21 +1170,45 @@ public final class MediaControllerModel: ObservableObject {
         lastEngineTimeSample = (time: 0.0, date: Date())
         engine.trackData.currentTime = 0.0
         
+        // 0. Always honor explicit "Play Next" queued items before advancing any playlist or queue
+        if var nextManual = manualUpNextItems.first {
+            let preservePlaylist = (activePlaybackPlaylist != nil)
+            isNavigatingHistory = true
+            recordCurrentTrackInHistoryIfNeeded(beforeSwitchingTo: nextManual.title)
+            manualUpNextItems.removeAll {
+                $0.id == nextManual.id || (nextManual.videoId?.isEmpty == false && $0.videoId == nextManual.videoId)
+            }
+            if nextManual.videoId?.isEmpty != false {
+                let normManual = Self.normalizeTitle(nextManual.title)
+                if let matchVid = (playlist.first(where: { Self.normalizeTitle($0.title) == normManual && $0.videoId?.isEmpty == false })?.videoId
+                    ?? activePlaybackPlaylist?.tracks.first(where: { Self.normalizeTitle($0.title) == normManual && $0.videoId?.isEmpty == false })?.videoId) {
+                    nextManual.videoId = matchVid
+                }
+            }
+            if let vid = nextManual.videoId, !vid.isEmpty {
+                markPlaying(nextManual)
+                startExactTrack(nextManual, listId: nil, preserveActivePlaylist: preservePlaylist, curateUpNext: false)
+            } else {
+                playQueueTrack(nextManual)
+            }
+            isNavigatingHistory = false
+            return
+        }
+        
         // 1. If playing inside an active playlist (preferring activePlaybackPlaylist so browsing another playlist never hijacks playback), advance through it.
         // Only fall back to selectedPlaylist when no live queue is populated and the user is not viewing the Queue section.
         let playbackContainer: YTMPlaylist? = {
             if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
                 return active
             }
-            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, playlist.isEmpty {
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, (playlist.isEmpty || activeTrackId(in: playlist) == nil) {
                 return sel
             }
             return nil
         }()
         if let sel = playbackContainer {
-            let activeId = activeTrackId(in: sel.tracks)
             let count = sel.tracks.count
-            if let currentIdx = sel.tracks.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
+            if let currentIdx = resolvedCurrentIndex(in: sel.tracks) {
                 isNavigatingHistory = true
                 playbackHistory.append(sel.tracks[currentIdx])
                 
@@ -1186,9 +1250,8 @@ public final class MediaControllerModel: ObservableObject {
         
         // 2. Queue playback: if user has a populated queue, advance sequentially or randomly
         if !playlist.isEmpty {
-            let activeId = activeTrackId(in: playlist)
             let count = playlist.count
-            if let currentIdx = playlist.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
+            if let currentIdx = resolvedCurrentIndex(in: playlist) {
                 isNavigatingHistory = true
                 playbackHistory.append(playlist[currentIdx])
                 
@@ -1220,14 +1283,14 @@ public final class MediaControllerModel: ObservableObject {
                     advanceToQueueItem(firstItem, index: 0)
                     isNavigatingHistory = false
                     return
-                } else if count > 1 || activePlaybackPlaylist != nil || isQueueCleared {
+                } else if activePlaybackPlaylist != nil || isQueueCleared {
                     isNavigatingHistory = false
                     stop()
                     return
                 } else {
                     isNavigatingHistory = false
                 }
-            } else if !isDirectEngineActive && !isDirectEngineConnected {
+            } else {
                 let firstItem = playlist[0]
                 isNavigatingHistory = true
                 advanceToQueueItem(firstItem, index: 0)
@@ -1262,7 +1325,7 @@ public final class MediaControllerModel: ObservableObject {
             }
             if let vid = item.videoId, !vid.isEmpty {
                 markPlaying(item)
-                startExactTrack(item, listId: nil)
+                startExactTrack(item, listId: nil, curateUpNext: false)
                 return
             }
         }
@@ -1273,6 +1336,52 @@ public final class MediaControllerModel: ObservableObject {
         } else {
             playQueueTrack(item)
         }
+    }
+    
+    private func popPreviousHistoryTrack() -> YTMPlaylistItem? {
+        let currentTitleNorm = Self.normalizeTitle(trackTitle)
+        let currentVid = activeTrackVideoId
+        while !playbackHistory.isEmpty {
+            let candidate = playbackHistory.removeLast()
+            let sameVid = (currentVid?.isEmpty == false && candidate.videoId == currentVid)
+            let sameTitle = (!currentTitleNorm.isEmpty && Self.normalizeTitle(candidate.title) == currentTitleNorm)
+            if !sameVid && !sameTitle {
+                return candidate
+            }
+        }
+        return nil
+    }
+    
+    @discardableResult
+    private func playPreviousFromHistory(playbackContainer: YTMPlaylist?) -> Bool {
+        guard let lastTrack = popPreviousHistoryTrack() else { return false }
+        if let sel = playbackContainer, sel.tracks.contains(where: {
+            $0.id == lastTrack.id ||
+            (lastTrack.videoId?.isEmpty == false && $0.videoId == lastTrack.videoId) ||
+            Self.normalizeTitle($0.title) == Self.normalizeTitle(lastTrack.title)
+        }) {
+            isNavigatingHistory = true
+            playSongInContainer(lastTrack, container: sel)
+            isNavigatingHistory = false
+            return true
+        }
+        if let qIdxMatch = playlist.firstIndex(where: {
+            $0.id == lastTrack.id ||
+            (lastTrack.videoId?.isEmpty == false && $0.videoId == lastTrack.videoId) ||
+            Self.normalizeTitle($0.title) == Self.normalizeTitle(lastTrack.title)
+        }) {
+            isNavigatingHistory = true
+            advanceToQueueItem(playlist[qIdxMatch], index: qIdxMatch)
+            isNavigatingHistory = false
+            return true
+        }
+        if let vid = lastTrack.videoId, !vid.isEmpty {
+            isNavigatingHistory = true
+            startExactTrack(lastTrack, listId: nil, preserveActivePlaylist: activePlaybackPlaylist != nil)
+            isNavigatingHistory = false
+            return true
+        }
+        return false
     }
     
     public func previousTrack() {
@@ -1290,40 +1399,20 @@ public final class MediaControllerModel: ObservableObject {
             if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
                 return active
             }
-            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, playlist.isEmpty {
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, (playlist.isEmpty || activeTrackId(in: playlist) == nil) {
                 return sel
             }
             return nil
         }()
         
         // If shuffle is active and history exists, go back to previously played track
-        if isShuffle && !playbackHistory.isEmpty {
-            let lastTrack = playbackHistory.removeLast()
-            if let sel = playbackContainer, sel.tracks.contains(where: {
-                $0.id == lastTrack.id ||
-                (lastTrack.videoId?.isEmpty == false && $0.videoId == lastTrack.videoId) ||
-                Self.normalizeTitle($0.title) == Self.normalizeTitle(lastTrack.title)
-            }) {
-                isNavigatingHistory = true
-                playSongInContainer(lastTrack, container: sel)
-                isNavigatingHistory = false
-                return
-            } else if let qIdxMatch = playlist.firstIndex(where: {
-                $0.id == lastTrack.id ||
-                (lastTrack.videoId?.isEmpty == false && $0.videoId == lastTrack.videoId) ||
-                Self.normalizeTitle($0.title) == Self.normalizeTitle(lastTrack.title)
-            }) {
-                isNavigatingHistory = true
-                advanceToQueueItem(playlist[qIdxMatch], index: qIdxMatch)
-                isNavigatingHistory = false
-                return
-            }
+        if isShuffle && playPreviousFromHistory(playbackContainer: playbackContainer) {
+            return
         }
         
         // Continuous Playback / Direct Queue Backward Advance (excluding pl_queue so Queue view falls through to playlist):
         if let sel = playbackContainer {
-            let activeId = activeTrackId(in: sel.tracks)
-            if let currentIdx = sel.tracks.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
+            if let currentIdx = resolvedCurrentIndex(in: sel.tracks) {
                 let prevIdx = currentIdx - 1
                 if prevIdx >= 0 {
                     let prevItem = sel.tracks[prevIdx]
@@ -1337,6 +1426,8 @@ public final class MediaControllerModel: ObservableObject {
                     playSongInContainer(lastItem, container: sel)
                     isNavigatingHistory = false
                     return
+                } else if playPreviousFromHistory(playbackContainer: playbackContainer) {
+                    return
                 } else {
                     seek(toSeconds: 0.0)
                     return
@@ -1345,8 +1436,7 @@ public final class MediaControllerModel: ObservableObject {
         }
         
         if !playlist.isEmpty {
-            let activeId = activeTrackId(in: playlist)
-            if let currentIdx = playlist.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
+            if let currentIdx = resolvedCurrentIndex(in: playlist) {
                 let prevIdx = currentIdx - 1
                 if prevIdx >= 0 {
                     let prevItem = playlist[prevIdx]
@@ -1361,11 +1451,17 @@ public final class MediaControllerModel: ObservableObject {
                     advanceToQueueItem(lastItem, index: lastIdx)
                     isNavigatingHistory = false
                     return
+                } else if playPreviousFromHistory(playbackContainer: playbackContainer) {
+                    return
                 } else {
                     seek(toSeconds: 0.0)
                     return
                 }
             }
+        }
+
+        if playPreviousFromHistory(playbackContainer: playbackContainer) {
+            return
         }
 
         if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
@@ -1621,6 +1717,7 @@ public final class MediaControllerModel: ObservableObject {
         // If the playlist explicitly contains an actively playing track and our current media
         // player track is not matching any track in this playlist, adopt this active track's info.
         if let existingActive = p.tracks.first(where: { $0.isPlaying }), activeTrackId(in: p.tracks) == nil {
+            pendingTargetTrack = nil
             trackTitle = existingActive.title
             if !existingActive.artist.isEmpty {
                 artistName = existingActive.artist
@@ -1772,7 +1869,7 @@ public final class MediaControllerModel: ObservableObject {
     /// 2. Stale WebKit updates from previous tracks are ignored.
     /// 3. In-flight ended events from previous tracks cannot skip to another track.
     /// 4. Radio automix queues (RDAMVM) are NEVER used to hijack direct playback.
-    public func startExactTrack(_ track: YTMPlaylistItem, listId: String? = nil, preserveActivePlaylist: Bool = false) {
+    public func startExactTrack(_ track: YTMPlaylistItem, listId: String? = nil, preserveActivePlaylist: Bool = false, curateUpNext: Bool = true) {
         recordCurrentTrackInHistoryIfNeeded(beforeSwitchingTo: track.title)
         isQueueCleared = false
         suppressedQueueFingerprint = nil
@@ -1780,9 +1877,10 @@ public final class MediaControllerModel: ObservableObject {
             activePlaybackPlaylist = nil
         }
         
-        if !trackTitle.isEmpty && trackTitle != "YouTube Music" && Self.normalizeTitle(trackTitle) != Self.normalizeTitle(track.title) {
-            stalePreviousTitle = Self.normalizeTitle(trackTitle)
-            trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
+        let previousTitle = trackTitle
+        if !previousTitle.isEmpty && previousTitle != "YouTube Music" && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(track.title) {
+            stalePreviousTitle = Self.normalizeTitle(previousTitle)
+            trackTransitionLockoutUntil = Date().addingTimeInterval(4.0)
         } else {
             stalePreviousTitle = ""
             trackTransitionLockoutUntil = nil
@@ -1792,6 +1890,8 @@ public final class MediaControllerModel: ObservableObject {
         artistName = track.artist.isEmpty ? "YouTube Music" : track.artist
         if let thumb = track.thumbnailURL, !thumb.isEmpty {
             albumArtURL = thumb
+        } else if !previousTitle.isEmpty && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(track.title) {
+            albumArtURL = nil
         }
         currentTime = 0
         activeSeekTarget = nil
@@ -1800,7 +1900,7 @@ public final class MediaControllerModel: ObservableObject {
         duration = track.durationSeconds > 0 ? Double(track.durationSeconds) : 180.0
         isPlaying = true
         userIntentionallyPaused = false
-        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
+        playResumeLockoutUntil = Date().addingTimeInterval(6.0)
         
         pendingTargetTrack = TargetTrack(
             title: track.title,
@@ -1835,6 +1935,72 @@ public final class MediaControllerModel: ObservableObject {
             }
         }
         syncPlayingTrackWithPlaylists()
+        
+        let shouldCurateUpNext = curateUpNext && !preserveActivePlaylist && (listId == nil || listId?.hasPrefix("RDAMVM") == true)
+        if shouldCurateUpNext, let vid = track.videoId, !vid.isEmpty {
+            curateUpNextQueue(for: track, videoId: vid, listId: listId)
+        } else if !preserveActivePlaylist {
+            upNextCurationTask?.cancel()
+            curatedQueueVideoId = nil
+        }
+    }
+    
+    /// Replaces the stale queue immediately with `track` and fetches YouTube Music's curated "UP NEXT" queue for `videoId`.
+    private func curateUpNextQueue(for track: YTMPlaylistItem, videoId vid: String, listId: String?) {
+        upNextCurationTask?.cancel()
+        curatedQueueVideoId = vid
+        
+        var head = track
+        head.isPlaying = true
+        var initialQueue = [head]
+        if !manualUpNextItems.isEmpty {
+            initialQueue = applyingManualUpNext(manualUpNextItems, to: initialQueue, activeTitleNorm: Self.normalizeTitle(track.title), activeVideoId: vid)
+        }
+        playlist = initialQueue
+        lastProcessedQueueIds = playlist.map(\.id)
+        lastProcessedQueueFingerprint = Self.queueFingerprint(for: playlist)
+        if let sel = selectedPlaylist, sel.id == "pl_queue" {
+            var updated = sel
+            updated.tracks = playlist
+            updated.trackCount = playlist.count
+            selectedPlaylist = updated
+        }
+        
+        let eng = self.engine
+        upNextCurationTask = Task { @MainActor [weak self] in
+            let curated = await eng.fetchUpNextQueue(videoId: vid, playlistId: listId)
+            guard let self = self, !Task.isCancelled, self.curatedQueueVideoId == vid, !self.isQueueCleared else { return }
+            guard !curated.isEmpty else { return }
+            
+            let trackNorm = Self.normalizeTitle(track.title)
+            var currentHead = track
+            currentHead.isPlaying = self.isPlaying
+            
+            var tail = curated.filter { item in
+                if let ivid = item.videoId, !ivid.isEmpty, ivid == vid { return false }
+                return Self.normalizeTitle(item.title) != trackNorm
+            }.map { item -> YTMPlaylistItem in
+                var copy = item
+                copy.isPlaying = false
+                return copy
+            }
+            
+            var combined = YTMPlaylistItem.deduplicate([currentHead] + tail)
+            if !self.manualUpNextItems.isEmpty {
+                combined = self.applyingManualUpNext(self.manualUpNextItems, to: combined, activeTitleNorm: trackNorm, activeVideoId: vid)
+            }
+            self.playlist = combined
+            self.lastProcessedQueueIds = combined.map(\.id)
+            self.lastProcessedQueueFingerprint = Self.queueFingerprint(for: combined)
+            YTMUserOfflineStore.shared.recordTracks(combined)
+            if let sel = self.selectedPlaylist, sel.id == "pl_queue" {
+                var updated = sel
+                updated.tracks = combined
+                updated.trackCount = combined.count
+                self.selectedPlaylist = updated
+            }
+            tail.removeAll()
+        }
     }
     
     public func playQuickPick(_ track: YTMPlaylistItem, startRadio: Bool = false) {
@@ -1938,7 +2104,8 @@ public final class MediaControllerModel: ObservableObject {
         artistName = item.artist.isEmpty ? "YouTube Music" : item.artist
         albumArtURL = item.thumbnailURL
         currentTime = 0
-        duration = 210
+        duration = item.durationSeconds > 0 ? Double(item.durationSeconds) : 210
+        userIntentionallyPaused = false
         isPlaying = true
         playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         sourceName = "YouTube Music Offline"
@@ -1999,7 +2166,7 @@ public final class MediaControllerModel: ObservableObject {
         let previousTitle = trackTitle
         if !previousTitle.isEmpty && previousTitle != "YouTube Music" && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(item.title) {
             stalePreviousTitle = Self.normalizeTitle(previousTitle)
-            trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
+            trackTransitionLockoutUntil = Date().addingTimeInterval(4.0)
         }
         trackTitle = item.title
         if !item.artist.isEmpty {
@@ -2007,6 +2174,8 @@ public final class MediaControllerModel: ObservableObject {
         }
         if let thumb = item.thumbnailURL, !thumb.isEmpty {
             albumArtURL = thumb
+        } else if !previousTitle.isEmpty && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(item.title) {
+            albumArtURL = nil
         }
         currentTime = 0
         activeSeekTarget = nil
@@ -2018,7 +2187,7 @@ public final class MediaControllerModel: ObservableObject {
             duration = 0
         }
         isPlaying = true
-        playResumeLockoutUntil = Date().addingTimeInterval(4.5)
+        playResumeLockoutUntil = Date().addingTimeInterval(6.0)
         pendingTargetTrack = TargetTrack(
             title: item.title,
             artist: item.artist,
@@ -2106,6 +2275,14 @@ public final class MediaControllerModel: ObservableObject {
             }
         }
         return nil
+    }
+    
+    private func resolvedCurrentIndex(in tracks: [YTMPlaylistItem]) -> Int? {
+        if let activeId = activeTrackId(in: tracks),
+           let idx = tracks.firstIndex(where: { $0.id == activeId }) {
+            return idx
+        }
+        return tracks.firstIndex(where: { $0.isPlaying })
     }
     
     /// Resolves the single active track ID inside a given list of tracks.
@@ -2242,6 +2419,8 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     private func seedQueueFromPlaylist(_ pl: YTMPlaylist, activeItem: YTMPlaylistItem) {
+        upNextCurationTask?.cancel()
+        curatedQueueVideoId = nil
         let deduped = YTMPlaylistItem.deduplicate(pl.tracks)
         guard !deduped.isEmpty else { return }
         var seeded = deduped
@@ -2298,6 +2477,7 @@ public final class MediaControllerModel: ObservableObject {
         markPlaying(item)
         
         if container?.id == "pl_queue" || (container == nil && rightDeckSection == .queue) {
+            activePlaybackPlaylist = nil
             // Live queue: play by exact queue index or fallback to direct videoId
             if let idx = Int(item.id) {
                 engine.playQueueIndex(idx, videoId: item.videoId, title: item.title, artist: item.artist)
@@ -2325,7 +2505,7 @@ public final class MediaControllerModel: ObservableObject {
             seedQueueFromPlaylist(updatedContainer, activeItem: item)
             let listId = playbackListId(for: updatedContainer)
             if let vid = item.videoId, !vid.isEmpty {
-                startExactTrack(item, listId: listId)
+                startExactTrack(item, listId: listId, curateUpNext: false)
             } else {
                 playSearch("\(item.title) \(item.artist)")
             }
@@ -2370,12 +2550,13 @@ public final class MediaControllerModel: ObservableObject {
         // Remove prior occurrence to prevent duplicates in queue
         playlist.removeAll(where: { $0.id == track.id || (track.videoId?.isEmpty == false && $0.videoId == track.videoId) })
         
-        if let currentIdx = playlist.firstIndex(where: { $0.isPlaying || ($0.id == activeId && activeId != nil) }) {
-            let insertIdx = min(currentIdx + 1, playlist.count)
-            playlist.insert(cleanTrack, at: insertIdx)
-        } else {
-            playlist.insert(cleanTrack, at: 0)
-        }
+        playlist = applyingManualUpNext(
+            manualUpNextItems,
+            to: playlist,
+            activeTitleNorm: Self.normalizeTitle(trackTitle),
+            activeVideoId: activeTrackVideoId
+        )
+        _ = activeId
         
         lastProcessedQueueIds = playlist.map(\.id)
         lastProcessedQueueFingerprint = Self.queueFingerprint(for: playlist)
@@ -3121,6 +3302,8 @@ public final class MediaControllerModel: ObservableObject {
         self.clearedQueueTrackKey = "\(activeTitleNorm)|\(activeTrackVideoId ?? "")"
         self.suppressedQueueFingerprint = Self.queueFingerprint(for: engine.trackData.queue)
         self.isQueueCleared = true
+        self.upNextCurationTask?.cancel()
+        self.curatedQueueVideoId = nil
         self.manualUpNextItems = []
         self.playlist = []
         self.lastProcessedQueueIds = []
@@ -3161,6 +3344,7 @@ public final class MediaControllerModel: ObservableObject {
             triggerOfflineHandling(for: item.title)
             return
         }
+        activePlaybackPlaylist = nil
         markPlaying(item)
         
         let qIdx = Int(item.id) ?? playlist.firstIndex(where: { $0.id == item.id })
@@ -3371,7 +3555,7 @@ public final class MediaControllerModel: ObservableObject {
         let shouldRun = isVisualizerActive && isPlaying && !isMuted
         if shouldRun {
             if visualizerTimer == nil {
-                visualizerTimer = Timer.publish(every: 0.12, on: .main, in: .common)
+                visualizerTimer = Timer.publish(every: 0.12, tolerance: 0.03, on: .main, in: .common)
                     .autoconnect()
                     .sink { [weak self] _ in
                         guard let self = self else { return }
@@ -3402,7 +3586,7 @@ public final class MediaControllerModel: ObservableObject {
     
     // MARK: - Fallback Browser AppleScript Bridge (When external browser is used)
     private func startBrowserPolling() {
-        browserPollTimer = Timer.publish(every: 3.5, on: .main, in: .common)
+        browserPollTimer = Timer.publish(every: 10.0, tolerance: 3.0, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
@@ -3550,9 +3734,9 @@ public final class MediaControllerModel: ObservableObject {
         }
         
         // 2. Multi-browser AppleScript Tab Inspection (for scriptable browsers with tabs)
-        // Throttled: only scan all browser tabs via AppleScript if already connected, or max once every 12 seconds
+        // Throttled: only scan all browser tabs via AppleScript if already connected, or max once every 30 seconds
         let now = ProcessInfo.processInfo.systemUptime
-        if !self.isBrowserConnected && (now - self.lastScriptableScanTimestamp < 12.0) {
+        if !self.isBrowserConnected && (now - self.lastScriptableScanTimestamp < 30.0) {
             return
         }
         self.lastScriptableScanTimestamp = now

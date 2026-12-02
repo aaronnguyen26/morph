@@ -265,7 +265,7 @@ public final class InAppMeetingEngine: NSObject, ObservableObject, WKNavigationD
     // MARK: - Timer
     private func startCallTimer() {
         callTimer?.cancel()
-        callTimer = Timer.publish(every: 1.0, on: .main, in: .common)
+        callTimer = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
                 self?.tickDuration(seconds: 1)

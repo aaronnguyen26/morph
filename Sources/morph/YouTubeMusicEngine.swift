@@ -587,6 +587,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     private var lastQuickPicksSync: Date?
     
     public let trackEndedPublisher = PassthroughSubject<Void, Never>()
+    public private(set) var lastEndedTrackTitle: String = ""
     
     public var lastEvaluatedScript: String?
     public var onEvaluate: ((String) -> Void)?
@@ -719,7 +720,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         
         // In modern Morph architecture, webView is hosted directly within Morph's active notch panel (attachToHostingView),
         // completely eliminating any ghost/invisible NSWindow on the user's desktop screen.
-        if !MorphEnvironment.isTestingEnvironment {
+        // Lazy-load music.youtube.com when Music is opened or playback is requested to avoid idle WebKit energy drain.
+    }
+
+    public func ensureHomeLoadedIfNeeded() {
+        if self.webView.url == nil && !MorphEnvironment.isTestingEnvironment {
             loadHome(for: self.activeProfile)
         }
     }
@@ -998,6 +1003,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let incomingVideoId = (body["videoId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         
         if isEnded && !isAd {
+            self.lastEndedTrackTitle = title
             self.trackEndedPublisher.send()
         }
         
@@ -1453,6 +1459,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func play() {
+        ensureHomeLoadedIfNeeded()
         isResumeRequested = true
         trackData.isPlaying = true
         let script = """
@@ -1703,6 +1710,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             try {
+                window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
+                var vReset = document.querySelector('video');
+                if (vReset) { vReset._morphEndedNotified = false; }
                 if (window._morphEndedFallbackTimer) {
                     clearTimeout(window._morphEndedFallbackTimer);
                     window._morphEndedFallbackTimer = null;
@@ -1821,6 +1831,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             try {
+                window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
+                var vReset = document.querySelector('video');
+                if (vReset) { vReset._morphEndedNotified = false; }
                 if (window._morphEndedFallbackTimer) {
                     clearTimeout(window._morphEndedFallbackTimer);
                     window._morphEndedFallbackTimer = null;
@@ -2259,6 +2272,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         
         let script = """
         (function() {
+            window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
+            var mySeq = window._morphPlaySeq;
+            var vReset = document.querySelector('video');
+            if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
             window._morphResumeLockoutUntil = Date.now() + 2500;
@@ -2296,12 +2313,15 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                 }
                 if (!targetItem && targetTitle) {
-                    var normTarget = targetTitle.toLowerCase();
+                    function cleanTitle(s) {
+                        return (s || '').replace(/\\((?:official\\s+(?:music\\s+|lyric\\s+)?video|official\\s+audio|visualizer|lyrics?|audio)\\)|\\[(?:official\\s+(?:music\\s+|lyric\\s+)?video|official\\s+audio|visualizer|lyrics?|audio)\\]/gi, '').trim().toLowerCase();
+                    }
+                    var normTarget = cleanTitle(targetTitle);
                     for (var i = 0; i < items.length; i++) {
                         var it = items[i];
                         var tEl = it.querySelector('.song-title') || it.querySelector('.title') || it.querySelector('yt-formatted-string.song-title');
-                        var itTitle = (tEl ? (tEl.innerText || tEl.textContent || '') : '').toLowerCase();
-                        if (itTitle && (itTitle === normTarget || itTitle.indexOf(normTarget) !== -1 || normTarget.indexOf(itTitle) !== -1)) {
+                        var itTitle = cleanTitle(tEl ? (tEl.innerText || tEl.textContent || '') : '');
+                        if (itTitle && normTarget && (itTitle === normTarget || itTitle.indexOf(normTarget) !== -1 || normTarget.indexOf(itTitle) !== -1)) {
                             targetItem = it;
                             break;
                         }
@@ -2315,20 +2335,30 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     var inner = playBtn.querySelector('button, #button');
                     (inner || playBtn).click();
                     played = true;
-                    if (targetVid && p && typeof p.loadVideoById === 'function') {
+                    if (p && typeof p.loadVideoById === 'function') {
                         setTimeout(function() {
-                            if (window._morphUserPaused) return;
+                            if (window._morphPlaySeq !== mySeq || window._morphUserPaused) return;
                             try {
                                 var vd = (typeof p.getVideoData === 'function') ? p.getVideoData() : null;
                                 var curVid = vd && vd.video_id ? vd.video_id : '';
                                 var vChk = document.querySelector('video');
                                 var st = (typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
-                                if (curVid !== targetVid || (vChk && vChk.ended) || (st !== 1 && st !== 3)) {
-                                    p.loadVideoById(targetVid);
-                                    if (typeof p.playVideo === 'function') { p.playVideo(); }
+                                if (targetVid) {
+                                    if (curVid !== targetVid || (vChk && vChk.ended) || (st !== 1 && st !== 3)) {
+                                        p.loadVideoById(targetVid);
+                                        if (typeof p.playVideo === 'function') { p.playVideo(); }
+                                    }
+                                } else if ((vChk && (vChk.ended || vChk.paused)) || (st !== 1 && st !== 3)) {
+                                    if (typeof p.playVideoAt === 'function' && targetIdx >= 0) {
+                                        try { p.playVideoAt(targetIdx); } catch(ep) {}
+                                    }
+                                    if (typeof p.playVideo === 'function') { try { p.playVideo(); } catch(ep2) {} }
+                                    if (vChk && vChk.paused && !vChk.ended) {
+                                        try { var prQ = vChk.play(); if (prQ && prQ.catch) { prQ.catch(function(){}); } } catch(ep3) {}
+                                    }
                                 }
                             } catch(ev) {}
-                        }, 300);
+                        }, 350);
                     }
                 }
             }
@@ -2772,6 +2802,32 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             throw InnerTubeError.invalidResponse
         }
         return json
+    }
+    
+    /// Curates YouTube Music's "UP NEXT" queue for a chosen song via InnerTube `/youtubei/v1/next`.
+    public func fetchUpNextQueue(videoId: String, playlistId: String? = nil) async -> [YTMPlaylistItem] {
+        let vid = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !vid.isEmpty else { return [] }
+        var cleanList = playlistId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let l = cleanList, l.hasPrefix("VL") {
+            cleanList = String(l.dropFirst(2))
+        }
+        let effectivePlaylistId = (cleanList?.isEmpty == false) ? cleanList! : "RDAMVM\(vid)"
+        let body: [String: Any] = [
+            "videoId": vid,
+            "playlistId": effectivePlaylistId,
+            "isAudioOnly": true
+        ]
+        if let doc = try? await innerTube("next", body: body) {
+            let parsed = YTMParser.parseUpNextQueue(doc)
+            if !parsed.isEmpty {
+                return parsed
+            }
+        }
+        if let doc = try? await directInnerTubeHTTP("next", body: body) {
+            return YTMParser.parseUpNextQueue(doc)
+        }
+        return []
     }
     
     /// Uses WebKit when ready on music.youtube.com, otherwise calls direct HTTP immediately (and falls back on error)
@@ -3446,6 +3502,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let listArg = cleanList.map { "'\($0)'" } ?? "null"
         let script = """
         (function() {
+            window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
+            var mySeq = window._morphPlaySeq;
+            var vReset = document.querySelector('video');
+            if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
             window._morphResumeLockoutUntil = Date.now() + 2500;
@@ -3512,7 +3572,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     if (vid && typeof p.loadVideoById === 'function') {
                         setTimeout(function() {
-                            if (window._morphUserPaused) return;
+                            if (window._morphPlaySeq !== mySeq || window._morphUserPaused) return;
                             try {
                                 var vd = (typeof p.getVideoData === 'function') ? p.getVideoData() : null;
                                 var curVid = vd && vd.video_id ? vd.video_id : '';
@@ -3578,6 +3638,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         trackData.isPlaying = true
         let script = """
         (function() {
+            window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
+            var mySeq = window._morphPlaySeq;
+            var vReset = document.querySelector('video');
+            if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
             window._morphResumeLockoutUntil = Date.now() + 2500;
@@ -3609,6 +3673,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         trackData.isPlaying = true
         let script = """
         (function() {
+            window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
+            var mySeq = window._morphPlaySeq;
+            var vReset = document.querySelector('video');
+            if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
             window._morphResumeLockoutUntil = Date.now() + 2500;
@@ -3717,10 +3785,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         if (!window._morphObserverInstalled) {
             window._morphObserverInstalled = true;
             setInterval(function() {
-                if (typeof window.morphSendUpdate === 'function') {
+                var v = document.querySelector('video');
+                if (v && !v.paused && typeof window.morphSendUpdate === 'function') {
                     window.morphSendUpdate();
                 }
-            }, 800);
+            }, 2000);
         }
         """
         evaluate(script)
@@ -3737,9 +3806,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             self.webView.frame = NSRect(x: -2000, y: -2000, width: 800, height: 600)
             self.webView.autoresizingMask = []
             containerView.addSubview(self.webView)
-        }
-        if !MorphEnvironment.isTestingEnvironment && self.webView.url == nil {
-            loadHome()
         }
     }
     
@@ -4865,6 +4931,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             var qVid = '';
                             if (it.data && it.data.playlistItemData && it.data.playlistItemData.videoId) {
                                 qVid = it.data.playlistItemData.videoId;
+                            } else if (it.data && it.data.playlistPanelVideoRenderer && it.data.playlistPanelVideoRenderer.videoId) {
+                                qVid = it.data.playlistPanelVideoRenderer.videoId;
+                            } else if (it.__data && it.__data.data && it.__data.data.playlistPanelVideoRenderer && it.__data.data.playlistPanelVideoRenderer.videoId) {
+                                qVid = it.__data.data.playlistPanelVideoRenderer.videoId;
                             }
                             if (!qVid) {
                                 var qLink = it.querySelector('a[href*="watch?v="], a[href*="v="]');
@@ -5411,7 +5481,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     var v = document.querySelector('video');
                     if (p && typeof p.getPlayerState === 'function') {
                         var state = p.getPlayerState();
-                        if (state === 1) { return; } // Already playing smoothly
+                        if (state === 1 && v && !v.paused && !v.ended) { return; } // Already playing smoothly
                         // State -1: unstarted, 2: paused, 5: cued
                         if ((state === -1 || state === 2 || state === 5) && typeof p.playVideo === 'function') {
                             try { p.playVideo(); } catch(eP) {}
@@ -5419,8 +5489,26 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     if (v && v.paused && !v.ended) {
                         try {
-                            var pr = v.play();
-                            if (pr && typeof pr.catch === 'function') { pr.catch(function(){}); }
+                            if (!window._morphWasAdPlaying) {
+                                var wasMuted = v.muted;
+                                var pr = v.play();
+                                if (pr && typeof pr.catch === 'function') {
+                                    pr.catch(function() {
+                                        v.muted = true;
+                                        var pr2 = v.play();
+                                        if (pr2 && typeof pr2.then === 'function') {
+                                            pr2.then(function() {
+                                                setTimeout(function() {
+                                                    if (!window._morphWasAdPlaying) { v.muted = wasMuted; }
+                                                }, 120);
+                                            }).catch(function(){});
+                                        }
+                                    });
+                                }
+                            } else {
+                                var prAd = v.play();
+                                if (prAd && typeof prAd.catch === 'function') { prAd.catch(function(){}); }
+                            }
                         } catch(ve) {}
                     }
                 } catch(e) {}
@@ -5430,7 +5518,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 if (window._morphUserPaused) return;
                 _morphTransitionPending = true;
                 if (_morphTransitionTimer) clearTimeout(_morphTransitionTimer);
-                [100, 300, 700, 1300, 2000].forEach(function(d) {
+                [100, 300, 700, 1300, 2000, 3200, 4500].forEach(function(d) {
                     setTimeout(function() {
                         if (_morphTransitionPending && !window._morphUserPaused) {
                             ensureActivePlayback();
@@ -5526,13 +5614,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         advanced = true;
                     }
 
-                    if (!advanced && p && typeof p.nextVideo === 'function') {
-                        try {
-                            p.nextVideo();
-                            advanced = true;
-                        } catch(pe) {}
-                    }
-                    
                     var btn = document.querySelector('ytmusic-player-bar .next-button') || 
                               document.querySelector('#right-controls .next-button') || 
                               document.querySelector('.next-button') ||
@@ -5573,6 +5654,16 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             (innerTarget2 || playTarget2).click();
                             advanced = true;
                         }
+                    }
+
+                    if (!advanced && p && typeof p.nextVideo === 'function') {
+                        try {
+                            var pl = (typeof p.getPlaylist === 'function') ? p.getPlaylist() : null;
+                            if (pl && pl.length > 1) {
+                                p.nextVideo();
+                                advanced = true;
+                            }
+                        } catch(pe) {}
                     }
 
                     // Never click random shelf items or recommendations (prevents jumping to random songs!)
@@ -5760,6 +5851,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             var vNow = document.querySelector('video');
                             if (!window._morphWasAdPlaying && window._morphTargetRepeatMode !== 'one' && vNow && vNow.ended && !window._morphUserPaused) {
                                 triggerNextVideo();
+                                if (typeof window.morphSendUpdate === 'function') {
+                                    window.morphSendUpdate(true, true);
+                                }
                             }
                         }, 2500);
                     }, true);
@@ -5822,13 +5916,28 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             });
             
             setInterval(function() {
+                var v = document.querySelector('video');
+                if (v && !v._morphEndedNotified && !window._morphUserPaused && !window._morphWasAdPlaying && window._morphTargetRepeatMode !== 'one') {
+                    var atNaturalEnd = v.ended || (v.paused && isFinite(v.duration) && v.duration > 1.5 && v.currentTime >= v.duration - 0.15);
+                    if (atNaturalEnd) {
+                        v._morphEndedNotified = true;
+                        window.morphSendUpdate(true, true);
+                        _morphWasPlayingBeforeTransition = true;
+                        startTransitionWatchdog();
+                        return;
+                    }
+                }
+                var isPlaying = v && !v.paused && !v.ended;
+                if (!isPlaying && !_morphTransitionPending) {
+                    return;
+                }
                 attachVideoListeners();
                 dismissModalsAndEnableAutoplay();
                 if (_morphTransitionPending && !window._morphUserPaused) {
                     ensureActivePlayback();
                 }
                 window.morphSendUpdate(false);
-            }, 1000);
+            }, 2000);
         })();
         """
     }

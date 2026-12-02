@@ -2941,6 +2941,8 @@ public final class NotchModel: ObservableObject {
             if tab == .calendar {
                 glassSelectedDayIndex = glassTodayDayIndex
                 calendar.goToToday()
+            } else if tab == .music {
+                YouTubeMusicEngine.shared.ensureHomeLoadedIfNeeded()
             }
             
             if isGlassIslandEnabled {
@@ -3097,6 +3099,7 @@ public final class NotchModel: ObservableObject {
             self.calendar.goToToday()
             promptCalendarSignInIfNeeded()
         } else if state == .music {
+            YouTubeMusicEngine.shared.ensureHomeLoadedIfNeeded()
             promptMusicSignInIfNeeded()
         }
     }
@@ -3167,7 +3170,7 @@ public final class NotchModel: ObservableObject {
         glassTimerStatus = .running
         glassTimerEndTime = Date().addingTimeInterval(TimeInterval(glassTimerLeft))
         glassTimerTimer?.invalidate()
-        glassTimerTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 if let end = self.glassTimerEndTime {
@@ -3181,6 +3184,8 @@ public final class NotchModel: ObservableObject {
                 }
             }
         }
+        timer.tolerance = 0.2
+        glassTimerTimer = timer
     }
     
     public func pauseGlassTimer() {
@@ -3289,7 +3294,7 @@ public final class NotchModel: ObservableObject {
         if let sel = media.selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue" {
             return true
         }
-        if !media.playlist.isEmpty {
+        if media.playlist.count > 1 {
             return true
         }
         return media.isDirectEngineActive || media.isDirectEngineConnected || media.isBrowserConnected
