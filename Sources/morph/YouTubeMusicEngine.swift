@@ -2697,9 +2697,14 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// Calls InnerTube directly via URLSession with WEB_REMIX headers (and WebKit session cookies if signed in)
     /// so catalog search and public browse work immediately even when WKWebView has not finished booting.
     private func directInnerTubeHTTP(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
-        let urlString = MorphEnvironment.isTestingEnvironment
-            ? "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false"
-            : "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false"
+        let apiKey = MorphEnvironment.isTestingEnvironment
+            ? nil
+            : MorphSecrets.value(env: "MORPH_YTM_API_KEY", plistKey: "MORPH_YTM_API_KEY")
+        let urlString = if let apiKey {
+            "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false&key=\(apiKey)"
+        } else {
+            "https://music.youtube.com/youtubei/v1/\(endpoint)?prettyPrint=false"
+        }
         guard let url = URL(string: urlString) else {
             throw InnerTubeError.invalidResponse
         }

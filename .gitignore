@@ -7,10 +7,35 @@ DerivedData/
 .swiftpm/xcode/package.xcworkspace/contents.xcworkspacedata
 .netrc
 
+# Secrets, API keys, certificates & credentials (never commit)
+.env
+.env.*
+!.env.example
+Secrets.swift
+*Secrets*.plist
+!*Secrets*.plist.example
+Secrets.json
+GoogleService-Info.plist
+*.xcconfig
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.mobileprovision
+*.provisionprofile
+*oauth_client*.json
+*_tokens.json
+credentials.json
+service-account*.json
+
+# Built app bundle & local agent/IDE state
+Morph.app/
+.freebuff/
+
 # Testing & internal docs
 DESIGN.md
 GEMINI.md
-Morph.app/Contents/_CodeSignature/
 __pycache__/
 *.pyc
 chrome_notes.png

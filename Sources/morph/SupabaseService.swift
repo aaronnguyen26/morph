@@ -215,11 +215,14 @@ public struct DashboardMetrics: Codable, Sendable, Equatable {
 public final class SupabaseService: ObservableObject {
     public static let shared = SupabaseService()
     
-    public let projectRef = ""
-    public let projectName = "resumehack"
+    public var projectRef: String {
+        MorphSecrets.value(env: "MORPH_SUPABASE_PROJECT_REF", plistKey: "MORPH_SUPABASE_PROJECT_REF") ?? ""
+    }
+    public let projectName = "morph"
     
     public var baseURL: URL {
-        if let env = ProcessInfo.processInfo.environment["MORPH_SUPABASE_URL"], let url = URL(string: env) {
+        if let env = MorphSecrets.value(env: "MORPH_SUPABASE_URL", plistKey: "MORPH_SUPABASE_URL"),
+           let url = URL(string: env) {
             return url
         }
         if let saved = UserDefaults.standard.string(forKey: "com.morph.supabase.custom_url"), let url = URL(string: saved) {
@@ -229,7 +232,7 @@ public final class SupabaseService: ObservableObject {
     }
     
     public var anonKey: String {
-        if let env = ProcessInfo.processInfo.environment["MORPH_SUPABASE_ANON_KEY"] {
+        if let env = MorphSecrets.value(env: "MORPH_SUPABASE_ANON_KEY", plistKey: "MORPH_SUPABASE_ANON_KEY") {
             return env
         }
         if let saved = UserDefaults.standard.string(forKey: "com.morph.supabase.custom_anon_key") {
