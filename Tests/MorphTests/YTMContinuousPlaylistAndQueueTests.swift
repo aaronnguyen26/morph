@@ -885,4 +885,85 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
 
         win.close()
     }
+
+    func testQueuePreservesPreviousTracksWhenDOMShiftsForwardAndSyncsBackAndForthArtwork() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let t0 = YTMPlaylistItem(id: "0", title: "Song One", artist: "Artist 1", duration: "3:00", isPlaying: true, videoId: "v1", thumbnailURL: "https://example.com/1.jpg")
+        let t1 = YTMPlaylistItem(id: "1", title: "Song Two", artist: "Artist 2", duration: "3:10", isPlaying: false, videoId: "v2", thumbnailURL: "https://example.com/2.jpg")
+        let t2 = YTMPlaylistItem(id: "2", title: "Song Three", artist: "Artist 3", duration: "3:20", isPlaying: false, videoId: "v3", thumbnailURL: "https://example.com/3.jpg")
+        media.playlist = [t0, t1, t2]
+        media.trackTitle = "Song One"
+        media.artistName = "Artist 1"
+        media.albumArtURL = "https://example.com/1.jpg"
+
+        // Advance to Song Two
+        media.nextTrack()
+        XCTAssertEqual(media.trackTitle, "Song Two")
+        XCTAssertEqual(media.albumArtURL, "https://example.com/2.jpg")
+        XCTAssertEqual(media.activeTrackVideoId, "v2")
+
+        // Simulate WebKit DOM queue shifting forward and dropping Song One
+        engine.simulateTrackDataUpdate(YTMTrackData(
+            title: "Song Two",
+            artist: "Artist 2",
+            albumArtURL: "https://example.com/2.jpg",
+            isPlaying: true,
+            currentTime: 2.0,
+            duration: 190.0,
+            queue: [t1, t2],
+            videoId: "v2"
+        ))
+
+        // Song One must remain in the queue so user can move back and forth
+        XCTAssertEqual(media.playlist.map(\.title), ["Song One", "Song Two", "Song Three"])
+
+        // Moving back to Song One updates title and cover picture immediately
+        media.previousTrack()
+        XCTAssertEqual(media.trackTitle, "Song One")
+        XCTAssertEqual(media.albumArtURL, "https://example.com/1.jpg")
+        XCTAssertEqual(media.activeTrackVideoId, "v1")
+    }
+
+    func testRepeatOneGuardsAgainstStrayNextTrackUpdate() {
+        let mockAudio = MockSystemAudioService()
+        let engine = YouTubeMusicEngine()
+        var evaluatedScripts: [String] = []
+        engine.onEvaluate = { js in evaluatedScripts.append(js) }
+        let media = MediaControllerModel(engine: engine, systemAudio: mockAudio)
+        media.isTestingSimulation = true
+
+        let t0 = YTMPlaylistItem(id: "0", title: "Looped Song", artist: "Artist A", duration: "3:00", isPlaying: true, videoId: "vLoop")
+        let t1 = YTMPlaylistItem(id: "1", title: "Next Song", artist: "Artist B", duration: "3:15", isPlaying: false, videoId: "vNext")
+        media.playlist = [t0, t1]
+        engine.simulateTrackDataUpdate(YTMTrackData(
+            title: "Looped Song",
+            artist: "Artist A",
+            isPlaying: true,
+            currentTime: 179.0,
+            duration: 180.0,
+            repeatMode: .one,
+            queue: [t0, t1],
+            videoId: "vLoop"
+        ))
+        media.setRepeatMode(.one)
+
+        // Stray update from YTM Polymer auto-advancing to Next Song while Repeat One is active
+        evaluatedScripts.removeAll()
+        engine.simulateTrackDataUpdate(YTMTrackData(
+            title: "Next Song",
+            artist: "Artist B",
+            isPlaying: true,
+            currentTime: 0.5,
+            duration: 195.0,
+            repeatMode: .one,
+            queue: [t0, t1],
+            videoId: "vNext"
+        ))
+
+        XCTAssertEqual(media.trackTitle, "Looped Song", "Repeat One must reject stray auto-advance to Next Song")
+    }
 }

@@ -6474,12 +6474,6 @@ public struct MorphIslandView: View {
                 }
             }
             Spacer(minLength: 4)
-            Text("NOW")
-                .font(.system(size: 7.5, weight: .bold, design: .monospaced))
-                .foregroundColor(.white.opacity(0.90))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1.5)
-                .background(Capsule().fill(Color.white.opacity(0.14)))
             GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 11, barColor: .white)
         }
         .padding(.horizontal, 6)
@@ -6522,12 +6516,6 @@ public struct MorphIslandView: View {
                 }
                 Spacer(minLength: 4)
                 if isActive {
-                    Text("NOW")
-                        .font(.system(size: 7.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(.white.opacity(0.90))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1.5)
-                        .background(Capsule().fill(Color.white.opacity(0.14)))
                     GlassIslandEqualizerView(isPlaying: model.isGlassMusicPlaying, height: 11, barColor: .white)
                 } else if !track.duration.isEmpty {
                     Text(track.duration)
@@ -10746,6 +10734,7 @@ struct GlassIslandEqualizerView: View {
     var animateContinuously: Bool = true
     
     @State private var animate = false
+    private static let barDurations: [Double] = [0.42, 0.56, 0.38, 0.50]
     
     var body: some View {
         HStack(alignment: .bottom, spacing: 2) {
@@ -10753,34 +10742,39 @@ struct GlassIslandEqualizerView: View {
                 RoundedRectangle(cornerRadius: 1.5, style: .continuous)
                     .fill(barColor)
                     .frame(width: 3, height: barHeight(for: index))
+                    .animation(
+                        (isPlaying && animateContinuously)
+                            ? Animation.easeInOut(duration: Self.barDurations[index]).repeatForever(autoreverses: true)
+                            : .easeOut(duration: 0.2),
+                        value: animate
+                    )
             }
         }
         .frame(height: height, alignment: .bottom)
         .onAppear {
-            if isPlaying && animateContinuously && !ProcessInfo.processInfo.isLowPowerModeEnabled {
-                withAnimation(Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                    animate = true
-                }
-            }
+            syncAnimationState(isPlaying)
         }
         .onChange(of: isPlaying) { _, playing in
-            if playing && animateContinuously && !ProcessInfo.processInfo.isLowPowerModeEnabled {
-                withAnimation(Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true)) {
-                    animate = true
-                }
-            } else {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    animate = false
-                }
+            syncAnimationState(playing)
+        }
+    }
+    
+    private func syncAnimationState(_ playing: Bool) {
+        if playing && animateContinuously && !ProcessInfo.processInfo.isLowPowerModeEnabled {
+            animate = false
+            DispatchQueue.main.async {
+                animate = true
             }
+        } else {
+            animate = false
         }
     }
     
     private func barHeight(for index: Int) -> CGFloat {
         guard isPlaying else { return max(3, height * 0.25) }
         let fractions: [CGFloat] = animate
-            ? [0.85, 0.40, 1.0, 0.60]
-            : [0.30, 0.90, 0.45, 0.80]
+            ? [0.95, 0.30, 1.0, 0.45]
+            : [0.28, 0.90, 0.35, 0.85]
         return max(3, height * fractions[index % fractions.count])
     }
 }

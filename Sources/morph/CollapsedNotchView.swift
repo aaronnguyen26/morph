@@ -244,7 +244,7 @@ private struct SingleFeatureRightEar: View {
                         isPlaying: model.isGlassMusicPlaying,
                         height: 12,
                         barColor: Color(hex: model.featureTintColorHex(.music)),
-                        animateContinuously: false
+                        animateContinuously: true
                     )
                     Button(action: {
                         MorphHaptics.generic()
@@ -376,7 +376,7 @@ private struct CompactFeaturePillContent: View {
                         isPlaying: model.isGlassMusicPlaying,
                         height: 11,
                         barColor: Color(hex: model.featureTintColorHex(.music)),
-                        animateContinuously: false
+                        animateContinuously: true
                     )
                 }
             case .calendar:

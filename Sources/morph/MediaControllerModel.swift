@@ -438,6 +438,26 @@ public final class MediaControllerModel: ObservableObject {
                     self.pendingTargetTrack = nil
                     
                     let trackTitleChanged = (!self.lastProcessedTrackTitle.isEmpty && data.title != self.lastProcessedTrackTitle)
+                    // Repeat One Guard: if YTM's Polymer player accidentally auto-advanced at track end while Repeat One is active
+                    // (and user did NOT manually skip), reject the stray next-song update and snap back to the looped track.
+                    if trackTitleChanged && self.repeatMode == .one && !self.userIntentionallyPaused && !wasInTransitionLockout {
+                        let lockedTitle = self.lastProcessedTrackTitle
+                        let lockedVid = self.activeTrackVideoId
+                        let eng = self.engine
+                        if let vid = lockedVid, !vid.isEmpty, (!self.isTestingEnvironment || self.isTestingSimulation) {
+                            DispatchQueue.main.async {
+                                eng.play(videoId: vid, listId: nil)
+                            }
+                        } else if !self.isTestingEnvironment || self.isTestingSimulation {
+                            DispatchQueue.main.async {
+                                eng.seek(to: 0.0)
+                                eng.play()
+                            }
+                        }
+                        if lockedTitle == self.trackTitle {
+                            return
+                        }
+                    }
                     if trackTitleChanged {
                         self.activeSeekTarget = nil
                         self.activeSeekLockoutUntil = .distantPast
@@ -611,6 +631,23 @@ public final class MediaControllerModel: ObservableObject {
                             self.lastProcessedQueueFingerprint = newFingerprint
                             self.lastProcessedQueueIds = data.queue.map(\.id)
                             var mergedQueue = YTMPlaylistItem.deduplicate(data.queue)
+                            // Preserve previously played prefix items if WebKit DOM queue shifted forward and dropped them
+                            if !self.playlist.isEmpty, let firstIncoming = mergedQueue.first {
+                                let firstNorm = Self.normalizeTitle(firstIncoming.title)
+                                if let matchIdx = self.playlist.firstIndex(where: { existing in
+                                    if let ev = existing.videoId, !ev.isEmpty, let fv = firstIncoming.videoId, !fv.isEmpty {
+                                        return ev == fv
+                                    }
+                                    return !firstNorm.isEmpty && Self.normalizeTitle(existing.title) == firstNorm
+                                }), matchIdx > 0 {
+                                    let preservedPrefix = self.playlist[0..<matchIdx].map { old -> YTMPlaylistItem in
+                                        var copy = old
+                                        copy.isPlaying = false
+                                        return copy
+                                    }
+                                    mergedQueue = YTMPlaylistItem.deduplicate(preservedPrefix + mergedQueue)
+                                }
+                            }
                             if !self.manualUpNextItems.isEmpty {
                                 mergedQueue = self.applyingManualUpNext(self.manualUpNextItems, to: mergedQueue, activeTitleNorm: dataTitleNorm, activeVideoId: data.videoId)
                             }
@@ -1403,7 +1440,7 @@ public final class MediaControllerModel: ObservableObject {
         }
         if let vid = lastTrack.videoId, !vid.isEmpty {
             isNavigatingHistory = true
-            startExactTrack(lastTrack, listId: nil, preserveActivePlaylist: activePlaybackPlaylist != nil)
+            startExactTrack(lastTrack, listId: nil, preserveActivePlaylist: activePlaybackPlaylist != nil, curateUpNext: false)
             isNavigatingHistory = false
             return true
         }
@@ -2198,7 +2235,21 @@ public final class MediaControllerModel: ObservableObject {
         if !item.artist.isEmpty {
             artistName = item.artist
         }
-        if let thumb = item.thumbnailURL, !thumb.isEmpty {
+        let resolvedThumb: String? = {
+            if let thumb = item.thumbnailURL, !thumb.isEmpty { return thumb }
+            let norm = Self.normalizeTitle(item.title)
+            let pools: [[YTMPlaylistItem]] = [playlist, quickPicks, playbackHistory, selectedPlaylist?.tracks ?? []]
+            for pool in pools {
+                if let match = pool.first(where: {
+                    ($0.videoId?.isEmpty == false && $0.videoId == item.videoId) ||
+                    (!norm.isEmpty && Self.normalizeTitle($0.title) == norm)
+                }), let t = match.thumbnailURL, !t.isEmpty {
+                    return t
+                }
+            }
+            return nil
+        }()
+        if let thumb = resolvedThumb {
             albumArtURL = thumb
         } else if !previousTitle.isEmpty && Self.normalizeTitle(previousTitle) != Self.normalizeTitle(item.title) {
             albumArtURL = nil
