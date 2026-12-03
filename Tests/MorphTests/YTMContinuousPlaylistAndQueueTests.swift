@@ -966,4 +966,37 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
 
         XCTAssertEqual(media.trackTitle, "Looped Song", "Repeat One must reject stray auto-advance to Next Song")
     }
+
+    func testWebViewRemainsInVisibleBoundsAndRecoversFromWebContentTermination() {
+        let engine = YouTubeMusicEngine()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 460, height: 340))
+        let child = NSView(frame: container.bounds)
+        container.addSubview(child)
+
+        engine.attachToHostingView(container)
+
+        XCTAssertTrue(engine.webView.superview === container)
+        XCTAssertFalse(engine.webView.isHidden)
+        XCTAssertGreaterThanOrEqual(engine.webView.frame.origin.x, 0)
+        XCTAssertGreaterThanOrEqual(engine.webView.frame.origin.y, 0)
+        XCTAssertGreaterThan(engine.webView.alphaValue, 0)
+
+        // Observer JS must target active #movie_player video and recover from stalled/visibilitychange interruptions
+        let js = engine.injectedPlayerObserverJavaScript
+        XCTAssertTrue(js.contains("_morphGetActiveVideo"))
+        XCTAssertTrue(js.contains("visibilitychange"))
+        XCTAssertTrue(js.contains("stalled"))
+
+        // WebContent termination handler must reload the active track cleanly
+        engine.simulateTrackDataUpdate(YTMTrackData(
+            title: "Active Song",
+            artist: "Artist",
+            isPlaying: true,
+            currentTime: 42.0,
+            duration: 200.0,
+            videoId: "vActive123"
+        ))
+        engine.webViewWebContentProcessDidTerminate(engine.webView)
+        XCTAssertTrue(engine.trackData.isPlaying)
+    }
 }

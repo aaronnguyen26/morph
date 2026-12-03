@@ -1408,6 +1408,25 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             self.currentURLString = url
         }
     }
+
+    public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        let shouldResume = isResumeRequested || trackData.isPlaying
+        let activeVid = trackData.videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let vid = activeVid, !vid.isEmpty,
+           let url = URL(string: "https://music.youtube.com/watch?v=\(vid)") {
+            if shouldResume {
+                isResumeRequested = true
+            }
+            webView.load(URLRequest(url: url))
+            if shouldResume {
+                scheduleResumeRetries()
+            }
+        } else if webView.url != nil {
+            webView.reload()
+        } else {
+            loadHome(for: self.activeProfile)
+        }
+    }
     
     // MARK: - WKUIDelegate (Handles Google Sign-in Popups & Window Open)
     public func webView(
@@ -1480,7 +1499,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     p.playVideo();
                 } catch(e) {}
             }
-            var v = document.querySelector('video');
+            var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : (document.querySelector('#movie_player video, .html5-video-player video') || document.querySelector('video'));
             if (v && (v.paused || v.ended)) {
                 if (!window._morphWasAdPlaying) {
                     var wasMuted = v.muted;
@@ -1553,6 +1572,16 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         """
         evaluate(script)
         scheduleResumeRetries()
+        if !MorphEnvironment.isTestingEnvironment,
+           let vid = trackData.videoId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !vid.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                guard let self = self, self.isResumeRequested, !self.trackData.isPlaying else { return }
+                if let currentVid = self.trackData.videoId, currentVid == vid {
+                    self.play(videoId: vid, listId: nil)
+                }
+            }
+        }
     }
     
     public func pause() {
@@ -1667,7 +1696,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     ensureActivePlayback();
                 }
                 var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-                var v = document.querySelector('video');
+                var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : (document.querySelector('#movie_player video, .html5-video-player video') || document.querySelector('video'));
                 if (p && typeof p.getPlayerState === 'function') {
                     var s = p.getPlayerState();
                     if (s === 1) { return; } // Already playing
@@ -2459,6 +2488,16 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         """
         evaluate(script)
         scheduleResumeRetries()
+        if !MorphEnvironment.isTestingEnvironment,
+           let vid = trackData.videoId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !vid.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
+                guard let self = self, self.isResumeRequested, !self.trackData.isPlaying else { return }
+                if let currentVid = self.trackData.videoId, currentVid == vid {
+                    self.play(videoId: vid, listId: nil)
+                }
+            }
+        }
     }
     
     // MARK: - Account Information & Single-Profile Sync
@@ -3831,11 +3870,19 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// This establishes webView.window != nil within Morph's actual UI window hierarchy,
     /// completely eliminating the need for an invisible, ghost NSWindow on the user's desktop screen.
     public func attachToHostingView(_ containerView: NSView) {
+        self.webView.isHidden = false
+        self.webView.alphaValue = 0.01
         if self.webView.superview !== containerView {
             self.webView.removeFromSuperview()
-            self.webView.frame = NSRect(x: -2000, y: -2000, width: 800, height: 600)
+            // Keep webView inside the visible window bounds behind the opaque notch UI so macOS WebKit
+            // never triggers offscreen/occluded "video low power mode restriction" or EnteringBackground suspension.
+            self.webView.frame = NSRect(x: 0, y: 0, width: 120, height: 24)
             self.webView.autoresizingMask = []
-            containerView.addSubview(self.webView)
+            if let first = containerView.subviews.first {
+                containerView.addSubview(self.webView, positioned: .below, relativeTo: first)
+            } else {
+                containerView.addSubview(self.webView)
+            }
         }
     }
     
@@ -4133,6 +4180,8 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         toolbarView.autoresizingMask = [.width, .minYMargin]
         
         // Web View (Height: 668 pt)
+        self.webView.alphaValue = 1.0
+        self.webView.isHidden = false
         self.webView.frame = NSRect(x: 0, y: 0, width: 540, height: 720 - 52)
         self.webView.autoresizingMask = [.width, .height]
         
@@ -4160,6 +4209,8 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func showPlayerWindow() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         self.isAuthSuccessShowing = false
+        self.webView.alphaValue = 1.0
+        self.webView.isHidden = false
         let win = ensurePlayerWindow()
         // Ensure frontmost z-order above Morph Island
         win.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
@@ -4568,6 +4619,19 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             if (typeof window._morphPreAdMuted === 'undefined') window._morphPreAdMuted = null;
             var _morphAdSuppressedCount = 0;
             var _morphLastKnownAccountTier = 'unknown';
+
+            window._morphGetActiveVideo = function() {
+                var playerVideo = document.querySelector('#movie_player video, .html5-video-player video');
+                if (playerVideo) return playerVideo;
+                var all = document.querySelectorAll('video');
+                for (var i = 0; i < all.length; i++) {
+                    var cand = all[i];
+                    if ((cand.src && cand.src.indexOf('blob:') === 0) || cand.readyState > 0 || (isFinite(cand.duration) && cand.duration > 0)) {
+                        return cand;
+                    }
+                }
+                return all.length > 0 ? all[0] : null;
+            };
 
             function getTrackInfo(force) {
                 var title = '';
@@ -5720,10 +5784,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         });
                     };
                 }
-                var v = document.querySelector('video');
+                var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                 if (v && !v._morphListeners) {
                     v._morphListeners = true;
-                    ['loadstart', 'play', 'pause', 'timeupdate', 'ended', 'durationchange', 'volumechange', 'loadedmetadata', 'canplay', 'seeking', 'seeked'].forEach(function(evt) {
+                    ['loadstart', 'play', 'pause', 'timeupdate', 'ended', 'durationchange', 'volumechange', 'loadedmetadata', 'canplay', 'seeking', 'seeked', 'stalled'].forEach(function(evt) {
                         v.addEventListener(evt, function() {
                             dismissModalsAndEnableAutoplay();
                             
@@ -5777,9 +5841,12 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 clearTimeout(window._morphEndedFallbackTimer);
                                 window._morphEndedFallbackTimer = null;
                             }
-                            if (evt === 'pause' && !window._morphUserPaused && Date.now() < (window._morphResumeLockoutUntil || 0)) {
+                            if (evt === 'pause' && !window._morphUserPaused && (Date.now() < (window._morphResumeLockoutUntil || 0) || (document.visibilityState === 'hidden' && !v.ended))) {
                                 ensureActivePlayback();
                                 return;
+                            }
+                            if (evt === 'stalled' && !window._morphUserPaused && !v.ended) {
+                                ensureActivePlayback();
                             }
                             if (!isAdNow && (evt === 'loadedmetadata' || evt === 'canplay' || evt === 'durationchange') && window._morphPendingSeek) {
                                 var ps = window._morphPendingSeek;
@@ -5954,6 +6021,15 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             document.addEventListener('DOMContentLoaded', function() {
                 attachVideoListeners();
                 window.morphSendUpdate(true);
+            });
+            document.addEventListener('visibilitychange', function() {
+                if (!window._morphUserPaused && _morphWasPlayingBeforeTransition) {
+                    setTimeout(function() {
+                        if (!window._morphUserPaused && typeof ensureActivePlayback === 'function') {
+                            ensureActivePlayback();
+                        }
+                    }, 80);
+                }
             });
             
             var _morphIntervalTick = 0;
