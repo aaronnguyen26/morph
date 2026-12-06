@@ -1022,4 +1022,29 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         let nextJS = scripts.last ?? ""
         XCTAssertTrue(nextJS.contains("setTimeout(function() { window.morphSendUpdate(true); }, 80)"), "nextTrack must sync UI in 80ms")
     }
+
+    func testFriendlyYouTubeErrorMessagesHideRawHTTPCodesAndLikedMusicUsesValidBrowseId() async throws {
+        let err400 = YouTubeMusicEngine.InnerTubeError.http(400).localizedDescription
+        let err401 = YouTubeMusicEngine.InnerTubeError.http(401).localizedDescription
+        XCTAssertFalse(err400.contains("HTTP"), "User-facing error must never expose raw HTTP codes: \(err400)")
+        XCTAssertFalse(err401.contains("HTTP"), "User-facing error must never expose raw HTTP codes: \(err401)")
+        XCTAssertTrue(err401.lowercased().contains("sign in"))
+
+        let wrapped = NSError(domain: NSURLErrorDomain, code: -1009, userInfo: [NSLocalizedDescriptionKey: "Request failed with HTTP 503"])
+        let friendly = MediaControllerModel.friendlyYouTubeErrorMessage(wrapped)
+        XCTAssertFalse(friendly.contains("HTTP"))
+
+        let engine = YouTubeMusicEngine()
+        var requestedBrowseIds: [String] = []
+        engine.innerTubeOverride = { endpoint, body in
+            if endpoint == "browse", let bid = body["browseId"] as? String {
+                requestedBrowseIds.append(bid)
+            }
+            return [:]
+        }
+        let liked = YTMPlaylist(id: "LM", title: "Liked Music", subtitle: "Auto playlist", browseId: "playlist?list=LM", kind: .playlist)
+        _ = try? await engine.loadTracks(for: liked)
+        XCTAssertTrue(requestedBrowseIds.contains("FEmusic_liked_videos"))
+        XCTAssertFalse(requestedBrowseIds.contains("playlist?list=LM"))
+    }
 }

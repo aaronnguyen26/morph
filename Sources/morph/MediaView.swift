@@ -1607,21 +1607,6 @@ public struct MediaView: View {
                         .font(.system(size: 8))
                         .foregroundColor(theme.textPrimary)
                         .padding(.horizontal, 2)
-                } else {
-                    HStack(spacing: 2.5) {
-                        Image(systemName: "radiowaves.right")
-                            .font(.system(size: 7, weight: .bold))
-                        Text("Radio")
-                            .font(.system(size: 7.5, weight: .semibold))
-                    }
-                    .foregroundColor(theme.textSecondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2.5)
-                    .background(theme.cardBackgroundElevated)
-                    .clipShape(Capsule())
-                    .overlay(
-                        Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5)
-                    )
                 }
             }
             .padding(.horizontal, 7)

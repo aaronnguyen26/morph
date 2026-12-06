@@ -2665,11 +2665,15 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         
         public var errorDescription: String? {
             switch self {
-            case .notReady: return "YouTube Music isn't ready yet. Open the player window and finish loading / signing in."
-            case .http(let code): return code == 401 || code == 403
-                ? "YouTube Music rejected the request (HTTP \(code)). Please sign in again."
-                : "YouTube Music request failed (HTTP \(code))."
-            case .invalidResponse: return "YouTube Music returned an unexpected response."
+            case .notReady:
+                return "YouTube Music is still connecting. Please wait a moment and try again."
+            case .http(let code):
+                if code == 401 || code == 403 {
+                    return "Your YouTube Music session expired. Please sign in again."
+                }
+                return "Couldn't load this from YouTube Music right now. Please try again."
+            case .invalidResponse:
+                return "YouTube Music didn't respond as expected. Please try again."
             }
         }
     }
@@ -3446,7 +3450,8 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// Loads the real tracks of a playlist, album or artist. For artists this returns the full "Top songs" list
     /// (falling back to the handful of songs shown on the artist page).
     public func loadTracks(for playlist: YTMPlaylist) async throws -> YTMTrackPage {
-        let bId = browseId(for: playlist)
+        let isLikedPlaylist = (playlist.id == "LM" || playlist.id == "VLLM" || playlist.title.lowercased() == "liked music")
+        let bId = isLikedPlaylist ? "FEmusic_liked_videos" : browseId(for: playlist)
         print("[Morph YTM] loadTracks for playlist: '\(playlist.title)' (id: '\(playlist.id)', kind: \(playlist.kind), browseId: '\(bId)')")
         var page = YTMTrackPage()
         var primaryError: Error?
@@ -3456,8 +3461,20 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             primaryError = error
         }
         
+        // Liked Music endpoint fallback: if FEmusic_liked_videos returned 0 tracks or failed, also try VLLM
+        if page.tracks.isEmpty && isLikedPlaylist {
+            do {
+                let vllmPage = try await loadAllPages(browseId: "VLLM")
+                if !vllmPage.tracks.isEmpty {
+                    page = vllmPage
+                }
+            } catch {
+                if primaryError == nil { primaryError = error }
+            }
+        }
+        
         // If 0 tracks returned with current browseId for a playlist, attempt alternate browseId (toggle VL prefix)
-        if page.tracks.isEmpty && playlist.kind == .playlist {
+        if page.tracks.isEmpty && playlist.kind == .playlist && !isLikedPlaylist {
             let altId = bId.hasPrefix("VL") ? String(bId.dropFirst(2)) : "VL\(bId)"
             do {
                 let altPage = try await loadAllPages(browseId: altId)
@@ -5233,7 +5250,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                     title: 'Liked Music',
                                     subtitle: 'Auto Playlist',
                                     thumbnailURL: null,
-                                    browseId: 'playlist?list=LM'
+                                    browseId: 'VLLM'
                                 });
                             }
                         }

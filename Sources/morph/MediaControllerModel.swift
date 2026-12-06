@@ -1837,11 +1837,29 @@ public final class MediaControllerModel: ObservableObject {
             } catch {
                 guard let self = self, !Task.isCancelled, self.selectedPlaylist?.id == pl.id else { return }
                 if (self.selectedPlaylist?.tracks.isEmpty ?? true) {
-                    self.tracksError = error.localizedDescription
+                    self.tracksError = Self.friendlyYouTubeErrorMessage(error)
                 }
                 self.isLoadingTracks = false
             }
         }
+    }
+
+    public static func friendlyYouTubeErrorMessage(_ error: Error) -> String {
+        if let ytErr = error as? YouTubeMusicEngine.InnerTubeError, let desc = ytErr.errorDescription {
+            return desc
+        }
+        let raw = error.localizedDescription
+        let lower = raw.lowercased()
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
+            return "Your YouTube Music session expired. Please sign in again."
+        }
+        if lower.contains("offline") || lower.contains("internet") || lower.contains("network") || lower.contains("timed out") {
+            return "Unable to reach YouTube Music. Check your internet connection and try again."
+        }
+        if lower.contains("http ") || lower.contains("nsurlerrordomain") || lower.contains("code=") {
+            return "Couldn't load this from YouTube Music right now. Please try again."
+        }
+        return raw.isEmpty ? "Couldn't load this from YouTube Music right now. Please try again." : raw
     }
     
     func applyLoadedTracks(_ page: YTMTrackPage, to pl: YTMPlaylist) {
@@ -3219,7 +3237,7 @@ public final class MediaControllerModel: ObservableObject {
             } catch {
                 guard let self = self, !Task.isCancelled, self.activeCatalogQuery == q else { return }
                 self.searchResults = []
-                self.catalogSearchError = error.localizedDescription
+                self.catalogSearchError = Self.friendlyYouTubeErrorMessage(error)
                 self.isSearchingCatalog = false
             }
         }
