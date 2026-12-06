@@ -999,4 +999,27 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         engine.webViewWebContentProcessDidTerminate(engine.webView)
         XCTAssertTrue(engine.trackData.isPlaying)
     }
+
+    func testSkipAndEnsurePlaybackAvoidDoubleLoadAndBufferingMuteGap() {
+        let engine = YouTubeMusicEngine()
+        var scripts: [String] = []
+        engine.onEvaluate = { js in scripts.append(js) }
+
+        engine.playQueueIndex(1, videoId: "vNextFast", title: "Next Song", artist: "Artist")
+        let queueJS = scripts.last ?? ""
+        XCTAssertTrue(queueJS.contains("p.nextVideo()"), "playQueueIndex must fast-path to p.nextVideo() when next track is pre-buffered")
+        XCTAssertTrue(queueJS.contains("p.previousVideo()"), "playQueueIndex must fast-path to p.previousVideo() when previous track is pre-buffered")
+        XCTAssertTrue(queueJS.contains("st !== 1 && st !== 3"), "playQueueIndex must not double-load while player is buffering or playing")
+        XCTAssertTrue(queueJS.contains("setTimeout(function() { window.morphSendUpdate(true); }, 80)"), "playQueueIndex must sync UI in 80ms")
+
+        scripts.removeAll()
+        engine.ensurePlayback()
+        let ensureJS = scripts.last ?? ""
+        XCTAssertTrue(ensureJS.contains("pState === 1 || pState === 3"), "ensurePlayback must not interrupt or mute-unlock while actively buffering")
+
+        scripts.removeAll()
+        engine.nextTrack()
+        let nextJS = scripts.last ?? ""
+        XCTAssertTrue(nextJS.contains("setTimeout(function() { window.morphSendUpdate(true); }, 80)"), "nextTrack must sync UI in 80ms")
+    }
 }
