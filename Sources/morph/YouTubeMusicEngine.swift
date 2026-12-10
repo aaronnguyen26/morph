@@ -601,6 +601,8 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     private var windowDelegate: PlayerWindowDelegate?
     private var resumeRetryWorkItems: [DispatchWorkItem] = []
     private var isResumeRequested: Bool = false
+    private var isPlaybackConfirmedInWebKit: Bool = false
+    private var pendingTerminationResumeTime: Double? = nil
     private var lastEnsurePlaybackAt: Date = .distantPast
     @Published public var activeProfile: YTMProfile? = nil
     
@@ -1256,6 +1258,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         )
         if playing {
             self.isResumeRequested = false
+            self.isPlaybackConfirmedInWebKit = true
+        } else {
+            self.isPlaybackConfirmedInWebKit = false
         }
         
         // Auto-sync playlists and quick picks immediately when transitioning from not signed in to signed in
@@ -1348,10 +1353,18 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     self?.evaluate("if (typeof window.morphSendUpdate === 'function') window.morphSendUpdate(true);")
                 }
-                // If watch URL was loaded directly, automatically start playback once page finishes loading
-                if url.contains("/watch") {
+                // If watch URL was loaded directly or a play was requested before page finished loading, start playback once Polymer mounts
+                if url.contains("/watch") || self.isResumeRequested {
+                    let resumeAt = self.pendingTerminationResumeTime
+                    self.pendingTerminationResumeTime = nil
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                        self?.play()
+                        guard let self = self else { return }
+                        if let resumeAt = resumeAt, resumeAt > 1.0 {
+                            self.seek(to: resumeAt)
+                        }
+                        if url.contains("/watch") || self.isResumeRequested {
+                            self.play()
+                        }
                     }
                 }
                 // Automatically fetch real library playlists and personalized quick picks
@@ -1381,7 +1394,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             self.isOffline = true
             self.connectionState = "Offline: No internet connection"
         } else {
-            self.connectionState = "Load failed: \(error.localizedDescription)"
+        self.connectionState = Self.friendlyErrorMessage(error)
         }
     }
     
@@ -1392,7 +1405,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             self.isOffline = true
             self.connectionState = "Offline: No internet connection"
         } else {
-            self.connectionState = "Load failed: \(error.localizedDescription)"
+            self.connectionState = Self.friendlyErrorMessage(error)
         }
     }
     
@@ -1412,17 +1425,31 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         let shouldResume = isResumeRequested || trackData.isPlaying
         let activeVid = trackData.videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let savedTime = trackData.currentTime
+        isPlaybackConfirmedInWebKit = false
         if let vid = activeVid, !vid.isEmpty,
            let url = URL(string: "https://music.youtube.com/watch?v=\(vid)") {
             if shouldResume {
                 isResumeRequested = true
+                if savedTime.isFinite && savedTime > 1.0 {
+                    pendingTerminationResumeTime = savedTime
+                }
             }
             webView.load(URLRequest(url: url))
             if shouldResume {
                 scheduleResumeRetries()
             }
         } else if webView.url != nil {
+            if shouldResume {
+                isResumeRequested = true
+                if savedTime.isFinite && savedTime > 1.0 {
+                    pendingTerminationResumeTime = savedTime
+                }
+            }
             webView.reload()
+            if shouldResume {
+                scheduleResumeRetries()
+            }
         } else {
             loadHome(for: self.activeProfile)
         }
@@ -1461,10 +1488,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         cancelResumeRetries()
         isResumeRequested = true
         guard !MorphEnvironment.isTestingEnvironment else { return }
-        for delay in [0.12, 0.40, 0.90] {
+        for delay in [0.12, 0.40, 0.90, 1.80, 2.80, 3.60] {
             let workItem = DispatchWorkItem { [weak self] in
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.isResumeRequested else { return }
+                    guard let self = self, self.isResumeRequested, !self.isPlaybackConfirmedInWebKit else { return }
                     self.ensurePlaybackAndSync()
                 }
             }
@@ -1481,6 +1508,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func play() {
         ensureHomeLoadedIfNeeded()
         isResumeRequested = true
+        isPlaybackConfirmedInWebKit = false
         trackData.isPlaying = true
         let script = """
         (function() {
@@ -1576,7 +1604,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
            let vid = trackData.videoId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !vid.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-                guard let self = self, self.isResumeRequested, !self.trackData.isPlaying else { return }
+                guard let self = self, self.isResumeRequested, !self.isPlaybackConfirmedInWebKit else { return }
                 if let currentVid = self.trackData.videoId, currentVid == vid {
                     self.play(videoId: vid, listId: nil)
                 }
@@ -1586,6 +1614,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     public func pause() {
         isResumeRequested = false
+        isPlaybackConfirmedInWebKit = false
         cancelResumeRetries()
         trackData.isPlaying = false
         let script = """
@@ -1629,6 +1658,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     public func stop() {
         isResumeRequested = false
+        isPlaybackConfirmedInWebKit = false
         cancelResumeRetries()
         trackData.isPlaying = false
         trackData.currentTime = 0
@@ -1699,12 +1729,35 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : (document.querySelector('#movie_player video, .html5-video-player video') || document.querySelector('video'));
                 var pState = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
                 if (p && typeof p.getPlayerState === 'function') {
-                    if (pState === 1 || pState === 3) { return; } // Already playing or actively buffering
+                    if (pState === 1 && v && !v.paused && !v.ended) {
+                        window._morphBufferingSince = 0;
+                        return;
+                    }
+                    if (pState === 3) {
+                        var nowBuf = Date.now();
+                        if (!window._morphBufferingSince) {
+                            window._morphBufferingSince = nowBuf;
+                            return;
+                        }
+                        if (nowBuf - window._morphBufferingSince < 4500) {
+                            return;
+                        }
+                        // Buffering stalled >= 4.5s: nudge player to recover stream
+                        window._morphBufferingSince = nowBuf;
+                        if (v && isFinite(v.currentTime) && typeof p.seekTo === 'function') {
+                            try { p.seekTo(v.currentTime, true); } catch(eSeekBuf) {}
+                        }
+                        if (typeof p.playVideo === 'function') {
+                            try { p.playVideo(); } catch(ePlayBuf) {}
+                        }
+                    } else {
+                        window._morphBufferingSince = 0;
+                    }
                     if ((pState === -1 || pState === 2 || pState === 5) && typeof p.playVideo === 'function') {
                         p.playVideo();
                     }
                 }
-                if (v && v.paused && !v.ended && pState !== 1 && pState !== 3) {
+                if (v && v.paused && !v.ended && pState !== 1) {
                     if (!window._morphWasAdPlaying) {
                         var wasMuted = v.muted;
                         window._morphIntendedPreUnlockMuted = wasMuted;
@@ -1952,7 +2005,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 }
 
                 // 5. Ensure video playback
-                var v = document.querySelector('video');
+                var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                 if (v && v.paused && !window._morphWasAdPlaying) {
                     var wasMuted = v.muted;
                     window._morphIntendedPreUnlockMuted = wasMuted;
@@ -1994,7 +2047,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             var target = \(clampedSeconds);
             if (!isFinite(target) || target < 0) target = 0;
             var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-            var v = document.querySelector('video');
+            var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             var knownDur = 0;
             if (p && typeof p.getDuration === 'function') {
                 var pd = p.getDuration();
@@ -2038,7 +2091,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     p.unMute();
                 }
             }
-            var v = document.querySelector('video');
+            var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             if (v) {
                 v.volume = vol;
                 if (window._morphWasAdPlaying) {
@@ -2059,7 +2112,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         let script = """
         (function() {
             var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-            var v = document.querySelector('video');
+            var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             var nextMuted = false;
             if (window._morphWasAdPlaying) {
                 nextMuted = !(window._morphPreAdMuted === true);
@@ -2102,7 +2155,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     p.unMute();
                 }
             }
-            var v = document.querySelector('video');
+            var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             if (v) {
                 if (window._morphWasAdPlaying) {
                     window._morphPreAdMuted = shouldMute;
@@ -2307,6 +2360,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     public func playQueueIndex(_ index: Int, videoId: String? = nil, title: String? = nil, artist: String? = nil) {
         ensureHomeLoadedIfNeeded()
         isResumeRequested = true
+        isPlaybackConfirmedInWebKit = false
         let cleanVid = videoId?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let vid = cleanVid, !vid.isEmpty,
            !(webView.url?.host?.hasSuffix("music.youtube.com") ?? false),
@@ -2324,7 +2378,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         (function() {
             window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
             var mySeq = window._morphPlaySeq;
-            var vReset = document.querySelector('video');
+            var vReset = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
@@ -2450,13 +2504,26 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             if (!played && targetVid) {
                 try {
                     var watchPath = '/watch?v=' + encodeURIComponent(targetVid);
-                    var link = document.createElement('a');
-                    link.href = watchPath;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    played = true;
-                } catch(eNav) {}
+                    var appEl = document.querySelector('ytmusic-app');
+                    if (appEl && typeof appEl.navigate === 'function') {
+                        appEl.navigate({ watchEndpoint: { videoId: targetVid } });
+                        played = true;
+                    } else {
+                        var link = document.createElement('a');
+                        link.className = 'yt-simple-endpoint';
+                        link.href = watchPath;
+                        if (appEl) {
+                            appEl.appendChild(link);
+                        } else {
+                            document.body.appendChild(link);
+                        }
+                        link.click();
+                        link.remove();
+                        played = true;
+                    }
+                } catch(eNav) {
+                    window.location.assign('https://music.youtube.com/watch?v=' + encodeURIComponent(targetVid));
+                }
             }
             
             // 3. WebKit Autoplay Unblocker & Watchdog Kickoff (only if not already playing or buffering)
@@ -2504,7 +2571,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
            let vid = trackData.videoId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !vid.isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in
-                guard let self = self, self.isResumeRequested, !self.trackData.isPlaying else { return }
+                guard let self = self, self.isResumeRequested, !self.isPlaybackConfirmedInWebKit else { return }
                 if let currentVid = self.trackData.videoId, currentVid == vid {
                     self.play(videoId: vid, listId: nil)
                 }
@@ -2676,6 +2743,43 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 return "YouTube Music didn't respond as expected. Please try again."
             }
         }
+    }
+
+    /// Maps any raw networking, HTTP, or decoding error into a user-friendly message
+    /// so technical codes like "HTTP 400" or "NSURLErrorDomain" never surface in the UI.
+    public static func friendlyErrorMessage(_ error: Error) -> String {
+        if let ytErr = error as? InnerTubeError, let desc = ytErr.errorDescription {
+            return desc
+        }
+        if let urlErr = error as? URLError {
+            switch urlErr.code {
+            case .notConnectedToInternet, .networkConnectionLost, .cannotFindHost, .cannotConnectToHost, .timedOut, .internationalRoamingOff, .dataNotAllowed, .dnsLookupFailed:
+                return "Unable to reach YouTube Music. Check your internet connection and try again."
+            default:
+                break
+            }
+        }
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && (
+            nsErr.code == NSURLErrorNotConnectedToInternet ||
+            nsErr.code == NSURLErrorNetworkConnectionLost ||
+            nsErr.code == NSURLErrorCannotFindHost ||
+            nsErr.code == NSURLErrorCannotConnectToHost ||
+            nsErr.code == NSURLErrorTimedOut
+        ) {
+            return "Unable to reach YouTube Music. Check your internet connection and try again."
+        }
+        let lower = error.localizedDescription.lowercased()
+        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") || lower.contains("sign in") {
+            return "Your YouTube Music session expired. Please sign in again."
+        }
+        if lower.contains("429") || lower.contains("rate limit") || lower.contains("too many requests") {
+            return "YouTube Music is busy right now. Please try again in a moment."
+        }
+        if lower.contains("offline") || lower.contains("internet") || lower.contains("network") || lower.contains("timed out") {
+            return "Unable to reach YouTube Music. Check your internet connection and try again."
+        }
+        return "Couldn't load this from YouTube Music right now. Please try again."
     }
     
     /// Test seam: when set, replaces the WebKit-backed network call.
@@ -2878,7 +2982,34 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         } else if MorphEnvironment.isTestingEnvironment {
             throw InnerTubeError.notReady
         } else {
-            (data, response) = try await URLSession.shared.data(for: request)
+            // Retry once on transient network blips or 429/5xx responses so playback & browsing stay seamless.
+            var lastNetworkError: Error?
+            var fetched: (Data, URLResponse)?
+            for attempt in 0..<2 {
+                do {
+                    let result = try await URLSession.shared.data(for: request)
+                    if let http = result.1 as? HTTPURLResponse,
+                       (http.statusCode == 429 || (500...599).contains(http.statusCode)),
+                       attempt == 0 {
+                        try? await Task.sleep(nanoseconds: 300_000_000)
+                        continue
+                    }
+                    fetched = result
+                    break
+                } catch let urlErr as URLError where attempt == 0 && (urlErr.code == .timedOut || urlErr.code == .networkConnectionLost) {
+                    lastNetworkError = urlErr
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                } catch {
+                    throw error
+                }
+            }
+            if let fetched {
+                (data, response) = fetched
+            } else if let lastNetworkError {
+                throw lastNetworkError
+            } else {
+                throw InnerTubeError.invalidResponse
+            }
         }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw InnerTubeError.http(http.statusCode)
@@ -3159,7 +3290,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 YTMUserOfflineStore.shared.savePlaylists(finalized, for: self.effectiveUserEmail)
             }
         } catch {
-            libraryError = error.localizedDescription
+            libraryError = Self.friendlyErrorMessage(error)
             let cached = YTMUserOfflineStore.shared.getStoredPlaylists(for: self.effectiveUserEmail)
             if !cached.isEmpty && self.userPlaylists.isEmpty {
                 self.userPlaylists = cached
@@ -3399,7 +3530,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 self.quickPicks = YTMParser.defaultQuickPicks
             }
         } catch {
-            self.quickPicksError = error.localizedDescription
+            self.quickPicksError = Self.friendlyErrorMessage(error)
             if self.quickPicks.isEmpty && !self.isSignedIn {
                 self.quickPicks = YTMParser.defaultQuickPicks
             }
@@ -3602,7 +3733,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         (function() {
             window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
             var mySeq = window._morphPlaySeq;
-            var vReset = document.querySelector('video');
+            var vReset = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
@@ -3644,7 +3775,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     if (typeof p.playVideo === 'function') {
                         p.playVideo();
                     }
-                    var v = document.querySelector('video');
+                    var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                     if (v && v.paused && !window._morphWasAdPlaying) {
                         var wasMuted = v.muted;
                         window._morphIntendedPreUnlockMuted = wasMuted;
@@ -3695,30 +3826,44 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             if (!played) {
                 try {
                     var watchPath = '/watch?v=' + encodeURIComponent(vid) + (listId ? ('&list=' + encodeURIComponent(listId)) : '');
-                    var link = document.createElement('a');
-                    link.href = watchPath;
-                    document.body.appendChild(link);
-                    link.click();
-                    link.remove();
-                    played = true;
+                    var appEl = document.querySelector('ytmusic-app');
+                    if (appEl && typeof appEl.navigate === 'function') {
+                        var ep = listId ? { videoId: vid, playlistId: listId } : { videoId: vid };
+                        appEl.navigate({ watchEndpoint: ep });
+                        played = true;
+                    } else {
+                        var link = document.createElement('a');
+                        link.className = 'yt-simple-endpoint';
+                        link.href = watchPath;
+                        if (appEl) {
+                            appEl.appendChild(link);
+                        } else {
+                            document.body.appendChild(link);
+                        }
+                        link.click();
+                        link.remove();
+                        played = true;
+                    }
                 } catch(eNav) {}
             }
             if (!played) {
                 // Fallback inside page: navigate to absolute canonical URL (never relative, which throws SyntaxError in WebKit)
                 var target = 'https://music.youtube.com/watch?v=' + encodeURIComponent(vid) + (listId ? ('&list=' + encodeURIComponent(listId)) : '');
-                window.location.href = target;
+                window.location.assign(target);
             }
             return false;
         })();
         """
         
         // If webView is already on music.youtube.com, evaluate the script
+        isResumeRequested = true
+        isPlaybackConfirmedInWebKit = false
         trackData.isPlaying = true
         if let host = webView.url?.host, host.hasSuffix("music.youtube.com") {
             evaluate(script)
             scheduleResumeRetries()
         } else {
-            // Initial cold load: construct full watch URL
+            // Initial cold load: construct full watch URL and schedule retries for Polymer hydration
             var comps = URLComponents(string: "https://music.youtube.com/watch")!
             var items = [URLQueryItem(name: "v", value: vid)]
             if let l = cleanList, !l.isEmpty {
@@ -3727,6 +3872,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             comps.queryItems = items
             if let url = comps.url {
                 webView.load(URLRequest(url: url))
+                scheduleResumeRetries()
             }
         }
     }
@@ -3738,7 +3884,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         (function() {
             window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
             var mySeq = window._morphPlaySeq;
-            var vReset = document.querySelector('video');
+            var vReset = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
@@ -3773,7 +3919,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         (function() {
             window._morphPlaySeq = (window._morphPlaySeq || 0) + 1;
             var mySeq = window._morphPlaySeq;
-            var vReset = document.querySelector('video');
+            var vReset = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
             if (vReset) { vReset._morphEndedNotified = false; }
             window._morphUserPaused = false;
             window._morphPauseLockoutUntil = 0;
@@ -3917,12 +4063,69 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     // MARK: - Browser-Based Authentication & Tab Management
     
+    public private(set) var didOpenBrowserForSignIn: Bool = false
+    
     /// Opens the Google / YouTube Music sign-in page in the user's external web browser.
     /// Once signed in, the user can close the browser tab, and Morph will wire YouTube Music directly.
     public func openSignInInBrowser() {
         let signInURLString = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"
         guard let url = URL(string: signInURLString) else { return }
+        didOpenBrowserForSignIn = true
         openInSystemBrowser(url: url)
+    }
+    
+    /// Closes any `music.youtube.com` or `accounts.google.com` tab in a running browser
+    /// (Chrome, Brave, Edge, Arc, or Safari) that was opened for Morph's browser sign-in flow.
+    public func closeBrowserSignInTabIfOpened() {
+        guard didOpenBrowserForSignIn else { return }
+        didOpenBrowserForSignIn = false
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        
+        let chromiumBrowsers: [(bundleId: String, appName: String)] = [
+            ("com.google.Chrome", "Google Chrome"),
+            ("com.brave.Browser", "Brave Browser"),
+            ("com.microsoft.edgemac", "Microsoft Edge"),
+            ("company.thebrowser.Browser", "Arc")
+        ].filter { !NSRunningApplication.runningApplications(withBundleIdentifier: $0.bundleId).isEmpty }
+        
+        for browser in chromiumBrowsers {
+            let script = """
+            tell application "\(browser.appName)"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        set theURL to (URL of t as text)
+                        if theURL contains "music.youtube.com" or theURL contains "accounts.google.com" then
+                            close t
+                            return true
+                        end if
+                    end repeat
+                end repeat
+                return false
+            end tell
+            """
+            if MorphAppleScriptRunner.runBoolean(script, timeout: 2.5) {
+                return
+            }
+        }
+        
+        let safariRunning = !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty
+        if safariRunning {
+            let safariScript = """
+            tell application "Safari"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        set theURL to (URL of t as text)
+                        if theURL contains "music.youtube.com" or theURL contains "accounts.google.com" then
+                            close t
+                            return true
+                        end if
+                    end repeat
+                end repeat
+                return false
+            end tell
+            """
+            _ = MorphAppleScriptRunner.runBoolean(safariScript, timeout: 2.5)
+        }
     }
     
     /// Opens YouTube Music directly in the external web browser.
@@ -4702,7 +4905,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     if (imgEl && imgEl.src && imgEl.src.indexOf('data:') !== 0) art = imgEl.src;
                 }
                 
-                var videoEl = document.querySelector('video');
+                var videoEl = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                 var playerEl = document.getElementById('movie_player') || document.querySelector('#movie_player');
                 
                 var videoId = '';
@@ -4749,15 +4952,19 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                             isAdPlaying = true;
                         }
                     }
-                    if (!isAdPlaying && (title.toLowerCase().indexOf('advertisement') !== -1 || /^\\s*ad\\s*$/i.test(title))) {
-                        isAdPlaying = true;
+                    if (!isAdPlaying && playerEl && typeof playerEl.getAdState === 'function') {
+                        try {
+                            if (playerEl.getAdState() === 1) { isAdPlaying = true; }
+                        } catch(eAdSt) {}
                     }
                 } catch(e) {}
                 
                 if (isAdPlaying) {
                     // 1. Audio Mute: Capture pre-ad mute state once before muting so we never lose user mute state
                     if (!window._morphWasAdPlaying && (window._morphPreAdMuted === null || window._morphPreAdMuted === undefined)) {
-                        window._morphPreAdMuted = videoEl ? Boolean(videoEl.muted) : (playerEl && typeof playerEl.isMuted === 'function' ? Boolean(playerEl.isMuted()) : false);
+                        window._morphPreAdMuted = window._morphAutoplayUnlocking
+                            ? Boolean(window._morphIntendedPreUnlockMuted)
+                            : (videoEl ? Boolean(videoEl.muted) : (playerEl && typeof playerEl.isMuted === 'function' ? Boolean(playerEl.isMuted()) : false));
                     }
                     if (videoEl && !videoEl.muted) {
                         videoEl.muted = true;
@@ -5539,7 +5746,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     _morphLastSendTime = now;
                     var data = getTrackInfo(force);
-                    var vCheck = document.querySelector('video');
+                    var vCheck = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                     var detectedMissedEnd = false;
                     if (!isEnded && vCheck && vCheck.ended && !vCheck._morphEndedNotified && !data.isAdPlaying && !window._morphUserPaused && window._morphTargetRepeatMode !== 'one') {
                         vCheck._morphEndedNotified = true;
@@ -5602,10 +5809,29 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     dismissModalsAndEnableAutoplay();
                     var p = document.getElementById('movie_player') || document.querySelector('#movie_player');
-                    var v = document.querySelector('video');
+                    var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                     if (p && typeof p.getPlayerState === 'function') {
                         var state = p.getPlayerState();
-                        if (state === 1 && v && !v.paused && !v.ended) { return; } // Already playing smoothly
+                        if (state === 1 && v && !v.paused && !v.ended) {
+                            window._morphBufferingSince = 0;
+                            return;
+                        }
+                        if (state === 3) {
+                            var nowBuf = Date.now();
+                            if (!window._morphBufferingSince) {
+                                window._morphBufferingSince = nowBuf;
+                            } else if (nowBuf - window._morphBufferingSince >= 4500) {
+                                window._morphBufferingSince = nowBuf;
+                                if (v && isFinite(v.currentTime) && typeof p.seekTo === 'function') {
+                                    try { p.seekTo(v.currentTime, true); } catch(eSB) {}
+                                }
+                                if (typeof p.playVideo === 'function') {
+                                    try { p.playVideo(); } catch(ePB) {}
+                                }
+                            }
+                        } else {
+                            window._morphBufferingSince = 0;
+                        }
                         // State -1: unstarted, 2: paused, 5: cued
                         if ((state === -1 || state === 2 || state === 5) && typeof p.playVideo === 'function') {
                             try { p.playVideo(); } catch(eP) {}
@@ -5615,19 +5841,29 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         try {
                             if (!window._morphWasAdPlaying) {
                                 var wasMuted = v.muted;
+                                window._morphIntendedPreUnlockMuted = wasMuted;
+                                window._morphAutoplayUnlocking = true;
                                 var pr = v.play();
-                                if (pr && typeof pr.catch === 'function') {
-                                    pr.catch(function() {
+                                if (pr && typeof pr.then === 'function') {
+                                    pr.then(function() {
+                                        window._morphAutoplayUnlocking = false;
+                                    }).catch(function() {
                                         v.muted = true;
                                         var pr2 = v.play();
                                         if (pr2 && typeof pr2.then === 'function') {
                                             pr2.then(function() {
-                                                setTimeout(function() {
-                                                    if (!window._morphWasAdPlaying) { v.muted = wasMuted; }
-                                                }, 120);
-                                            }).catch(function(){});
+                                                if (!window._morphWasAdPlaying) { v.muted = wasMuted; }
+                                                window._morphAutoplayUnlocking = false;
+                                            }).catch(function(){
+                                                if (!window._morphWasAdPlaying) { v.muted = wasMuted; }
+                                                window._morphAutoplayUnlocking = false;
+                                            });
+                                        } else {
+                                            window._morphAutoplayUnlocking = false;
                                         }
                                     });
+                                } else {
+                                    window._morphAutoplayUnlocking = false;
                                 }
                             } else {
                                 var prAd = v.play();
@@ -5668,7 +5904,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                     }
                     dismissModalsAndEnableAutoplay();
 
-                    var v = document.querySelector('video');
+                    var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                     // Repeat One: replay current video seamlessly
                     if (window._morphTargetRepeatMode === 'one' || (v && v.loop)) {
                         if (v) {
@@ -5816,7 +6052,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                 if (v && !v._morphListeners) {
                     v._morphListeners = true;
-                    ['loadstart', 'play', 'pause', 'timeupdate', 'ended', 'durationchange', 'volumechange', 'loadedmetadata', 'canplay', 'seeking', 'seeked', 'stalled'].forEach(function(evt) {
+                    ['loadstart', 'play', 'pause', 'timeupdate', 'ended', 'durationchange', 'volumechange', 'loadedmetadata', 'canplay', 'seeking', 'seeked', 'stalled', 'waiting', 'error'].forEach(function(evt) {
                         v.addEventListener(evt, function() {
                             dismissModalsAndEnableAutoplay();
                             
@@ -5834,7 +6070,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 }
                                 if (isAdNow) {
                                     if (window._morphPreAdMuted === null || window._morphPreAdMuted === undefined) {
-                                        window._morphPreAdMuted = Boolean(v.muted);
+                                        window._morphPreAdMuted = window._morphAutoplayUnlocking
+                                            ? Boolean(window._morphIntendedPreUnlockMuted)
+                                            : Boolean(v.muted);
                                     }
                                     window._morphWasAdPlaying = true;
                                     v.muted = true;
@@ -5874,7 +6112,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                                 ensureActivePlayback();
                                 return;
                             }
-                            if (evt === 'stalled' && !window._morphUserPaused && !v.ended) {
+                            if ((evt === 'stalled' || evt === 'waiting') && !window._morphUserPaused && !v.ended) {
+                                ensureActivePlayback();
+                            }
+                            if (evt === 'error' && !window._morphUserPaused && !v.ended) {
                                 ensureActivePlayback();
                             }
                             if (!isAdNow && (evt === 'loadedmetadata' || evt === 'canplay' || evt === 'durationchange') && window._morphPendingSeek) {
@@ -5965,17 +6206,21 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         }
                         
                         v._morphEndedNotified = true;
+                        var endedPlaySeq = window._morphPlaySeq || 0;
                         window.morphSendUpdate(true, true);
                         _morphWasPlayingBeforeTransition = true;
                         startTransitionWatchdog();
                         
-                        // If YouTube Music native player has not begun advancing after 2.5s, gently nudge forward
+                        // If Swift handleTrackEnded or YouTube Music native player has not begun advancing after 700ms, gently nudge forward
                         if (window._morphEndedFallbackTimer) {
                             clearTimeout(window._morphEndedFallbackTimer);
                         }
                         window._morphEndedFallbackTimer = setTimeout(function() {
                             window._morphEndedFallbackTimer = null;
-                            var vNow = document.querySelector('video');
+                            if ((window._morphPlaySeq || 0) !== endedPlaySeq) {
+                                return;
+                            }
+                            var vNow = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                             if (!window._morphWasAdPlaying && window._morphTargetRepeatMode !== 'one' && vNow && vNow.ended && !window._morphUserPaused) {
                                 triggerNextVideo();
                                 if (typeof window.morphSendUpdate === 'function') {
@@ -5994,7 +6239,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                         // Seamless Repeat One: loop back to 0 well before YTM gapless advance / MSE ended state
                         if (window._morphTargetRepeatMode === 'one' && !window._morphUserPaused && !window._morphWasAdPlaying) {
                             if (!v.loop) { v.loop = true; }
-                            if (isFinite(v.duration) && v.duration > 1.5 && v.currentTime >= v.duration - 0.50) {
+                            if (isFinite(v.duration) && v.duration > 1.5 && v.currentTime >= v.duration - 0.25) {
                                 var nowLoop = Date.now();
                                 if (!window._morphLastRepeatOneLoopAt || (nowLoop - window._morphLastRepeatOneLoopAt) > 1200) {
                                     window._morphLastRepeatOneLoopAt = nowLoop;
@@ -6064,7 +6309,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             var _morphIntervalTick = 0;
             setInterval(function() {
                 _morphIntervalTick++;
-                var v = document.querySelector('video');
+                var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : document.querySelector('video');
                 if (v && !v._morphEndedNotified && !window._morphUserPaused && !window._morphWasAdPlaying && window._morphTargetRepeatMode !== 'one') {
                     var atNaturalEnd = v.ended || (v.paused && isFinite(v.duration) && v.duration > 1.5 && v.currentTime >= v.duration - 0.15);
                     if (atNaturalEnd) {
