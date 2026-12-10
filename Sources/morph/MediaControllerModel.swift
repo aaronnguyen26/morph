@@ -141,6 +141,7 @@ public final class MediaControllerModel: ObservableObject {
     @Published public var userIntentionallyPaused: Bool = false
     private var stalledPlaybackCount: Int = 0
     private var lastObservedPlaybackTime: Double? = nil
+    private var playbackActivityToken: NSObjectProtocol? = nil
     public var isTestingSimulation: Bool = false
     
     public struct TargetTrack: Equatable {
@@ -160,6 +161,8 @@ public final class MediaControllerModel: ObservableObject {
     @Published public var trackTransitionLockoutUntil: Date? = nil
     private var stalePreviousTitle: String = ""
     private var lastTrackEndedTime: Date? = nil
+    private var lastEndedTrackNormalized: String = ""
+    private var transientPausedSince: Date? = nil
     private var playResumeLockoutUntil: Date? = nil
     private var curatedQueueVideoId: String? = nil
     private var upNextCurationTask: Task<Void, Never>? = nil
@@ -214,6 +217,7 @@ public final class MediaControllerModel: ObservableObject {
     @Published public var isWaitingForBrowserSignIn: Bool = false
     @Published public var isInlineSignInActive: Bool = false
     @Published public var browserAuthStatusMessage: String? = nil
+    private var browserSignInPollTask: Task<Void, Never>?
     private var searchTask: Task<Void, Never>?
     public private(set) var activeCatalogQuery: String = ""
     private var trackLoadTask: Task<Void, Never>?
@@ -301,9 +305,9 @@ public final class MediaControllerModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        Publishers.CombineLatest($isPlaying, $userIntentionallyPaused)
+        Publishers.CombineLatest3($isPlaying, $userIntentionallyPaused, $pendingTargetTrack)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] _ in
+            .sink { [weak self] _, _, _ in
                 self?.syncPlaybackTicker()
             }
             .store(in: &cancellables)
@@ -314,7 +318,7 @@ public final class MediaControllerModel: ObservableObject {
             startBrowserPolling()
             systemAudio.startMonitoring()
             if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
-                engine.setVolume(self.volume)
+                engine.setVolume(1.0)
                 if self.isMuted {
                     engine.setMuted(true)
                 }
@@ -325,12 +329,26 @@ public final class MediaControllerModel: ObservableObject {
     internal var isPlaybackTickerRunningForTesting: Bool { playbackTicker != nil }
 
     public func syncPlaybackTicker() {
-        let shouldRun = !isTestingEnvironment && (isPlaying || isEffectivelyPlaying) && !userIntentionallyPaused
+        let now = Date()
+        let isLoadingOrTransitioning = pendingTargetTrack != nil
+            || (playResumeLockoutUntil.map { now < $0 } ?? false)
+            || (trackTransitionLockoutUntil.map { now < $0 } ?? false)
+        let shouldRun = !isTestingEnvironment && (isPlaying || isEffectivelyPlaying || isLoadingOrTransitioning) && !userIntentionallyPaused
         if shouldRun {
+            if playbackActivityToken == nil {
+                playbackActivityToken = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                    reason: "Morph Music Playback"
+                )
+            }
             if playbackTicker == nil {
                 startPlaybackTicker()
             }
         } else {
+            if let token = playbackActivityToken {
+                ProcessInfo.processInfo.endActivity(token)
+                playbackActivityToken = nil
+            }
             playbackTicker?.cancel()
             playbackTicker = nil
         }
@@ -470,6 +488,7 @@ public final class MediaControllerModel: ObservableObject {
                     }
                     if self.userIntentionallyPaused {
                         self.playResumeLockoutUntil = nil
+                        self.transientPausedSince = nil
                         self.isPlaying = false
                         if data.isPlaying {
                             let eng = self.engine
@@ -479,9 +498,11 @@ public final class MediaControllerModel: ObservableObject {
                             }
                         }
                     } else if data.isPlaying {
+                        self.transientPausedSince = nil
                         self.isPlaying = true
                     } else if let lockout = self.playResumeLockoutUntil, now < lockout {
                         // Hold resumed UI state and nudge WebKit out of offscreen buffering/suspension while unpausing settles
+                        self.transientPausedSince = nil
                         self.isPlaying = true
                         if (!self.isTestingEnvironment || self.isTestingSimulation),
                            now.timeIntervalSince(self.lastEnsurePlaybackDispatchTime) >= 0.25 {
@@ -492,8 +513,9 @@ public final class MediaControllerModel: ObservableObject {
                                 eng.ensurePlayback()
                             }
                         }
-                    } else if wasInTransitionLockout && !self.userIntentionallyPaused && data.duration > 0 {
+                    } else if wasInTransitionLockout && !self.userIntentionallyPaused {
                         // Keep playing state active while WebKit finishes loading the newly requested track
+                        self.transientPausedSince = nil
                         self.isPlaying = true
                         if (!self.isTestingEnvironment || self.isTestingSimulation),
                            now.timeIntervalSince(self.lastEnsurePlaybackDispatchTime) >= 0.25 {
@@ -504,8 +526,21 @@ public final class MediaControllerModel: ObservableObject {
                                 eng.ensurePlayback()
                             }
                         }
+                    } else if self.isPlaying && (!self.isTestingEnvironment || self.isTestingSimulation) {
+                        // Don't immediately flip isPlaying = false on transient buffering/loading states.
+                        if self.transientPausedSince == nil {
+                            self.transientPausedSince = now
+                        }
+                        if let pausedSince = self.transientPausedSince, now.timeIntervalSince(pausedSince) >= 3.0 {
+                            self.playResumeLockoutUntil = nil
+                            self.transientPausedSince = nil
+                            self.isPlaying = false
+                        } else {
+                            self.isPlaying = true
+                        }
                     } else {
                         self.playResumeLockoutUntil = nil
+                        self.transientPausedSince = nil
                         self.isPlaying = false
                     }
 
@@ -538,11 +573,17 @@ public final class MediaControllerModel: ObservableObject {
                         self.duration = data.duration
                     }
                     
-                    // Stalled playback watchdog: if playing and has duration, but currentTime remains frozen at 0:
-                    if !self.userIntentionallyPaused && data.isPlaying && data.duration > 0 {
-                        if data.currentTime <= 0.05 && self.lastObservedPlaybackTime != nil && self.lastObservedPlaybackTime! <= 0.05 {
+                    // Stalled playback watchdog: if playing (or buffering/loading while not user-paused), detect frozen currentTime and trigger recovery:
+                    if !self.userIntentionallyPaused && (data.isPlaying || self.isPlaying) && (data.duration > 0 || self.pendingTargetTrack != nil) {
+                        if let lastTime = self.lastObservedPlaybackTime,
+                           abs(data.currentTime - lastTime) <= 0.05,
+                           (data.duration <= 0 || data.currentTime < max(0.5, data.duration - 0.5)) {
                             self.stalledPlaybackCount += 1
-                            if self.stalledPlaybackCount >= (self.isTestingSimulation ? 1 : 2) && (!self.isTestingEnvironment || self.isTestingSimulation) {
+                            if self.stalledPlaybackCount >= (self.isTestingSimulation ? 1 : 2),
+                               (!self.isTestingEnvironment || self.isTestingSimulation),
+                               now.timeIntervalSince(self.lastEnsurePlaybackDispatchTime) >= 0.25 {
+                                self.lastEnsurePlaybackDispatchTime = now
+                                self.stalledPlaybackCount = 0
                                 self.engine.ensurePlayback()
                             }
                         } else {
@@ -554,14 +595,14 @@ public final class MediaControllerModel: ObservableObject {
                         self.lastObservedPlaybackTime = nil
                     }
                     
-                    // Auto-correct YouTube Music player if web player drifted from the correlated volume (never overwrite user mute state during ads)
+                    // Keep YouTube Music web player at unity gain (1.0) so SystemAudioService is the single volume control (avoid double attenuation)
                     let isIncomingDirectActive = !data.title.isEmpty && data.title != "YouTube Music" && data.duration > 0
                     if isIncomingDirectActive && !self.isTestingEnvironment && data.duration > 0 && now.timeIntervalSince(self.lastVolumeAutoCorrectTime) >= 0.4 {
-                        let needsVolFix = abs(data.volume - self.volume) > 0.08
+                        let needsVolFix = abs(data.volume - 1.0) > 0.08
                         let needsMuteFix = (data.isMuted != self.isMuted)
                         if needsVolFix || needsMuteFix {
                             self.lastVolumeAutoCorrectTime = now
-                            let targetVol = self.volume
+                            let targetVol = 1.0
                             let targetMuted = self.isMuted
                             let eng = self.engine
                             DispatchQueue.main.async { [weak self] in
@@ -727,12 +768,18 @@ public final class MediaControllerModel: ObservableObject {
                 self.isSignedIn = signedIn
                 if signedIn && !prev {
                     self.isDirectEngineConnected = true
+                    let wasWaitingForBrowser = self.isWaitingForBrowserSignIn
                     self.isWaitingForBrowserSignIn = false
                     self.isInlineSignInActive = false
                     self.browserAuthStatusMessage = nil
                     self.libraryError = nil
+                    self.browserSignInPollTask?.cancel()
+                    self.browserSignInPollTask = nil
                     self.refreshPlaylists()
                     self.refreshQuickPicks()
+                    if wasWaitingForBrowser {
+                        self.activateMorphAfterBrowserSignIn()
+                    }
                 } else if !signedIn {
                     self.userEmail = nil
                     if !self.isDirectEngineActive {
@@ -746,12 +793,18 @@ public final class MediaControllerModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let self = self else { return }
+                let wasWaitingForBrowser = self.isWaitingForBrowserSignIn
                 withAnimation(MorphUniversalAnimation.stateExpansion) {
                     self.isInlineSignInActive = false
                     self.isWaitingForBrowserSignIn = false
                 }
+                self.browserSignInPollTask?.cancel()
+                self.browserSignInPollTask = nil
                 self.refreshPlaylists()
                 self.refreshQuickPicks()
+                if wasWaitingForBrowser {
+                    self.activateMorphAfterBrowserSignIn()
+                }
             }
             .store(in: &cancellables)
             
@@ -1062,13 +1115,26 @@ public final class MediaControllerModel: ObservableObject {
                 playQuickVibe("supermix")
                 return
             }
+            if let defaultPick = YTMParser.defaultQuickPicks.first {
+                if quickPicks.isEmpty {
+                    quickPicks = YTMParser.defaultQuickPicks
+                }
+                playQuickPick(defaultPick, startRadio: true)
+                return
+            }
+            isPlaying = false
+            playResumeLockoutUntil = nil
+            quickPicksError = "No track queued. Choose a song or playlist to play."
+            engine.ensureHomeLoadedIfNeeded()
+            return
         }
         userIntentionallyPaused = false
+        transientPausedSince = nil
         isPlaying = true
         playResumeLockoutUntil = Date().addingTimeInterval(4.5)
         engine.play()
         if !isAdPlaying && !engine.trackData.isAdPlaying {
-            engine.setVolume(volume)
+            engine.setVolume(1.0)
             if isMuted {
                 engine.setMuted(true)
             }
@@ -1083,6 +1149,7 @@ public final class MediaControllerModel: ObservableObject {
     
     public func pause() {
         playResumeLockoutUntil = nil
+        transientPausedSince = nil
         userIntentionallyPaused = true
         isPlaying = false
         engine.pause()
@@ -1096,6 +1163,7 @@ public final class MediaControllerModel: ObservableObject {
     
     public func stop() {
         playResumeLockoutUntil = nil
+        transientPausedSince = nil
         userIntentionallyPaused = true
         isPlaying = false
         currentTime = 0
@@ -1148,12 +1216,20 @@ public final class MediaControllerModel: ObservableObject {
             }
         }
         
-        // Debounce track ended triggers to prevent double advance
+        // Debounce track ended triggers to prevent double-skipping on track end
+        let incomingEndedTitle = engine.lastEndedTrackTitle.isEmpty ? engine.trackData.title : engine.lastEndedTrackTitle
+        let incomingNorm = Self.normalizeTitle(incomingEndedTitle)
         let now = Date()
-        if !force, let last = lastTrackEndedTime, now.timeIntervalSince(last) < 1.5 {
-            return
+        if !force, let last = lastTrackEndedTime {
+            if now.timeIntervalSince(last) < 1.5 {
+                return
+            }
+            if !incomingNorm.isEmpty && incomingNorm == lastEndedTrackNormalized && now.timeIntervalSince(last) < 4.0 {
+                return
+            }
         }
         lastTrackEndedTime = now
+        lastEndedTrackNormalized = incomingNorm
         
         if repeatMode == .one {
             userIntentionallyPaused = false
@@ -1256,7 +1332,7 @@ public final class MediaControllerModel: ObservableObject {
             if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
                 return active
             }
-            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, (playlist.isEmpty || activeTrackId(in: playlist) == nil) {
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, (playlist.isEmpty || activeTrackId(in: playlist) == nil), activeTrackId(in: sel.tracks) != nil {
                 return sel
             }
             return nil
@@ -1295,10 +1371,12 @@ public final class MediaControllerModel: ObservableObject {
                     playSongInContainer(firstItem, container: sel)
                     isNavigatingHistory = false
                     return
-                } else {
+                } else if activePlaybackPlaylist != nil {
                     isNavigatingHistory = false
                     stop()
                     return
+                } else {
+                    isNavigatingHistory = false
                 }
             }
         }
@@ -1338,7 +1416,7 @@ public final class MediaControllerModel: ObservableObject {
                     advanceToQueueItem(firstItem, index: 0)
                     isNavigatingHistory = false
                     return
-                } else if activePlaybackPlaylist != nil || isQueueCleared {
+                } else if isQueueCleared {
                     isNavigatingHistory = false
                     stop()
                     return
@@ -1462,7 +1540,7 @@ public final class MediaControllerModel: ObservableObject {
             if let active = activePlaybackPlaylist, !active.tracks.isEmpty, active.id != "pl_queue" {
                 return active
             }
-            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, (playlist.isEmpty || activeTrackId(in: playlist) == nil) {
+            if let sel = selectedPlaylist, !sel.tracks.isEmpty, sel.id != "pl_queue", rightDeckSection != .queue, (playlist.isEmpty || activeTrackId(in: playlist) == nil), activeTrackId(in: sel.tracks) != nil {
                 return sel
             }
             return nil
@@ -1649,13 +1727,13 @@ public final class MediaControllerModel: ObservableObject {
         let adActive = isAdPlaying || engine.trackData.isAdPlaying
         if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
             if !adActive {
-                engine.setVolume(volume)
+                engine.setVolume(1.0)
                 if volume > 0 && !isMuted {
                     engine.setMuted(false)
                 }
             }
         } else if !adActive {
-            executeBrowserVolume(volume)
+            executeBrowserVolume(1.0)
         }
         systemAudio.setSystemVolume(volume)
         triggerVolumeHUD()
@@ -1731,15 +1809,15 @@ public final class MediaControllerModel: ObservableObject {
         self.volume = clamped
         self.isMuted = newMuted
         
-        // Auto-correct YouTube Music player (never unmute an active ad)
+        // Keep web player at unity gain (1.0) and mirror mute state (never unmute an active ad)
         let adActive = isAdPlaying || engine.trackData.isAdPlaying
         if isDirectEngineActive || isDirectEngineConnected || !isBrowserConnected {
             if !adActive {
-                engine.setVolume(clamped)
+                engine.setVolume(1.0)
                 engine.setMuted(newMuted)
             }
         } else if !adActive {
-            executeBrowserVolume(clamped)
+            executeBrowserVolume(1.0)
             executeBrowserMute(newMuted)
         }
         triggerVolumeHUD()
@@ -1845,21 +1923,7 @@ public final class MediaControllerModel: ObservableObject {
     }
 
     public static func friendlyYouTubeErrorMessage(_ error: Error) -> String {
-        if let ytErr = error as? YouTubeMusicEngine.InnerTubeError, let desc = ytErr.errorDescription {
-            return desc
-        }
-        let raw = error.localizedDescription
-        let lower = raw.lowercased()
-        if lower.contains("401") || lower.contains("403") || lower.contains("unauthorized") || lower.contains("forbidden") {
-            return "Your YouTube Music session expired. Please sign in again."
-        }
-        if lower.contains("offline") || lower.contains("internet") || lower.contains("network") || lower.contains("timed out") {
-            return "Unable to reach YouTube Music. Check your internet connection and try again."
-        }
-        if lower.contains("http ") || lower.contains("nsurlerrordomain") || lower.contains("code=") {
-            return "Couldn't load this from YouTube Music right now. Please try again."
-        }
-        return raw.isEmpty ? "Couldn't load this from YouTube Music right now. Please try again." : raw
+        YouTubeMusicEngine.friendlyErrorMessage(error)
     }
     
     func applyLoadedTracks(_ page: YTMTrackPage, to pl: YTMPlaylist) {
@@ -1993,15 +2057,31 @@ public final class MediaControllerModel: ObservableObject {
             trackTransitionLockoutUntil = Date().addingTimeInterval(2.5)
         }
         
-        // Route to external browser session when internal engine is completely unauthenticated and browser is connected
-        if isBrowserConnected && !engine.isSignedIn && engine.accountTier == .unknown {
+        // Route to external browser session when internal engine is completely unauthenticated and browser is connected,
+        // falling back to direct in-app YouTubeMusicEngine playback if no external browser YTM tab exists.
+        if isBrowserConnected && !engine.isSignedIn && engine.accountTier == .unknown && !isTestingEnvironment {
             sourceName = "YouTube Music • Browser"
+            let fallbackToDirectEngine: @MainActor () -> Void = { [weak self] in
+                guard let self = self, !self.userIntentionallyPaused else { return }
+                self.isBrowserConnected = false
+                self.sourceName = "YouTube Music Direct"
+                if let vid = track.videoId, !vid.isEmpty {
+                    self.engine.play(videoId: vid, listId: listId, fallbackToRadio: false)
+                } else {
+                    let query = "\(track.title) \(track.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !query.isEmpty {
+                        self.playSearch(query)
+                    }
+                }
+            }
             if let vid = track.videoId, !vid.isEmpty {
-                executeBrowserPlayTrack(videoId: vid, listId: listId)
+                executeBrowserPlayTrack(videoId: vid, listId: listId, onNoTabFound: fallbackToDirectEngine)
             } else {
                 let query = "\(track.title) \(track.artist)".trimmingCharacters(in: .whitespacesAndNewlines)
                 if !query.isEmpty {
-                    executeBrowserSearch(query: query)
+                    executeBrowserSearch(query: query, onNoTabFound: fallbackToDirectEngine)
+                } else {
+                    fallbackToDirectEngine()
                 }
             }
         } else {
@@ -3517,19 +3597,98 @@ public final class MediaControllerModel: ObservableObject {
     
     // MARK: - Direct & Browser-Based Authentication & Tab Management
     public func openSignIn() {
+        beginBrowserSignIn(isSwitchingAccount: false)
+    }
+
+    private func beginBrowserSignIn(isSwitchingAccount: Bool) {
+        let wasSignedIn = isSignedIn || engine.isSignedIn
+        let previousEmail = userEmail ?? engine.userEmail
         withAnimation(MorphUniversalAnimation.stateExpansion) {
-            isInlineSignInActive = true
+            isInlineSignInActive = false
+            isWaitingForBrowserSignIn = true
         }
-        isWaitingForBrowserSignIn = true
-        browserAuthStatusMessage = "Sign in to Google via the Morph YouTube Music window."
-        engine.loadGoogleSignInInline()
-        if let ctrl = MorphController.shared {
-            NSApp.activate(ignoringOtherApps: true)
-            ctrl.panel?.ignoresMouseEvents = false
-            ctrl.panel?.makeKeyAndOrderFront(nil)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                let authWv = self.engine.effectiveAuthWebView
-                ctrl.panel?.makeFirstResponder(authWv)
+        browserAuthStatusMessage = "Waiting for sign-in in your browser..."
+        if !isTestingEnvironment {
+            engine.openSignInInBrowser()
+        }
+        startBrowserSignInPolling(
+            previousEmail: previousEmail,
+            wasSignedIn: isSwitchingAccount && wasSignedIn
+        )
+    }
+
+    private func startBrowserSignInPolling(previousEmail: String?, wasSignedIn: Bool) {
+        browserSignInPollTask?.cancel()
+        browserSignInPollTask = Task { @MainActor [weak self] in
+            // Poll every 2s for up to 120s (60 attempts)
+            for _ in 0..<60 {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled, let self = self, self.isWaitingForBrowserSignIn else { return }
+
+                await self.syncSessionFromBrowserAsync()
+
+                let currentEmail = self.engine.userEmail ?? self.userEmail
+                let newlySignedIn = !wasSignedIn && (self.isSignedIn || self.engine.isSignedIn)
+                let switchedAccount = wasSignedIn && currentEmail != nil && currentEmail != previousEmail
+                if newlySignedIn || switchedAccount {
+                    self.completeBrowserSignIn()
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self = self, self.isWaitingForBrowserSignIn else { return }
+            self.isWaitingForBrowserSignIn = false
+            self.browserAuthStatusMessage = "Browser sign-in timed out. Click \"I've Signed In\" after signing in."
+            self.browserSignInPollTask = nil
+        }
+    }
+
+    private func completeBrowserSignIn() {
+        browserSignInPollTask?.cancel()
+        browserSignInPollTask = nil
+        let wasWaiting = isWaitingForBrowserSignIn
+        withAnimation(MorphUniversalAnimation.stateExpansion) {
+            isWaitingForBrowserSignIn = false
+            isInlineSignInActive = false
+        }
+        browserAuthStatusMessage = nil
+        libraryError = nil
+        refreshPlaylists()
+        refreshQuickPicks()
+        if wasWaiting {
+            engine.closeBrowserSignInTabIfOpened()
+            activateMorphAfterBrowserSignIn()
+        }
+    }
+
+    private func activateMorphAfterBrowserSignIn() {
+        guard !isTestingEnvironment else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        if let panel = MorphController.shared?.panel {
+            panel.ignoresMouseEvents = false
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    public func cancelBrowserSignIn() {
+        browserSignInPollTask?.cancel()
+        browserSignInPollTask = nil
+        withAnimation(MorphUniversalAnimation.stateExpansion) {
+            isWaitingForBrowserSignIn = false
+            isInlineSignInActive = false
+        }
+        browserAuthStatusMessage = nil
+    }
+
+    public func checkBrowserSignInNow() {
+        browserAuthStatusMessage = "Checking browser session..."
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            await self.syncSessionFromBrowserAsync()
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            if self.isSignedIn || self.engine.isSignedIn {
+                self.completeBrowserSignIn()
+            } else {
+                self.browserAuthStatusMessage = "No active YouTube Music session found yet. Finish signing in on music.youtube.com, then try again."
             }
         }
     }
@@ -3582,6 +3741,8 @@ public final class MediaControllerModel: ObservableObject {
         songSearchQuery = ""
         activeSearchCategory = .all
         clearPlaylistSearch()
+        browserSignInPollTask?.cancel()
+        browserSignInPollTask = nil
         isWaitingForBrowserSignIn = false
         browserAuthStatusMessage = nil
         engine.signOut()
@@ -3606,7 +3767,7 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func addNewProfile() {
-        openSignIn()
+        beginBrowserSignIn(isSwitchingAccount: true)
     }
     
     public func importBrowserProfile(email: String, displayName: String) {
@@ -3623,13 +3784,19 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func openSignInInBrowser() {
-        // Direct in-app sign-in captures session cookies directly into Morph's engine.
-        // Directing to openSignIn() ensures the user's login is never isolated in an external browser.
-        openSignIn()
+        beginBrowserSignIn(isSwitchingAccount: false)
     }
     
     public func openInBrowser() {
         engine.openYouTubeMusicInBrowser()
+    }
+
+    public func syncSessionFromBrowserAsync() async {
+        await MainActor.run {
+            self.engine.syncSessionFromBrowser()
+            self.engine.checkAuthCookies()
+        }
+        await pollBrowserState()
     }
     
     public func syncSessionFromBrowser() {
@@ -4133,27 +4300,33 @@ public final class MediaControllerModel: ObservableObject {
         runBrowserJavaScriptAcrossTabs(js)
     }
     
-    public func executeBrowserPlayTrack(videoId: String, listId: String? = nil) {
+    public func executeBrowserPlayTrack(videoId: String, listId: String? = nil, onNoTabFound: (@MainActor () -> Void)? = nil) {
         guard !isTestingEnvironment else { return }
         let cleanVid = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanVid.isEmpty else { return }
+        guard !cleanVid.isEmpty else {
+            onNoTabFound?()
+            return
+        }
         var targetURL = "https://music.youtube.com/watch?v=\(cleanVid)"
         if let list = listId, !list.isEmpty {
             targetURL += "&list=\(list)"
         }
-        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: cleanVid, listId: listId)
+        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: cleanVid, listId: listId, onNoTabFound: onNoTabFound)
     }
     
-    public func executeBrowserSearch(query: String) {
+    public func executeBrowserSearch(query: String, onNoTabFound: (@MainActor () -> Void)? = nil) {
         guard !isTestingEnvironment else { return }
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !clean.isEmpty else { return }
+        guard !clean.isEmpty else {
+            onNoTabFound?()
+            return
+        }
         let encoded = clean.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clean
         let targetURL = "https://music.youtube.com/search?q=\(encoded)"
-        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: nil, listId: nil)
+        runBrowserNavigationAcrossTabs(targetURL: targetURL, videoId: nil, listId: nil, onNoTabFound: onNoTabFound)
     }
     
-    private func runBrowserNavigationAcrossTabs(targetURL: String, videoId: String?, listId: String? = nil) {
+    private func runBrowserNavigationAcrossTabs(targetURL: String, videoId: String?, listId: String? = nil, onNoTabFound: (@MainActor () -> Void)? = nil) {
         guard !isTestingEnvironment else { return }
         let chromiumApps: [(bundleId: String, appName: String)] = [
             ("com.google.Chrome", "Google Chrome"),
@@ -4186,10 +4359,10 @@ public final class MediaControllerModel: ObservableObject {
                         if (URL of t) contains "music.youtube.com" then
                             try
                                 execute t javascript "\(escapedJS)"
-                                return
+                                return "navigated"
                             on error
                                 set URL of t to "\(targetURL)"
-                                return
+                                return "navigated"
                             end try
                         end if
                     end repeat
@@ -4206,10 +4379,10 @@ public final class MediaControllerModel: ObservableObject {
                         if (URL of t) contains "music.youtube.com" then
                             try
                                 do JavaScript "\(escapedJS)" in t
-                                return
+                                return "navigated"
                             on error
                                 set URL of t to "\(targetURL)"
-                                return
+                                return "navigated"
                             end try
                         end if
                     end repeat
@@ -4218,10 +4391,18 @@ public final class MediaControllerModel: ObservableObject {
             """)
         }
         
-        guard !appScripts.isEmpty else { return }
+        guard !appScripts.isEmpty else {
+            onNoTabFound?()
+            return
+        }
         let combinedScript = appScripts.joined(separator: "\n")
         Task.detached(priority: .utility) {
-            _ = MorphAppleScriptRunner.run(combinedScript, timeout: 2.5)
+            let output = MorphAppleScriptRunner.run(combinedScript, timeout: 2.5)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if output != "navigated" {
+                await MainActor.run {
+                    onNoTabFound?()
+                }
+            }
         }
     }
     
