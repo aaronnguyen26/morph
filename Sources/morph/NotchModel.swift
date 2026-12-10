@@ -643,9 +643,38 @@ public final class NotchModel: ObservableObject {
         }
     }
     
+    /// True when a track is actively loading, buffering, or transitioning.
+    public var isGlassMusicLoading: Bool {
+        guard !media.userIntentionallyPaused else { return false }
+        return media.isLoadingTracks
+            || media.pendingTargetTrack != nil
+            || (media.trackTransitionLockoutUntil ?? .distantPast) > Date()
+    }
+    
+    /// True when playback or track loading has errored or stalled before starting.
+    public var isGlassMusicErrored: Bool {
+        if media.tracksError != nil || media.libraryError != nil {
+            return true
+        }
+        let trimmedTitle = media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasLoadedTrack = !trimmedTitle.isEmpty && trimmedTitle != "YouTube Music" && trimmedTitle != "YouTube Music Connected"
+        return hasLoadedTrack && !isGlassMusicPlaying && !media.isPlaying && !media.userIntentionallyPaused && !isGlassMusicLoading && media.currentTime <= 0
+    }
+    
+    /// True whenever music is playing, loading/buffering, paused with an active track, or errored.
+    /// Remains false when truly idle (no track loaded, or explicitly stopped with no pending/error state).
+    public var isMusicSessionActive: Bool {
+        if isGlassMusicPlaying || media.isPlaying || isGlassMusicLoading || isGlassMusicErrored {
+            return true
+        }
+        let trimmedTitle = media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasLoadedTrack = !trimmedTitle.isEmpty && trimmedTitle != "YouTube Music" && trimmedTitle != "YouTube Music Connected"
+        return hasLoadedTrack && (media.currentTime > 0 || !media.userIntentionallyPaused)
+    }
+    
     public var isBackgroundMusicActive: Bool {
         guard isFeatureEnabled(.music) else { return false }
-        if isGlassMusicPlaying || media.isPlaying { return true }
+        if isMusicSessionActive { return true }
         if case .media = activeBackgroundTaskPill { return true }
         return false
     }
@@ -1189,7 +1218,7 @@ public final class NotchModel: ObservableObject {
         }
         
         let timerRunning = pomodoro.isRunning || (isPomodoroSessionActive && pomodoro.timeRemaining > 0 && !pomodoro.isCompleted)
-        let musicPlaying = media.isPlaying
+        let musicPlaying = media.isPlaying || isMusicSessionActive
         let calendarAlert = calendar.showNotchAlert
         
         if timerRunning && musicPlaying {
@@ -1268,7 +1297,7 @@ public final class NotchModel: ObservableObject {
         if isBackgroundDropActive { result.append(.drops) }
         if isGlassTimerActive && isFeatureEnabled(.timer) { result.append(.timer) }
         if isBackgroundCalendarActive { result.append(.calendar) }
-        if isGlassMusicPlaying && isFeatureEnabled(.music) { result.append(.music) }
+        if isMusicSessionActive && isFeatureEnabled(.music) { result.append(.music) }
         if isBackgroundFormActive { result.append(.forms) }
         if isBackgroundNotesActive { result.append(.notes) }
         return result
@@ -1381,7 +1410,8 @@ public final class NotchModel: ObservableObject {
                 return 176
             }
         case .prompt, .timer, .calendar, .music, .notes, .forms, .drops, .reply, .profile:
-            if glassIslandState == .music && media.isInlineSignInActive {
+            if (glassIslandState == .music && media.isInlineSignInActive) ||
+               (glassIslandState == .calendar && calendar.isInlineSignInActive) {
                 return 480
             }
             return 460
@@ -1420,7 +1450,7 @@ public final class NotchModel: ObservableObject {
         case .timer:
             return topInset + 214
         case .calendar:
-            return topInset + 264
+            return topInset + (calendar.isInlineSignInActive ? 516 : 264)
         case .music:
             return topInset + (media.isInlineSignInActive ? 516 : 340)
         case .notes:
@@ -2274,6 +2304,10 @@ public final class NotchModel: ObservableObject {
         self.isSpotlightBarActive = false
         self.isHovered = false
         self.media.isProfileSwitcherOpen = false
+        self.calendar.isAccountSwitcherOpen = false
+        if self.calendar.isInlineSignInActive {
+            self.calendar.cancelInlineSignIn()
+        }
         if !isPomodoroSessionActive {
             self.isExpanded = false
         }
@@ -2575,6 +2609,23 @@ public final class NotchModel: ObservableObject {
                     MorphController.shared?.panel.makeKeyAndOrderFront(nil)
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                         let wv = YouTubeMusicEngine.shared.effectiveAuthWebView
+                        MorphController.shared?.panel.makeFirstResponder(wv)
+                    }
+                }
+            }
+            .store(in: &cancellables)
+        
+        calendar.$isInlineSignInActive
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] active in
+                guard let self = self, self.glassIslandState == .calendar else { return }
+                MorphController.shared?.updatePanelGeometry(animate: true)
+                if active {
+                    NSApp.activate(ignoringOtherApps: true)
+                    MorphController.shared?.panel.ignoresMouseEvents = false
+                    MorphController.shared?.panel.makeKeyAndOrderFront(nil)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                        let wv = GoogleCalendarEngine.shared.authWebView
                         MorphController.shared?.panel.makeFirstResponder(wv)
                     }
                 }
@@ -3075,6 +3126,10 @@ public final class NotchModel: ObservableObject {
             self.isGlassIslandPinned = false
             self.glassPromptText = ""
             self.media.isProfileSwitcherOpen = false
+            self.calendar.isAccountSwitcherOpen = false
+            if self.calendar.isInlineSignInActive {
+                self.calendar.cancelInlineSignIn()
+            }
             if isGlassIslandEnabled {
                 self.isExpanded = false
                 self.isHovered = false

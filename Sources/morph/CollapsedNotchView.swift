@@ -240,12 +240,23 @@ private struct SingleFeatureRightEar: View {
                     .onTapGesture { IdleFeatureActions.openFeature(.timer, model: model) }
             case .music:
                 HStack(spacing: 6) {
-                    GlassIslandEqualizerView(
-                        isPlaying: model.isGlassMusicPlaying,
-                        height: 12,
-                        barColor: Color(hex: model.featureTintColorHex(.music)),
-                        animateContinuously: true
-                    )
+                    if model.isGlassMusicLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.75)
+                            .tint(.white)
+                    } else if model.isGlassMusicErrored {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(Color(hex: "#FF9F0A"))
+                    } else {
+                        GlassIslandEqualizerView(
+                            isPlaying: model.isGlassMusicPlaying,
+                            height: 12,
+                            barColor: Color(hex: model.featureTintColorHex(.music)),
+                            animateContinuously: true
+                        )
+                    }
                     Button(action: {
                         MorphHaptics.generic()
                         model.toggleGlassMusicPlay()
@@ -372,12 +383,23 @@ private struct CompactFeaturePillContent: View {
                         .foregroundColor(.white.opacity(0.92))
                         .lineLimit(1)
                         .truncationMode(.tail)
-                    GlassIslandEqualizerView(
-                        isPlaying: model.isGlassMusicPlaying,
-                        height: 11,
-                        barColor: Color(hex: model.featureTintColorHex(.music)),
-                        animateContinuously: true
-                    )
+                    if model.isGlassMusicLoading {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.7)
+                            .tint(.white)
+                    } else if model.isGlassMusicErrored {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(Color(hex: "#FF9F0A"))
+                    } else {
+                        GlassIslandEqualizerView(
+                            isPlaying: model.isGlassMusicPlaying,
+                            height: 11,
+                            barColor: Color(hex: model.featureTintColorHex(.music)),
+                            animateContinuously: true
+                        )
+                    }
                 }
             case .calendar:
                 HStack(spacing: 5) {
@@ -619,6 +641,10 @@ private enum IdleFeatureActions {
 @MainActor
 private enum IdleFeatureFormatters {
     static func musicTitle(model: NotchModel) -> String {
+        if let pending = model.media.pendingTargetTrack {
+            let pendingTitle = pending.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pendingTitle.isEmpty { return pendingTitle }
+        }
         let live = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         if !live.isEmpty { return live }
         return model.currentGlassTrack?.title ?? "Music"

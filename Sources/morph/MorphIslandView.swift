@@ -32,6 +32,8 @@ public struct MorphIslandView: View {
     @State private var draftEventCalendarId: String = ""
     @State private var draftEventCalendarName: String = ""
     @State private var draftEventColorHex: String = "#3b6fb5"
+    @State private var draftEventAccountEmail: String = ""
+    @State private var draftEventAttendeesText: String = ""
     @FocusState private var isSpotlightFocused: Bool
     @FocusState private var isPillEditFocused: Bool
     @FocusState private var isGlassMusicSearchFocused: Bool
@@ -3343,21 +3345,177 @@ public struct MorphIslandView: View {
     }
     
     private var glassCalendarView: some View {
-        Group {
-            if isAddingGlassEvent {
-                design2FullSpaceAddView
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-            } else {
-                design2CalendarBentoView
-                    .transition(.opacity)
+        ZStack(alignment: .topTrailing) {
+            Group {
+                if model.calendar.isInlineSignInActive {
+                    glassCalendarInlineSignInView
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                } else if isAddingGlassEvent {
+                    design2FullSpaceAddView
+                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                } else {
+                    design2CalendarBentoView
+                        .transition(.opacity)
+                }
+            }
+            .padding(.horizontal, 4)
+            
+            if model.calendar.isAccountSwitcherOpen && !model.calendar.isInlineSignInActive {
+                Color.black.opacity(0.01)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                            model.calendar.isAccountSwitcherOpen = false
+                        }
+                    }
+                
+                CalendarAccountSwitcherView(calendar: model.calendar) {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        model.calendar.isAccountSwitcherOpen = false
+                    }
+                }
+                .padding(.top, 28)
+                .padding(.trailing, 8)
+                .transition(.asymmetric(
+                    insertion: .scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity),
+                    removal: .scale(scale: 0.94, anchor: .topTrailing).combined(with: .opacity)
+                ))
+                .zIndex(999)
             }
         }
-        .padding(.horizontal, 4)
         .onAppear {
             model.glassSelectedDayIndex = model.glassTodayDayIndex
             model.calendar.goToToday()
             if !MorphEnvironment.isTestingEnvironment {
                 model.calendar.syncWithGoogle()
+            }
+        }
+    }
+    
+    // MARK: - Direct In-Morph Google Calendar Sign-In View (Matches YT Music Inline Sign-In)
+    private var glassCalendarInlineSignInView: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    if GoogleCalendarEngine.shared.authWebView.canGoBack {
+                        GoogleCalendarEngine.shared.authWebView.goBack()
+                    } else {
+                        model.calendar.cancelInlineSignIn()
+                    }
+                }) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .help("Back")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    GoogleCalendarEngine.shared.authWebView.reload()
+                }) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .help("Reload")
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.calendar.openCurrentOAuthInBrowser()
+                }) {
+                    Image(systemName: "safari")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.80))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.10)))
+                }
+                .buttonStyle(.plain)
+                .help("Open in Safari / Default Browser")
+                
+                Spacer()
+                
+                HStack(spacing: 5) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(Color(hex: "#4285f4"))
+                    Text("Connect Google Calendar")
+                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.90))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.10))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
+                )
+                
+                Spacer()
+                
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.calendar.cancelInlineSignIn()
+                }) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.85))
+                        .frame(width: 24, height: 24)
+                        .background(Circle().fill(Color.white.opacity(0.14)))
+                }
+                .buttonStyle(.plain)
+                .help("Cancel")
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 2)
+            .frame(height: 28)
+            
+            ZStack {
+                MorphYTMInlineWebViewRepresentable(webView: GoogleCalendarEngine.shared.authWebView)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .stroke(Color.white.opacity(0.15), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    )
+                
+                if model.calendar.isAuthSuccessShowing {
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 36, weight: .semibold))
+                            .foregroundColor(Color(hex: "#34a853"))
+                        Text("Calendar Connected")
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundColor(.white)
+                        if let email = model.calendar.lastAuthenticatedEmail {
+                            Text(email)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(.white.opacity(0.75))
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color(hex: "#121318").opacity(0.92))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 8)
+        .onAppear {
+            NSApp.activate(ignoringOtherApps: true)
+            if let ctrl = MorphController.shared {
+                ctrl.panel?.ignoresMouseEvents = false
+                ctrl.panel?.makeKeyAndOrderFront(nil)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                    ctrl.panel?.makeFirstResponder(GoogleCalendarEngine.shared.authWebView)
+                }
             }
         }
     }
@@ -3411,17 +3569,19 @@ public struct MorphIslandView: View {
                     glassNavButton(icon: "chevron.left", help: "Previous") {
                         model.calendar.previousPeriod()
                     }
+                    let isTodaySelected = Calendar.current.isDateInToday(selectedDate)
                     Button(action: {
                         MorphHaptics.alignment()
                         model.calendar.goToToday()
                     }) {
                         Text("Today")
                             .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                            .foregroundColor(.white.opacity(0.88))
+                            .foregroundColor(isTodaySelected ? .white.opacity(0.65) : .white)
                             .frame(width: 38, height: 20)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                            .background(Capsule().fill(isTodaySelected ? Color.white.opacity(0.08) : Color.white.opacity(0.16)))
                     }
                     .buttonStyle(.plain)
+                    .help("Jump to Today")
                     glassNavButton(icon: "chevron.right", help: "Next") {
                         model.calendar.nextPeriod()
                     }
@@ -3443,8 +3603,38 @@ public struct MorphIslandView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Add Event or Task")
+                
+                // Accounts / Sign-In Switcher Button (matches YT Music Profile Button)
+                glassCalendarAccountButton
             }
             .frame(height: 28)
+
+            if let authErr = model.calendar.accountAuthError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(Color(hex: "#ffb4ab"))
+                    Text(authErr)
+                        .font(.system(size: 10, weight: .medium, design: .rounded))
+                        .foregroundColor(Color(hex: "#ffb4ab"))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button(action: { model.calendar.accountAuthError = nil }) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(Color(hex: "#ffb4ab").opacity(0.85))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Dismiss error")
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(hex: "#93000a").opacity(0.45))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color(hex: "#ffb4ab").opacity(0.28), lineWidth: 0.6))
+                )
+            }
 
             // View Content
             switch model.calendar.viewMode {
@@ -3471,6 +3661,128 @@ public struct MorphIslandView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private var glassCalendarAccountButton: some View {
+        Button(action: {
+            MorphHaptics.levelChange()
+            if model.calendar.accounts.isEmpty && !model.calendar.isSignedIn {
+                model.calendar.openInlineSignIn()
+            } else {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+                    model.calendar.isAccountSwitcherOpen.toggle()
+                }
+            }
+        }) {
+            if model.calendar.accounts.isEmpty && !model.calendar.isSignedIn {
+                HStack(spacing: 4) {
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("Sign In")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                }
+                .foregroundColor(.white)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(
+                    Capsule()
+                        .fill(Color.white.opacity(0.12))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.7))
+                )
+                .contentShape(Capsule())
+            } else {
+                let totalCount = model.calendar.accounts.count
+                let visibleCount = model.calendar.accounts.filter(\.isVisible).count
+                let allHidden = totalCount > 0 && visibleCount == 0
+                HStack(spacing: 3.5) {
+                    if model.calendar.isSyncing {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.65)
+                    } else {
+                        Image(systemName: allHidden ? "eye.slash" : "person.2.fill")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundColor(allHidden ? Color(hex: "#f6bf26") : .white.opacity(0.90))
+                    }
+                    if totalCount > 0 {
+                        Text(visibleCount < totalCount ? "\(visibleCount)/\(totalCount)" : "\(totalCount)")
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(allHidden ? Color(hex: "#f6bf26") : .white.opacity(0.85))
+                    }
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 24)
+                .background(
+                    Capsule()
+                        .fill(model.calendar.isAccountSwitcherOpen ? Color.white.opacity(0.22) : Color.white.opacity(0.12))
+                        .overlay(Capsule().stroke(allHidden ? Color(hex: "#f6bf26").opacity(0.45) : Color.white.opacity(0.22), lineWidth: 0.7))
+                )
+                .contentShape(Capsule())
+            }
+        }
+        .buttonStyle(.plain)
+        .help(model.calendar.accounts.isEmpty && !model.calendar.isSignedIn ? "Sign in to Google Calendar" : "Manage & Toggle Google Calendars")
+    }
+    
+    private var areAllCalendarAccountsHidden: Bool {
+        !model.calendar.accounts.isEmpty && model.calendar.accounts.allSatisfy { !$0.isVisible }
+    }
+    
+    private var design2AllHiddenCard: some View {
+        VStack(spacing: 8) {
+            Spacer(minLength: 0)
+            Image(systemName: "eye.slash")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(.white.opacity(0.55))
+            Text("All Calendars Hidden")
+                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                .foregroundColor(.white.opacity(0.90))
+            Text("Turn on at least one Google Calendar to view events.")
+                .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                .foregroundColor(.white.opacity(0.58))
+                .multilineTextAlignment(.center)
+            HStack(spacing: 8) {
+                Button(action: {
+                    MorphHaptics.alignment()
+                    withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                        for acct in model.calendar.accounts {
+                            model.calendar.setAccountVisibility(email: acct.email, isVisible: true)
+                        }
+                    }
+                }) {
+                    Text("Show All Calendars")
+                        .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.white.opacity(0.16)).overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 0.7)))
+                }
+                .buttonStyle(.plain)
+                
+                Button(action: {
+                    MorphHaptics.alignment()
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                        model.calendar.isAccountSwitcherOpen = true
+                    }
+                }) {
+                    Text("Manage")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.80))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.6))
+        )
     }
 
     private func design2HeaderTitle(for selectedDate: Date) -> String {
@@ -3509,6 +3821,8 @@ public struct MorphIslandView: View {
 
         if !model.calendar.isSignedIn && allItems.isEmpty {
             calendarEmptyOrSignInCard
+        } else if areAllCalendarAccountsHidden && allItems.isEmpty {
+            design2AllHiddenCard
         } else if allItems.isEmpty {
             design2ScheduleClearCard(for: selectedDate)
         } else {
@@ -3541,85 +3855,84 @@ public struct MorphIslandView: View {
                 let timedEvents = allItems.filter { !isCalendarTaskItem($0) }
                 let taskItems = allItems.filter { isCalendarTaskItem($0) }
 
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    model.calendar.selectedDate = date
-                    model.calendar.displayedMonth = date
-                }) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 4) {
-                            Text(dayFmt.string(from: date).uppercased())
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundColor(isToday ? Color(hex: "#6ab7ff") : .white.opacity(0.50))
-                            Text("\(cal.component(.day, from: date))")
-                                .font(.system(size: 12, weight: .semibold, design: .rounded))
-                                .foregroundColor(.white)
-                            Spacer()
-                            if isToday {
-                                Circle()
-                                    .fill(Color(hex: "#6ab7ff"))
-                                    .frame(width: 5, height: 5)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 4) {
+                        Text(dayFmt.string(from: date).uppercased())
+                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .foregroundColor(isToday ? Color(hex: "#6ab7ff") : .white.opacity(0.55))
+                        Text("\(cal.component(.day, from: date))")
+                            .font(.system(size: 12, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                        Spacer()
+                        if isToday {
+                            Circle()
+                                .fill(Color(hex: "#6ab7ff"))
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+
+                    if timedEvents.isEmpty && taskItems.isEmpty {
+                        Spacer(minLength: 0)
+                        Text(areAllCalendarAccountsHidden ? "Hidden" : "Clear")
+                            .font(.system(size: 10, weight: .regular, design: .rounded))
+                            .foregroundColor(.white.opacity(0.50))
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        Spacer(minLength: 0)
+                    } else {
+                        ScrollView(.vertical, showsIndicators: false) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(timedEvents, id: \.uniqueRenderID) { event in
+                                    let dotHex = event.colorHex ?? model.calendar.accountColorHex(for: event.accountEmail) ?? "#6ab7ff"
+                                    Button(action: { openDesign2Editor(for: event) }) {
+                                        HStack(spacing: 5) {
+                                            Circle()
+                                                .fill(Color(hex: dotHex))
+                                                .frame(width: 5, height: 5)
+                                            Text(event.isAllDay ? "All" : shortTimeFmt.string(from: event.startTime))
+                                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                                .foregroundColor(.white.opacity(0.55))
+                                            Text(event.title.isEmpty ? "Event" : event.title)
+                                                .font(.system(size: 10, weight: .medium, design: .rounded))
+                                                .foregroundColor(.white.opacity(0.90))
+                                                .lineLimit(1)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("\(event.title) • \(event.formattedTimeRange)\(event.accountEmail.map { " (\($0))" } ?? "")")
+                                }
                             }
                         }
 
-                        if timedEvents.isEmpty && taskItems.isEmpty {
-                            Spacer(minLength: 0)
-                            Text("Clear")
-                                .font(.system(size: 10, weight: .regular, design: .rounded))
-                                .foregroundColor(.white.opacity(0.35))
-                                .frame(maxWidth: .infinity, alignment: .center)
-                            Spacer(minLength: 0)
-                        } else {
-                            ScrollView(.vertical, showsIndicators: false) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    ForEach(timedEvents) { event in
-                                        let dotHex = event.colorHex ?? "#6ab7ff"
-                                        Button(action: { openDesign2Editor(for: event) }) {
-                                            HStack(spacing: 5) {
-                                                Circle()
-                                                    .fill(Color(hex: dotHex))
-                                                    .frame(width: 5, height: 5)
-                                                Text(event.isAllDay ? "All" : shortTimeFmt.string(from: event.startTime))
-                                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                                    .foregroundColor(.white.opacity(0.50))
-                                                Text(event.title.isEmpty ? "Event" : event.title)
-                                                    .font(.system(size: 10, weight: .medium, design: .rounded))
-                                                    .foregroundColor(.white.opacity(0.90))
-                                                    .lineLimit(1)
-                                            }
-                                            .contentShape(Rectangle())
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                            }
-
-                            if !taskItems.isEmpty {
-                                Spacer(minLength: 2)
-                                HStack(spacing: 4) {
-                                    Image(systemName: "checkmark.circle")
-                                        .font(.system(size: 8.5))
-                                        .foregroundColor(.white.opacity(0.55))
-                                    Text("\(taskItems.count) \(taskItems.count == 1 ? "task" : "tasks")")
-                                        .font(.system(size: 9, weight: .medium, design: .rounded))
-                                        .foregroundColor(.white.opacity(0.55))
-                                }
+                        if !taskItems.isEmpty {
+                            Spacer(minLength: 2)
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle")
+                                    .font(.system(size: 8.5))
+                                    .foregroundColor(.white.opacity(0.55))
+                                Text("\(taskItems.count) \(taskItems.count == 1 ? "task" : "tasks")")
+                                    .font(.system(size: 9, weight: .medium, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.55))
                             }
                         }
                     }
-                    .padding(8)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(Color.white.opacity(isSelected ? 0.07 : 0.04))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(Color.white.opacity(isSelected ? 0.22 : 0.08), lineWidth: isSelected ? 0.8 : 0.6)
-                            )
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .padding(8)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color.white.opacity(isSelected ? 0.07 : 0.04))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color.white.opacity(isSelected ? 0.22 : 0.08), lineWidth: isSelected ? 0.8 : 0.6)
+                        )
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .onTapGesture {
+                    MorphHaptics.levelChange()
+                    model.calendar.selectedDate = date
+                    model.calendar.displayedMonth = date
+                }
             }
         }
     }
@@ -3653,16 +3966,16 @@ public struct MorphIslandView: View {
 
                 if allItems.isEmpty {
                     Spacer(minLength: 0)
-                    Text("No events or tasks")
+                    Text(areAllCalendarAccountsHidden ? "All calendars hidden" : "No events or tasks")
                         .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                        .foregroundColor(.white.opacity(0.42))
+                        .foregroundColor(.white.opacity(0.52))
                         .frame(maxWidth: .infinity, alignment: .center)
                     Spacer(minLength: 0)
                 } else {
                     ScrollView(.vertical, showsIndicators: false) {
                         VStack(alignment: .leading, spacing: 5) {
-                            ForEach(timedEvents) { event in
-                                let dotHex = event.colorHex ?? "#6ab7ff"
+                            ForEach(timedEvents, id: \.uniqueRenderID) { event in
+                                let dotHex = event.colorHex ?? model.calendar.accountColorHex(for: event.accountEmail) ?? "#6ab7ff"
                                 Button(action: { openDesign2Editor(for: event) }) {
                                     HStack(spacing: 6) {
                                         Circle()
@@ -3689,22 +4002,8 @@ public struct MorphIslandView: View {
                                     .padding(.vertical, 2)
                             }
 
-                            ForEach(taskItems) { task in
-                                let dotHex = task.colorHex ?? "#6ab7ff"
-                                Button(action: { openDesign2Editor(for: task) }) {
-                                    HStack(spacing: 6) {
-                                        Circle()
-                                            .stroke(Color(hex: dotHex).opacity(0.9), lineWidth: 1.1)
-                                            .frame(width: 9, height: 9)
-                                        Text(task.title.isEmpty ? "Untitled Task" : task.title)
-                                            .font(.system(size: 10, weight: .medium, design: .rounded))
-                                            .foregroundColor(.white.opacity(0.86))
-                                            .lineLimit(1)
-                                        Spacer(minLength: 0)
-                                    }
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
+                            ForEach(taskItems, id: \.uniqueRenderID) { task in
+                                design2TaskRow(task, fontSize: 10, circleSize: 9)
                             }
                         }
                     }
@@ -3827,12 +4126,16 @@ public struct MorphIslandView: View {
         draftEventDescription = ""
         draftEventLocation = ""
         draftEventCustomLink = ""
+        draftEventAttendeesText = ""
         draftEventHasMeet = false
         draftEventTimeZoneId = TimeZone.current.identifier
         draftEventType = type
         draftEventIsAllDay = (type == "Task")
         draftEventStartDate = model.glassSelectedDate
         draftEventEndDate = model.glassSelectedDate
+        draftEventAccountEmail = model.calendar.accounts.first(where: \.isVisible)?.email ?? ""
+        draftEventCalendarId = ""
+        draftEventCalendarName = ""
         ensureDefaultCalendarSelected()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
             isAddingGlassEvent = true
@@ -3851,7 +4154,9 @@ public struct MorphIslandView: View {
         draftEventHasMeet = event.hasMeetLink
         draftEventCustomLink = event.meetLink ?? ""
         draftEventLocation = event.location ?? ""
+        draftEventAttendeesText = event.attendees.joined(separator: ", ")
         draftEventTimeZoneId = TimeZone.current.identifier
+        draftEventAccountEmail = event.accountEmail ?? model.calendar.accounts.first(where: \.isVisible)?.email ?? ""
 
         var cleanedDesc = event.description.trimmingCharacters(in: .whitespacesAndNewlines)
         if let calName = event.calendarName, cleanedDesc.hasPrefix("\(calName) • ") {
@@ -3871,18 +4176,39 @@ public struct MorphIslandView: View {
         let mins = max(15, Int(event.endTime.timeIntervalSince(event.startTime) / 60))
         draftEventDuration = mins
 
-        if let calId = model.calendar.apiBridge.calendarId(forEventId: event.id),
-           let matched = model.calendar.availableCalendarLabels.first(where: { $0.id == calId }) {
-            draftEventCalendarId = matched.id
-            draftEventCalendarName = matched.name
-            draftEventColorHex = matched.colorHex
-        } else if let calName = event.calendarName,
-                  let matched = model.calendar.availableCalendarLabels.first(where: { $0.name.lowercased() == calName.lowercased() }) {
-            draftEventCalendarId = matched.id
-            draftEventCalendarName = matched.name
-            draftEventColorHex = matched.colorHex
+        let acctScope: String? = draftEventAccountEmail.isEmpty ? nil : draftEventAccountEmail
+        if isTask {
+            let taskLists = model.calendar.availableTaskLists(for: acctScope)
+            if let listId = event.calendarId,
+               let matched = taskLists.first(where: { $0.id == listId }) {
+                draftEventCalendarId = matched.id
+                draftEventCalendarName = matched.title
+            } else if let calName = event.calendarName,
+                      let matched = taskLists.first(where: { $0.title.lowercased() == calName.lowercased() }) {
+                draftEventCalendarId = matched.id
+                draftEventCalendarName = matched.title
+            } else {
+                draftEventCalendarId = ""
+                draftEventCalendarName = ""
+                ensureDefaultCalendarSelected()
+            }
         } else {
-            ensureDefaultCalendarSelected()
+            let acctLabels = model.calendar.availableCalendarLabels(for: acctScope)
+            if let calId = event.calendarId ?? model.calendar.apiBridge.calendarId(forEventId: event.id),
+               let matched = acctLabels.first(where: { $0.id == calId }) {
+                draftEventCalendarId = matched.id
+                draftEventCalendarName = matched.name
+                draftEventColorHex = matched.colorHex
+            } else if let calName = event.calendarName,
+                      let matched = acctLabels.first(where: { $0.name.lowercased() == calName.lowercased() }) {
+                draftEventCalendarId = matched.id
+                draftEventCalendarName = matched.name
+                draftEventColorHex = matched.colorHex
+            } else {
+                draftEventCalendarId = ""
+                draftEventCalendarName = ""
+                ensureDefaultCalendarSelected()
+            }
         }
         if let hex = event.colorHex, !hex.isEmpty {
             draftEventColorHex = hex
@@ -3984,14 +4310,14 @@ public struct MorphIslandView: View {
                 Spacer(minLength: 0)
                 Text("No timed events")
                     .font(.system(size: 10.5, weight: .regular, design: .rounded))
-                    .foregroundColor(.white.opacity(0.42))
+                    .foregroundColor(.white.opacity(0.52))
                     .frame(maxWidth: .infinity, alignment: .center)
                 Spacer(minLength: 0)
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 5) {
-                        ForEach(events) { event in
-                            let dotHex = event.colorHex ?? "#6ab7ff"
+                        ForEach(events, id: \.uniqueRenderID) { event in
+                            let dotHex = event.colorHex ?? model.calendar.accountColorHex(for: event.accountEmail) ?? "#6ab7ff"
                             Button(action: { openDesign2Editor(for: event) }) {
                                 HStack(spacing: 7) {
                                     Circle()
@@ -4020,6 +4346,7 @@ public struct MorphIslandView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .help("\(event.title) • \(event.formattedTimeRange)\(event.accountEmail.map { " (\($0))" } ?? "")")
                         }
                     }
                 }
@@ -4066,23 +4393,8 @@ public struct MorphIslandView: View {
             } else {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 5) {
-                        ForEach(tasks) { task in
-                            let dotHex = task.colorHex ?? "#6ab7ff"
-                            Button(action: { openDesign2Editor(for: task) }) {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .stroke(Color(hex: dotHex).opacity(0.9), lineWidth: 1.2)
-                                        .frame(width: 10, height: 10)
-                                    Text(task.title.isEmpty ? "Untitled Task" : task.title)
-                                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                                        .foregroundColor(.white.opacity(0.88))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.vertical, 2)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                        ForEach(tasks, id: \.uniqueRenderID) { task in
+                            design2TaskRow(task, fontSize: 10.5, circleSize: 10, verticalPadding: 2)
                         }
                     }
                 }
@@ -4097,6 +4409,52 @@ public struct MorphIslandView: View {
                         .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
                 )
         )
+    }
+
+    private func design2TaskRow(
+        _ task: CalendarEvent,
+        fontSize: CGFloat,
+        circleSize: CGFloat,
+        verticalPadding: CGFloat = 0
+    ) -> some View {
+        let dotHex = task.colorHex ?? model.calendar.accountColorHex(for: task.accountEmail) ?? "#6ab7ff"
+        return HStack(spacing: 6) {
+            Button(action: {
+                MorphHaptics.alignment()
+                model.calendar.toggleTaskCompletion(task)
+            }) {
+                Group {
+                    if task.isCompleted {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: circleSize + 1, weight: .semibold))
+                            .foregroundColor(Color(hex: dotHex))
+                    } else {
+                        Circle()
+                            .stroke(Color(hex: dotHex).opacity(0.9), lineWidth: 1.2)
+                            .frame(width: circleSize, height: circleSize)
+                    }
+                }
+                .frame(width: circleSize + 4, height: circleSize + 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(task.isCompleted ? "Mark incomplete" : "Mark complete")
+
+            Button(action: { openDesign2Editor(for: task) }) {
+                HStack(spacing: 4) {
+                    Text(task.title.isEmpty ? "Untitled Task" : task.title)
+                        .font(.system(size: fontSize, weight: .medium, design: .rounded))
+                        .strikethrough(task.isCompleted, color: .white.opacity(0.45))
+                        .foregroundColor(task.isCompleted ? .white.opacity(0.48) : .white.opacity(0.88))
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("\(task.title)\(task.accountEmail.map { " (\($0))" } ?? "")")
+        }
+        .padding(.vertical, verticalPadding)
     }
 
     // MARK: - Design 2: Full-Space Add / Edit Event & Task Mode (Calendar Hidden)
@@ -4130,6 +4488,9 @@ public struct MorphIslandView: View {
                             withAnimation(.spring(response: 0.22, dampingFraction: 0.82)) {
                                 draftEventType = type
                                 draftEventIsAllDay = (type == "Task")
+                                draftEventCalendarId = ""
+                                draftEventCalendarName = ""
+                                ensureDefaultCalendarSelected()
                             }
                         }) {
                             Text(type)
@@ -4187,37 +4548,58 @@ public struct MorphIslandView: View {
             }
             .frame(height: 28)
 
-            // Grouped Apple-style Form Rows (scrollable to fit all fields cleanly in 444 × 202 pt)
+            // Pinned Title Field (never scrolls out of sight)
+            HStack(spacing: 8) {
+                Image(systemName: draftEventType == "Task" ? "checkmark.circle" : "calendar.badge.plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(Color(hex: draftEventColorHex).opacity(0.90))
+                TextField(draftEventType == "Task" ? "Add title..." : "Add title...", text: $draftEventTitle)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                    .foregroundColor(.white)
+                    .onSubmit { submitGlassEvent() }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(Color.white.opacity(0.07))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .stroke(Color.white.opacity(0.11), lineWidth: 0.6)
+                    )
+            )
+
+            // Grouped Google-Calendar-style Form Rows
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
-                    // Row 1: Title
-                    HStack(spacing: 8) {
-                        Image(systemName: draftEventType == "Task" ? "checkmark.circle" : "calendar.badge.plus")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(.white.opacity(0.55))
-                        TextField(draftEventType == "Task" ? "Task title..." : "Event title...", text: $draftEventTitle)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13, weight: .medium, design: .rounded))
-                            .foregroundColor(.white)
-                            .onSubmit { submitGlassEvent() }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 36)
-
-                    Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
-
                     if draftEventType == "Event" {
-                        // Row 2: Date, Time, Duration, All-Day & Timezone
+                        // Row 1: Date, Time, Duration, All-Day
                         design2EventTimingRow
                             .padding(.horizontal, 12)
                             .frame(height: 36)
 
                         Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
 
-                        // Row 3: Timezone
+                        // Row 2: Timezone
                         design2TimeZoneRow
                             .padding(.horizontal, 12)
                             .frame(height: 32)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Row 3: Guests (Attendees)
+                        HStack(spacing: 8) {
+                            Image(systemName: "person.2")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(.white.opacity(0.55))
+                            TextField("Add guests (comma-separated emails)...", text: $draftEventAttendeesText)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11, weight: .regular, design: .rounded))
+                                .foregroundColor(.white.opacity(0.90))
+                        }
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
 
                         Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
 
@@ -4271,7 +4653,7 @@ public struct MorphIslandView: View {
                             Image(systemName: "text.alignleft")
                                 .font(.system(size: 11, weight: .medium))
                                 .foregroundColor(.white.opacity(0.50))
-                            TextField("Add brief description...", text: $draftEventDescription)
+                            TextField("Add description...", text: $draftEventDescription)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 11, weight: .regular, design: .rounded))
                                 .foregroundColor(.white.opacity(0.90))
@@ -4281,19 +4663,26 @@ public struct MorphIslandView: View {
 
                         Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
 
-                        // Row 7: Calendar selector (at bottom like Google Calendar)
+                        // Row 7: 2-Row Account -> Calendar selector
                         design2CalendarSelectorRow
                             .padding(.horizontal, 12)
-                            .frame(height: 36)
-                    } else {
-                        // Task Row 2: Due Date quick pills (strictly 1 day)
-                        design2TaskDueRow
-                            .padding(.horizontal, 12)
-                            .frame(height: 38)
+                            .padding(.vertical, 6)
 
                         Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
 
-                        // Task Row 3: Optional Notes
+                        // Row 8: Color palette
+                        design2ColorSelectorRow
+                            .padding(.horizontal, 12)
+                            .frame(height: 34)
+                    } else {
+                        // Task Row 1: Due Date & optional Time / All-Day
+                        design2TaskDueRow
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+
+                        Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
+
+                        // Task Row 2: Optional Notes
                         HStack(spacing: 8) {
                             Image(systemName: "note.text")
                                 .font(.system(size: 11, weight: .medium))
@@ -4304,14 +4693,14 @@ public struct MorphIslandView: View {
                                 .foregroundColor(.white.opacity(0.90))
                         }
                         .padding(.horizontal, 12)
-                        .frame(height: 38)
+                        .frame(height: 36)
 
                         Divider().background(Color.white.opacity(0.08)).padding(.horizontal, 10)
 
-                        // Task Row 4: List / Calendar selector
+                        // Task Row 3: 2-Row Account -> Task List selector
                         design2CalendarSelectorRow
                             .padding(.horizontal, 12)
-                            .frame(height: 38)
+                            .padding(.vertical, 6)
                     }
                 }
                 .background(
@@ -4373,41 +4762,165 @@ public struct MorphIslandView: View {
     }
 
     private var design2CalendarSelectorRow: some View {
-        let labels = model.calendar.availableCalendarLabels
-        return HStack(spacing: 6) {
-            Text(draftEventType == "Task" ? "List" : "Calendar")
+        let visibleAccounts = model.calendar.accounts.filter(\.isVisible)
+        let activeEmail: String? = {
+            let trimmed = draftEventAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { return trimmed }
+            return visibleAccounts.first?.email
+        }()
+
+        return VStack(alignment: .leading, spacing: 6) {
+            if !visibleAccounts.isEmpty {
+                HStack(spacing: 6) {
+                    Text("Account")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundColor(.white.opacity(0.55))
+                        .frame(width: 52, alignment: .leading)
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            ForEach(visibleAccounts) { acct in
+                                let isSel = (activeEmail?.lowercased() == acct.email.lowercased())
+                                Button(action: {
+                                    MorphHaptics.alignment()
+                                    draftEventAccountEmail = acct.email
+                                    draftEventCalendarId = ""
+                                    draftEventCalendarName = ""
+                                    ensureDefaultCalendarSelected()
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(Color(hex: acct.colorHex))
+                                            .frame(width: 6, height: 6)
+                                        Text(acct.shortLabel)
+                                            .font(.system(size: 10.5, weight: isSel ? .semibold : .regular, design: .rounded))
+                                            .foregroundColor(isSel ? .white : .white.opacity(0.65))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(
+                                        Capsule()
+                                            .fill(isSel ? Color.white.opacity(0.16) : Color.white.opacity(0.04))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                Text(draftEventType == "Task" ? "List" : "Calendar")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.55))
+                    .frame(width: 52, alignment: .leading)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        if draftEventType == "Task" {
+                            let taskLists = model.calendar.availableTaskLists(for: activeEmail)
+                            if taskLists.isEmpty {
+                                Text("Default Tasks")
+                                    .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                                    .foregroundColor(.white.opacity(0.45))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                            } else {
+                                ForEach(taskLists) { list in
+                                    let isSel = draftEventCalendarId == list.id
+                                    let dotHex = model.calendar.accountColorHex(for: list.accountEmail ?? activeEmail) ?? "#6ab7ff"
+                                    Button(action: {
+                                        MorphHaptics.alignment()
+                                        draftEventCalendarId = list.id
+                                        draftEventCalendarName = list.title
+                                    }) {
+                                        HStack(spacing: 4) {
+                                            Circle()
+                                                .fill(Color(hex: dotHex))
+                                                .frame(width: 6, height: 6)
+                                            Text(list.title)
+                                                .font(.system(size: 10.5, weight: isSel ? .semibold : .regular, design: .rounded))
+                                                .foregroundColor(isSel ? .white : .white.opacity(0.65))
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(
+                                            Capsule()
+                                                .fill(isSel ? Color.white.opacity(0.16) : Color.white.opacity(0.04))
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        } else {
+                            let labels = model.calendar.availableCalendarLabels(for: activeEmail)
+                            ForEach(labels) { calLabel in
+                                let isSel = draftEventCalendarId == calLabel.id
+                                Button(action: {
+                                    MorphHaptics.alignment()
+                                    draftEventCalendarId = calLabel.id
+                                    draftEventCalendarName = calLabel.name
+                                    draftEventColorHex = calLabel.colorHex
+                                }) {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(Color(hex: calLabel.colorHex))
+                                            .frame(width: 6, height: 6)
+                                        Text(calLabel.name)
+                                            .font(.system(size: 10.5, weight: isSel ? .semibold : .regular, design: .rounded))
+                                            .foregroundColor(isSel ? .white : .white.opacity(0.65))
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(
+                                        Capsule()
+                                            .fill(isSel ? Color.white.opacity(0.16) : Color.white.opacity(0.04))
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var design2ColorSelectorRow: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "paintpalette")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.white.opacity(0.50))
+            Text("Color")
                 .font(.system(size: 11, weight: .medium, design: .rounded))
                 .foregroundColor(.white.opacity(0.55))
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
-                    ForEach(labels) { calLabel in
-                        let isSel = draftEventCalendarId == calLabel.id
+                HStack(spacing: 6) {
+                    ForEach(GoogleCalendarColor.standardPalette, id: \.id) { item in
+                        let isSel = draftEventColorHex.lowercased() == item.hex.lowercased()
                         Button(action: {
                             MorphHaptics.alignment()
-                            draftEventCalendarId = calLabel.id
-                            draftEventCalendarName = calLabel.name
-                            draftEventColorHex = calLabel.colorHex
+                            draftEventColorHex = item.hex
                         }) {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(Color(hex: calLabel.colorHex))
-                                    .frame(width: 6, height: 6)
-                                Text(calLabel.name)
-                                    .font(.system(size: 10.5, weight: isSel ? .semibold : .regular, design: .rounded))
-                                    .foregroundColor(isSel ? .white : .white.opacity(0.65))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                Capsule()
-                                    .fill(isSel ? Color.white.opacity(0.14) : Color.white.opacity(0.04))
-                            )
+                            Circle()
+                                .fill(Color(hex: item.hex))
+                                .frame(width: 13, height: 13)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color.white.opacity(isSel ? 0.95 : 0.0), lineWidth: 1.5)
+                                        .padding(-2)
+                                )
                         }
                         .buttonStyle(.plain)
+                        .help(item.name)
                     }
                 }
+                .padding(.horizontal, 3)
             }
         }
     }
@@ -4497,42 +5010,95 @@ public struct MorphIslandView: View {
         let isTomorrow = cal.isDateInTomorrow(draftEventStartDate)
         let df = DateFormatter()
         df.dateFormat = "EEE, MMM d"
-        return HStack(spacing: 6) {
-            Text("Due")
-                .font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundColor(.white.opacity(0.55))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Due")
+                    .font(.system(size: 11, weight: .medium, design: .rounded))
+                    .foregroundColor(.white.opacity(0.55))
 
-            Button(action: {
-                draftEventStartDate = Date()
-                draftEventEndDate = draftEventStartDate
-            }) {
-                Text("Today")
-                    .font(.system(size: 10.5, weight: isToday ? .semibold : .regular, design: .rounded))
-                    .foregroundColor(isToday ? .white : .white.opacity(0.65))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(isToday ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+                Button(action: {
+                    draftEventStartDate = Date()
+                    draftEventEndDate = draftEventStartDate
+                }) {
+                    Text("Today")
+                        .font(.system(size: 10.5, weight: isToday ? .semibold : .regular, design: .rounded))
+                        .foregroundColor(isToday ? .white : .white.opacity(0.65))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(isToday ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+                }
+                .buttonStyle(.plain)
+
+                Button(action: {
+                    draftEventStartDate = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date()
+                    draftEventEndDate = draftEventStartDate
+                }) {
+                    Text("Tomorrow")
+                        .font(.system(size: 10.5, weight: isTomorrow ? .semibold : .regular, design: .rounded))
+                        .foregroundColor(isTomorrow ? .white : .white.opacity(0.65))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(isTomorrow ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 0)
+
+                HStack(spacing: 4) {
+                    Button(action: {
+                        draftEventStartDate = cal.date(byAdding: .day, value: -1, to: draftEventStartDate) ?? draftEventStartDate
+                        draftEventEndDate = draftEventStartDate
+                    }) {
+                        Image(systemName: "chevron.left").font(.system(size: 8.5, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+
+                    Text(df.string(from: draftEventStartDate))
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+
+                    Button(action: {
+                        draftEventStartDate = cal.date(byAdding: .day, value: 1, to: draftEventStartDate) ?? draftEventStartDate
+                        draftEventEndDate = draftEventStartDate
+                    }) {
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .foregroundColor(.white.opacity(0.75))
             }
-            .buttonStyle(.plain)
 
-            Button(action: {
-                draftEventStartDate = cal.date(byAdding: .day, value: 1, to: Date()) ?? Date()
-                draftEventEndDate = draftEventStartDate
-            }) {
-                Text("Tomorrow")
-                    .font(.system(size: 10.5, weight: isTomorrow ? .semibold : .regular, design: .rounded))
-                    .foregroundColor(isTomorrow ? .white : .white.opacity(0.65))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(Capsule().fill(isTomorrow ? Color.white.opacity(0.16) : Color.white.opacity(0.05)))
+            HStack(spacing: 6) {
+                Button(action: { draftEventIsAllDay.toggle() }) {
+                    Text("All-Day")
+                        .font(.system(size: 10, weight: draftEventIsAllDay ? .semibold : .medium, design: .rounded))
+                        .foregroundColor(draftEventIsAllDay ? .white : .white.opacity(0.58))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(Capsule().fill(draftEventIsAllDay ? Color.white.opacity(0.18) : Color.white.opacity(0.06)))
+                }
+                .buttonStyle(.plain)
+
+                if !draftEventIsAllDay {
+                    HStack(spacing: 4) {
+                        Button(action: { stepDraftTime(byMinutes: -30) }) {
+                            Image(systemName: "chevron.left").font(.system(size: 8.5, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                        Text(formattedDraftStartTime)
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        Button(action: { stepDraftTime(byMinutes: 30) }) {
+                            Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .bold))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .foregroundColor(.white.opacity(0.90))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(Color.white.opacity(0.07)))
+                }
+
+                Spacer(minLength: 0)
             }
-            .buttonStyle(.plain)
-
-            Spacer(minLength: 0)
-
-            Text(df.string(from: draftEventStartDate))
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(0.55))
         }
     }
 
@@ -5045,12 +5611,30 @@ public struct MorphIslandView: View {
     }
     
     private func ensureDefaultCalendarSelected() {
-        let labels = model.calendar.availableCalendarLabels
-        if draftEventCalendarId.isEmpty || !labels.contains(where: { $0.id == draftEventCalendarId }) {
-            if let primary = labels.first(where: { $0.isPrimary }) ?? labels.first {
-                draftEventCalendarId = primary.id
-                draftEventCalendarName = primary.name
-                draftEventColorHex = primary.colorHex
+        let visibleAccounts = model.calendar.accounts.filter(\.isVisible)
+        if draftEventAccountEmail.isEmpty, let firstAcct = visibleAccounts.first {
+            draftEventAccountEmail = firstAcct.email
+        }
+        let acctScope: String? = draftEventAccountEmail.isEmpty ? nil : draftEventAccountEmail
+        if draftEventType == "Task" {
+            let taskLists = model.calendar.availableTaskLists(for: acctScope)
+            if draftEventCalendarId.isEmpty || !taskLists.contains(where: { $0.id == draftEventCalendarId }) {
+                if let firstList = taskLists.first {
+                    draftEventCalendarId = firstList.id
+                    draftEventCalendarName = firstList.title
+                }
+            }
+            if let acctHex = model.calendar.accountColorHex(for: acctScope) {
+                draftEventColorHex = acctHex
+            }
+        } else {
+            let labels = model.calendar.availableCalendarLabels(for: acctScope)
+            if draftEventCalendarId.isEmpty || !labels.contains(where: { $0.id == draftEventCalendarId }) {
+                if let primary = labels.first(where: { $0.isPrimary }) ?? labels.first {
+                    draftEventCalendarId = primary.id
+                    draftEventCalendarName = primary.name
+                    draftEventColorHex = primary.colorHex
+                }
             }
         }
     }
@@ -5605,7 +6189,8 @@ public struct MorphIslandView: View {
         guard !trimmed.isEmpty else { return }
         
         let cal = Calendar.current
-        let effectiveAllDay = (draftEventType == "Task") ? true : draftEventIsAllDay
+        let isTask = (draftEventType == "Task")
+        let effectiveAllDay = draftEventIsAllDay
         var comp = cal.dateComponents([.year, .month, .day], from: draftEventStartDate)
         comp.hour = draftEventHour
         comp.minute = draftEventMinute
@@ -5615,12 +6200,14 @@ public struct MorphIslandView: View {
         let endDate: Date
         if effectiveAllDay {
             let startDay = cal.startOfDay(for: draftEventStartDate)
-            if draftEventType == "Task" {
+            if isTask {
                 endDate = cal.date(byAdding: .day, value: 1, to: startDay) ?? startDay.addingTimeInterval(86400)
             } else {
                 let endDayStart = cal.startOfDay(for: max(draftEventEndDate, draftEventStartDate))
                 endDate = cal.date(byAdding: .day, value: 1, to: endDayStart) ?? endDayStart.addingTimeInterval(86400)
             }
+        } else if isTask {
+            endDate = startDate.addingTimeInterval(1800)
         } else {
             if cal.isDate(draftEventStartDate, inSameDayAs: draftEventEndDate) {
                 endDate = startDate.addingTimeInterval(Double(draftEventDuration * 60))
@@ -5634,14 +6221,17 @@ public struct MorphIslandView: View {
         }
         
         let finalTitle = trimmed
-        let taskDescPrefix = draftEventType == "Task" ? "[Task] " : ""
         let finalDesc: String? = {
             let userDesc = draftEventDescription.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !userDesc.isEmpty {
-                return "\(taskDescPrefix)\(userDesc)"
-            }
-            return draftEventType == "Task" ? "Task created via Morph" : nil
+            return userDesc.isEmpty ? nil : userDesc
         }()
+        let parsedAttendees: [String] = isTask ? [] : draftEventAttendeesText
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let targetAccount: String? = draftEventAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? nil
+            : draftEventAccountEmail.trimmingCharacters(in: .whitespacesAndNewlines)
         
         if let editId = editingGlassEventId {
             model.calendar.updateEvent(
@@ -5650,14 +6240,17 @@ public struct MorphIslandView: View {
                 startTime: startDate,
                 endTime: endDate,
                 isAllDay: effectiveAllDay,
-                hasMeetLink: draftEventType == "Task" ? false : draftEventHasMeet,
+                hasMeetLink: isTask ? false : draftEventHasMeet,
                 description: finalDesc,
-                location: draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation,
+                location: isTask ? nil : (draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation),
                 colorHex: draftEventColorHex,
                 targetCalendarId: draftEventCalendarId.isEmpty ? nil : draftEventCalendarId,
                 calendarName: draftEventCalendarName.isEmpty ? nil : draftEventCalendarName,
-                customMeetLink: draftEventType == "Task" ? nil : draftEventCustomLink,
-                timeZoneIdentifier: draftEventTimeZoneId
+                customMeetLink: isTask ? nil : draftEventCustomLink,
+                timeZoneIdentifier: draftEventTimeZoneId,
+                attendees: parsedAttendees,
+                isTask: isTask,
+                targetAccountEmail: targetAccount
             )
         } else {
             model.calendar.addQuickEvent(
@@ -5666,14 +6259,17 @@ public struct MorphIslandView: View {
                 endTime: endDate,
                 durationMinutes: draftEventDuration,
                 isAllDay: effectiveAllDay,
-                hasMeetLink: draftEventType == "Task" ? false : draftEventHasMeet,
+                hasMeetLink: isTask ? false : draftEventHasMeet,
                 description: finalDesc,
-                location: draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation,
+                location: isTask ? nil : (draftEventLocation.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : draftEventLocation),
                 colorHex: draftEventColorHex,
                 targetCalendarId: draftEventCalendarId.isEmpty ? nil : draftEventCalendarId,
                 calendarName: draftEventCalendarName.isEmpty ? nil : draftEventCalendarName,
-                customMeetLink: draftEventType == "Task" ? nil : draftEventCustomLink,
-                timeZoneIdentifier: draftEventTimeZoneId
+                customMeetLink: isTask ? nil : draftEventCustomLink,
+                timeZoneIdentifier: draftEventTimeZoneId,
+                attendees: parsedAttendees,
+                isTask: isTask,
+                targetAccountEmail: targetAccount
             )
         }
         
@@ -5683,6 +6279,7 @@ public struct MorphIslandView: View {
         draftEventDescription = ""
         draftEventLocation = ""
         draftEventCustomLink = ""
+        draftEventAttendeesText = ""
         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
             isAddingGlassEvent = false
         }
@@ -5709,50 +6306,81 @@ public struct MorphIslandView: View {
             }
             
             if !model.calendar.isSignedIn {
-                HStack(spacing: 10) {
-                    Button(action: {
-                        MorphHaptics.levelChange()
-                        model.calendar.signInWithGoogle()
-                    }) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "safari")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("Sign in with Google")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                if model.calendar.isAddingAccountOAuth {
+                    VStack(spacing: 8) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                            Text("Waiting for browser sign-in...")
+                                .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.85))
                         }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule()
-                                .fill(LinearGradient(colors: [Color.white.opacity(0.20), Color.white.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                                .overlay(Capsule().stroke(LinearGradient(colors: [Color.white.opacity(0.40), Color.white.opacity(0.15)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    
-                    Button(action: {
-                        MorphHaptics.levelChange()
-                        model.calendar.syncWithSystemCalendar(requestPermissionIfNeeded: true)
-                    }) {
-                        HStack(spacing: 5) {
-                            Image(systemName: "applelogo")
-                                .font(.system(size: 11, weight: .bold))
-                            Text("Sync Mac Calendar")
-                                .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.calendar.cancelInlineSignIn()
+                        }) {
+                            Text("Cancel")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.85))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.12))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.8))
+                                )
                         }
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(
-                            Capsule()
-                                .fill(Color.white.opacity(0.16))
-                                .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
-                        )
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
+                    .padding(.top, 4)
+                } else {
+                    HStack(spacing: 10) {
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.calendar.openInlineSignIn()
+                        }) {
+                            HStack(spacing: 5) {
+                                MorphGoogleGLogo()
+                                    .frame(width: 11, height: 11)
+                                Text("Sign in with Google")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(LinearGradient(colors: [Color.white.opacity(0.20), Color.white.opacity(0.10)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                                    .overlay(Capsule().stroke(LinearGradient(colors: [Color.white.opacity(0.40), Color.white.opacity(0.15)], startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 0.8))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.calendar.syncWithSystemCalendar(requestPermissionIfNeeded: true)
+                        }) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "applelogo")
+                                    .font(.system(size: 11, weight: .bold))
+                                Text("Sync Mac Calendar")
+                                    .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(Color.white.opacity(0.16))
+                                    .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 4)
                 }
-                .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -5834,6 +6462,26 @@ public struct MorphIslandView: View {
                     .fill(Color.white.opacity(0.07))
                     .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.6))
             )
+            
+            Button(action: {
+                MorphHaptics.levelChange()
+                withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+                    model.isGlassIslandPinned.toggle()
+                }
+            }) {
+                Image(systemName: model.isGlassIslandPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(model.isGlassIslandPinned ? Color(hex: model.featureTintColorHex(.music)) : Color.white.opacity(0.75))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle()
+                            .fill(model.isGlassIslandPinned ? Color.white.opacity(0.18) : Color.white.opacity(0.08))
+                            .overlay(Circle().stroke(model.isGlassIslandPinned ? Color(hex: model.featureTintColorHex(.music)).opacity(0.55) : Color.white.opacity(0.14), lineWidth: 0.6))
+                    )
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(model.isGlassIslandPinned ? "Unpin Music Panel" : "Pin Music Panel Open")
             
             Button(action: {
                 MorphHaptics.levelChange()
@@ -5984,12 +6632,16 @@ public struct MorphIslandView: View {
     
     private var glassNowPlayingLeftCard: some View {
         let rawTitle = model.media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingTitle = model.media.pendingTargetTrack?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasLiveTrack = !rawTitle.isEmpty && rawTitle != "YouTube Music" && rawTitle != "YouTube Music Connected"
-        let displayTitle = hasLiveTrack ? rawTitle : model.glassMusicTitle
+        let displayTitle = hasLiveTrack ? rawTitle : (!pendingTitle.isEmpty ? pendingTitle : model.glassMusicTitle)
         let displayArtist = hasLiveTrack
             ? (model.media.artistName.isEmpty ? "YouTube Music" : model.media.artistName)
-            : model.glassMusicArtist
+            : (model.media.pendingTargetTrack?.artist.isEmpty == false ? model.media.pendingTargetTrack!.artist : model.glassMusicArtist)
         let isEmptyState = displayTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || displayTitle == "No Track Selected"
+        let isLoading = model.isGlassMusicLoading
+        let isErrored = model.isGlassMusicErrored
+        let errorMessage = model.media.tracksError ?? model.media.libraryError ?? "Playback could not start."
         
         return VStack(spacing: 0) {
             if model.media.isAdPlaying {
@@ -6015,6 +6667,59 @@ public struct MorphIslandView: View {
                             .padding(.horizontal, 12)
                             .padding(.vertical, 5)
                             .background(Capsule().fill(Color.white.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer(minLength: 4)
+            } else if isEmptyState && isLoading {
+                Spacer(minLength: 4)
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(.white)
+                    Text("Buffering Track...")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                    Text("Starting YouTube Music playback")
+                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.56))
+                        .multilineTextAlignment(.center)
+                }
+                Spacer(minLength: 4)
+            } else if isEmptyState && isErrored {
+                Spacer(minLength: 4)
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundColor(Color(hex: "#FF9F0A"))
+                    Text("Playback Failed")
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                    Text(errorMessage)
+                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.56))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                    Button(action: {
+                        MorphHaptics.generic()
+                        model.media.tracksError = nil
+                        model.media.libraryError = nil
+                        model.toggleGlassMusicPlay()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("Retry")
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6))
+                        )
                     }
                     .buttonStyle(.plain)
                 }
@@ -6079,6 +6784,41 @@ public struct MorphIslandView: View {
                         }
                         .buttonStyle(.plain)
                         .help("Search \(displayArtist) in Library")
+                        
+                        if isLoading {
+                            HStack(spacing: 4) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.65)
+                                    .tint(.white.opacity(0.8))
+                                Text("Buffering...")
+                                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                    .foregroundColor(Color.white.opacity(0.65))
+                            }
+                        } else if isErrored {
+                            HStack(spacing: 5) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(Color(hex: "#FF9F0A"))
+                                Text("Stalled")
+                                    .font(.system(size: 9.5, weight: .medium, design: .rounded))
+                                    .foregroundColor(Color(hex: "#FF9F0A"))
+                                Button(action: {
+                                    MorphHaptics.generic()
+                                    model.media.tracksError = nil
+                                    model.media.libraryError = nil
+                                    model.toggleGlassMusicPlay()
+                                }) {
+                                    Text("Retry")
+                                        .font(.system(size: 9, weight: .bold, design: .rounded))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Capsule().fill(Color.white.opacity(0.14)))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -6170,7 +6910,7 @@ public struct MorphIslandView: View {
             }
             
             HStack {
-                Text(model.media.formatTime(displaySec))
+                Text(model.isGlassMusicLoading && displaySec <= 0 ? "Buffering..." : model.media.formatTime(displaySec))
                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                     .foregroundColor(Color.white.opacity(0.55))
                 Spacer()
@@ -6582,27 +7322,85 @@ public struct MorphIslandView: View {
             }
             .padding(.bottom, 22)
             
-            // Main Action Button: High-contrast pure white pill button with authentic Google 'G' glyph
-            Button(action: {
-                MorphHaptics.levelChange()
-                model.media.openSignIn()
-            }) {
-                HStack(spacing: 10) {
-                    MorphGoogleGLogo()
-                        .frame(width: 17, height: 17)
-                    Text("Sign in with Google")
-                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
-                        .foregroundColor(Color(white: 0.08))
+            if model.media.isWaitingForBrowserSignIn {
+                VStack(spacing: 12) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("Waiting for browser sign-in...")
+                            .font(.system(size: 13, weight: .semibold, design: .rounded))
+                            .foregroundColor(.white)
+                    }
+
+                    if let status = model.media.browserAuthStatusMessage, !status.isEmpty {
+                        Text(status)
+                            .font(.system(size: 11, weight: .regular, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.60))
+                            .multilineTextAlignment(.center)
+                            .lineLimit(2)
+                            .frame(maxWidth: 290)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.media.checkBrowserSignInNow()
+                        }) {
+                            Text("I've Signed In")
+                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color(white: 0.08))
+                                .padding(.horizontal, 18)
+                                .frame(height: 36)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white)
+                                        .shadow(color: Color.black.opacity(0.30), radius: 6, y: 2)
+                                )
+                        }
+                        .buttonStyle(.plain)
+
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.media.cancelBrowserSignIn()
+                        }) {
+                            Text("Cancel")
+                                .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.85))
+                                .padding(.horizontal, 16)
+                                .frame(height: 36)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.12))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.8))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .frame(maxWidth: 280)
-                .frame(height: 40)
-                .background(
-                    Capsule()
-                        .fill(Color.white)
-                        .shadow(color: Color.black.opacity(0.35), radius: 8, y: 3)
-                )
+            } else {
+                // Main Action Button: High-contrast pure white pill button with authentic Google 'G' glyph
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.media.openSignIn()
+                }) {
+                    HStack(spacing: 10) {
+                        MorphGoogleGLogo()
+                            .frame(width: 17, height: 17)
+                        Text("Sign in with Google")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                            .foregroundColor(Color(white: 0.08))
+                    }
+                    .frame(maxWidth: 280)
+                    .frame(height: 40)
+                    .background(
+                        Capsule()
+                            .fill(Color.white)
+                            .shadow(color: Color.black.opacity(0.35), radius: 8, y: 3)
+                    )
+                }
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
             
             Spacer(minLength: 14)
             

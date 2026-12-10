@@ -650,21 +650,78 @@ public struct MediaView: View {
         media.runCatalogSearch(trimmed, allowSingleCharacter: true)
     }
     
+    private var isTrackLoading: Bool {
+        media.isLoadingTracks
+            || media.pendingTargetTrack != nil
+            || (media.trackTransitionLockoutUntil ?? .distantPast) > Date()
+    }
+    
+    private var isPlaybackStalledOrErrored: Bool {
+        if media.tracksError != nil || media.libraryError != nil {
+            return true
+        }
+        let trimmed = media.trackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasTrack = !trimmed.isEmpty && trimmed != "YouTube Music" && trimmed != "YouTube Music Connected"
+        return hasTrack && !media.isEffectivelyPlaying && !media.isPlaying && !media.userIntentionallyPaused && !isTrackLoading && media.currentTime <= 0
+    }
+    
     // 1. Album Art & Metadata
     private var albumArtAndMetadataRow: some View {
-        HStack(spacing: 8) {
+        let pendingTitle = media.pendingTargetTrack?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedTitle = !media.trackTitle.isEmpty ? media.trackTitle : (!pendingTitle.isEmpty ? pendingTitle : "No Track Selected")
+        let pendingArtist = media.pendingTargetTrack?.artist.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let resolvedArtist = !media.artistName.isEmpty ? media.artistName : (!pendingArtist.isEmpty ? pendingArtist : "YouTube Music")
+        return HStack(spacing: 8) {
             albumArtSquircle
             
             VStack(alignment: .leading, spacing: 2) {
-                Text(media.trackTitle.isEmpty ? "No Track Selected" : media.trackTitle)
+                Text(resolvedTitle)
                     .font(.system(size: 11, weight: .bold, design: .rounded))
-                    .foregroundColor(media.trackTitle.isEmpty ? theme.textTertiary : theme.textPrimary)
+                    .foregroundColor((media.trackTitle.isEmpty && pendingTitle.isEmpty) ? theme.textTertiary : theme.textPrimary)
                     .lineLimit(1)
                 
-                Text(media.artistName.isEmpty ? "YouTube Music" : media.artistName)
+                Text(resolvedArtist)
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundColor(theme.textSecondary)
                     .lineLimit(1)
+                
+                if isTrackLoading {
+                    HStack(spacing: 4) {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .scaleEffect(0.55)
+                        Text("Buffering...")
+                            .font(.system(size: 7, weight: .semibold, design: .rounded))
+                            .foregroundColor(theme.textSecondary)
+                    }
+                    .padding(.top, 1)
+                } else if isPlaybackStalledOrErrored {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 6.5))
+                            .foregroundColor(Color(hex: "#FF9F0A"))
+                        Text(media.tracksError ?? media.libraryError ?? "Playback stalled")
+                            .font(.system(size: 7, weight: .semibold, design: .rounded))
+                            .foregroundColor(Color(hex: "#FF9F0A"))
+                            .lineLimit(1)
+                        Button(action: {
+                            MorphHaptics.generic()
+                            media.tracksError = nil
+                            media.libraryError = nil
+                            media.play()
+                        }) {
+                            Text("Retry")
+                                .font(.system(size: 6.5, weight: .bold, design: .rounded))
+                                .foregroundColor(theme.activePillText)
+                                .padding(.horizontal, 4.5)
+                                .padding(.vertical, 1)
+                                .background(theme.activePillBackground)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 1)
+                }
                 
                 HStack(spacing: 3.5) {
                     if media.isOffline {
@@ -982,7 +1039,7 @@ public struct MediaView: View {
             }
             
             HStack {
-                Text(effectiveCurrentTime)
+                Text(isTrackLoading && media.currentTime <= 0 ? "Buffering..." : effectiveCurrentTime)
                     .font(.system(size: 8, weight: .medium, design: .monospaced))
                     .foregroundColor(theme.textTertiary)
                 

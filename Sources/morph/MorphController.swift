@@ -809,7 +809,7 @@ public final class MorphController: NSObject {
                 isExplicitlyDismissed = false
             }
             
-            if isMorphOpen && !model.isPinned && !model.isCommandBarPresented && !model.calendar.isAddingEvent && !model.dropShelf.isDraggingOut && !model.dropShelf.isHeldOpen {
+            if isMorphOpen && !model.isPinned && !model.isCommandBarPresented && !model.calendar.isAddingEvent && !model.calendar.isInlineSignInActive && !model.calendar.isAccountSwitcherOpen && !model.media.isInlineSignInActive && !model.media.isProfileSwitcherOpen && !model.dropShelf.isDraggingOut && !model.dropShelf.isHeldOpen {
                 if collapseWorkItem == nil {
                     handleMouseExit()
                 }
@@ -889,10 +889,10 @@ public final class MorphController: NSObject {
     }
     
     public func handleMouseExit() {
-        if model.isGlassIslandEnabled && (model.isGlassIslandPinned || !model.glassPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+        if model.isGlassIslandEnabled && (model.isGlassIslandPinned || !model.glassPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (model.glassIslandState == .music && model.isGlassMusicLoading)) {
             return
         }
-        guard !model.isPinned && !model.isCommandBarPresented && !model.calendar.isAddingEvent && !model.dropShelf.isDraggingOut && !model.dropShelf.isHeldOpen else { return }
+        guard !model.isPinned && !model.isCommandBarPresented && !model.calendar.isAddingEvent && !model.calendar.isInlineSignInActive && !model.calendar.isAccountSwitcherOpen && !model.media.isInlineSignInActive && !model.media.isProfileSwitcherOpen && !model.dropShelf.isDraggingOut && !model.dropShelf.isHeldOpen else { return }
         if model.isTimerPopupActive || model.isEditingTimerInPill { return }
         if !MorphEnvironment.isTestingEnvironment && isMouseInsideMorphUI(NSEvent.mouseLocation) {
             model.isHovered = true
@@ -902,11 +902,11 @@ public final class MorphController: NSObject {
         collapseWorkItem?.cancel()
         let workItem = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
-            if self.model.isGlassIslandEnabled && (self.model.isGlassIslandPinned || !self.model.glassPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+            if self.model.isGlassIslandEnabled && (self.model.isGlassIslandPinned || !self.model.glassPromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (self.model.glassIslandState == .music && self.model.isGlassMusicLoading)) {
                 self.collapseWorkItem = nil
                 return
             }
-            guard !self.model.isPinned && !self.model.isCommandBarPresented && !self.model.calendar.isAddingEvent && !self.model.dropShelf.isDraggingOut && !self.model.dropShelf.isHeldOpen else { return }
+            guard !self.model.isPinned && !self.model.isCommandBarPresented && !self.model.calendar.isAddingEvent && !self.model.calendar.isInlineSignInActive && !self.model.calendar.isAccountSwitcherOpen && !self.model.media.isInlineSignInActive && !self.model.media.isProfileSwitcherOpen && !self.model.dropShelf.isDraggingOut && !self.model.dropShelf.isHeldOpen else { return }
             if self.model.isTimerPopupActive || self.model.isEditingTimerInPill { return }
             
             // Sensitive verification: Is cursor still outside Morph's UI space?
@@ -941,7 +941,7 @@ public final class MorphController: NSObject {
             model.isBackgroundDropActive ||
             model.isBackgroundFormActive ||
             (model.isGlassTimerActive && model.isFeatureEnabled(.timer)) ||
-            (model.isGlassMusicPlaying && model.isFeatureEnabled(.music))
+            (model.isMusicSessionActive && model.isFeatureEnabled(.music))
         )
     }
     
@@ -949,7 +949,7 @@ public final class MorphController: NSObject {
         if model.dropShelf.isDraggingOverNotch || isFileDragActive() {
             return false
         }
-        if model.media.isInlineSignInActive {
+        if model.media.isInlineSignInActive || model.calendar.isInlineSignInActive {
             return false
         }
         if model.isGlassIslandEnabled && model.glassIslandState != .idle {
