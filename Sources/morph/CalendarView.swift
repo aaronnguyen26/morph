@@ -188,6 +188,71 @@ public struct CalendarView: View {
         .padding(.vertical, 1)
     }
     
+    // MARK: - Multi-Account Visibility Bar
+    private var multiAccountToggleBar: some View {
+        HStack(spacing: 5) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(calendar.accounts) { account in
+                        let isVisible = account.isVisible
+                        let acctColor = Color(hex: account.colorHex)
+                        Button(action: {
+                            MorphHaptics.alignment()
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.84)) {
+                                calendar.toggleAccountVisibility(email: account.email)
+                            }
+                        }) {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(isVisible ? acctColor : Color.clear)
+                                    .overlay(Circle().stroke(acctColor.opacity(isVisible ? 0.9 : 0.45), lineWidth: 1))
+                                    .frame(width: 5.5, height: 5.5)
+                                Text(account.shortLabel)
+                                    .font(.system(size: 7.5, weight: isVisible ? .semibold : .regular, design: .rounded))
+                                    .foregroundColor(isVisible ? theme.textPrimary : theme.textTertiary)
+                                    .strikethrough(!isVisible, color: theme.textTertiary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(isVisible ? theme.cardBackgroundElevated : theme.cardBackgroundSubtle)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule().stroke(isVisible ? acctColor.opacity(0.45) : theme.hairlineBorder, lineWidth: 0.6)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("\(account.email) — Click to \(isVisible ? "hide" : "show")")
+                    }
+                    
+                    Button(action: {
+                        MorphHaptics.alignment()
+                        Task {
+                            await calendar.beginAddGoogleAccountOAuth()
+                        }
+                    }) {
+                        HStack(spacing: 2.5) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 7, weight: .bold))
+                            Text("Add Gmail")
+                                .font(.system(size: 7.2, weight: .semibold, design: .rounded))
+                        }
+                        .foregroundColor(theme.textSecondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(theme.cardBackgroundSubtle)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.6))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(calendar.isAddingAccountOAuth)
+                    .help("Connect another Gmail account")
+                }
+            }
+        }
+        .padding(.horizontal, 4)
+    }
+    
     // MARK: - Month Mode Layout Deck
     private var monthModeDeck: some View {
         HStack(alignment: .top, spacing: 12) {

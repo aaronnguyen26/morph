@@ -648,6 +648,14 @@ public final class ShortcutManager: NSObject, ObservableObject {
             return false
         }
         
+        if model.calendar.isInlineSignInActive {
+            if event.keyCode == 53 { // Escape
+                model.calendar.cancelInlineSignIn()
+                return true
+            }
+            return false
+        }
+        
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let isCmd = flags.contains(.command)
         let isShift = flags.contains(.shift)
@@ -729,6 +737,15 @@ public final class ShortcutManager: NSObject, ObservableObject {
 
         // 2. Escape: Dismiss search, timer popup, reset spotlight bar, dismiss command bar, close contextual feature, return to home, or collapse island
         if event.keyCode == 53 { // Escape
+            if model.isGlassIslandEnabled && model.glassIslandState == .calendar {
+                if model.calendar.isAccountSwitcherOpen {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                        model.calendar.isAccountSwitcherOpen = false
+                    }
+                    lastTriggeredShortcut = "Esc Calendar Switcher"
+                    return true
+                }
+            }
             if model.isGlassIslandEnabled && model.glassIslandState == .music {
                 if model.media.isProfileSwitcherOpen {
                     withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
@@ -1028,7 +1045,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
                     return model.glassIslandState == .music
                 }
                 if model.selectedTab == .music { return true }
-                if model.compactHUDMode == .mediaOnly { return true }
+                if model.selectedTab == .home && model.compactHUDMode == .mediaOnly { return true }
                 if case .music = model.activeIntermediaryStage { return true }
                 return false
             }()

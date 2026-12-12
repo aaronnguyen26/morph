@@ -155,6 +155,27 @@ final class MorphSmartFinderTests: XCTestCase {
 
         // Explicit system/library query bypasses exclusion
         XCTAssertFalse(SpotlightSmartFinderProvider.isNoisePath(home + "/Library/Caches/test.db", explicitlyRequested: true))
+
+        // Python files, venvs, caches, and app-internal bundle contents must be excluded
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Desktop/project/train.py"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Desktop/project/train.pyc"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Desktop/project/__pycache__/train.cpython-311.pyc"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Desktop/project/venv/lib/python3.11/site-packages/numpy/core.py"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Desktop/project/venv"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Desktop/project/.pytest_cache/v/cache/nodeids"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath("/Applications/Safari.app/Contents/Info.plist"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Downloads/MyApp.app/Contents/Resources/Assets.car"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Documents/MyKit.framework/Versions/A/Headers/MyKit.h"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isNoisePath(home + "/Documents/Morph.xcodeproj/project.pbxproj"))
+
+        // User folder scoping check
+        XCTAssertTrue(SpotlightSmartFinderProvider.isUserFolderPath(home + "/Documents/report.pdf"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isUserFolderPath(home + "/Downloads/slides.key"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isUserFolderPath(home + "/Desktop/notes.md"))
+        XCTAssertTrue(SpotlightSmartFinderProvider.isUserFolderPath(home + "/Library/Mobile Documents/com~apple~CloudDocs/Doc.pdf"))
+        XCTAssertFalse(SpotlightSmartFinderProvider.isUserFolderPath("/Applications/Safari.app"))
+        XCTAssertFalse(SpotlightSmartFinderProvider.isUserFolderPath("/System/Library/CoreServices/Finder.app"))
+        XCTAssertFalse(SpotlightSmartFinderProvider.isUserFolderPath(home + "/Library/Caches/com.apple.Safari"))
     }
 
     // MARK: - 3. Relevance Ranking

@@ -2036,45 +2036,7 @@ public struct DefaultApplicationFormDetector: ApplicationFormDetectorProtocol {
         // Prevent concurrent osascript process pile-ups
         guard scriptExecutionLock.try() else { return nil }
         defer { scriptExecutionLock.unlock() }
-        
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", source]
-        let pipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = pipe
-        proc.standardError = errPipe
-        
-        let semaphore = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in
-            semaphore.signal()
-        }
-        
-        do {
-            try proc.run()
-        } catch {
-            NSLog("[MORPH-SCRIPT] executeSimpleAppleScript failed to run: %@", error.localizedDescription)
-            return nil
-        }
-        
-        let waitResult = semaphore.wait(timeout: .now() + 1.5)
-        if waitResult == .timedOut {
-            proc.terminate()
-            NSLog("[MORPH-SCRIPT] executeSimpleAppleScript timed out after 1.5s")
-            return nil
-        }
-        
-        if proc.terminationStatus == 0 {
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            if let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines), !str.isEmpty {
-                return str
-            }
-        } else {
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            let errStr = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) ?? ""
-            NSLog("[MORPH-SCRIPT] executeSimpleAppleScript failed: code=%d, err='%@'", proc.terminationStatus, errStr)
-        }
-        return nil
+        return MorphAppleScriptRunner.run(source, timeout: 1.5)
     }
     
     private func fetchURLForRunningBrowser(ownerName: String) -> String? {
@@ -7113,12 +7075,40 @@ public final class FormInputAutoTracker: @unchecked Sendable {
                     }
                 }
                 if (!matched) {
-                    var directInputs = document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=file]), textarea, [contenteditable=true]');
+                    var directInputs = document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=file]), textarea, select, [contenteditable=true]');
                     for (var d = 0; d < directInputs.length; d++) {
                         var dInp = directInputs[d];
-                        var dLbl = dInp.getAttribute('aria-label') || dInp.getAttribute('placeholder') || dInp.name || '';
+                        var dLbl = dInp.getAttribute('aria-label') || dInp.getAttribute('placeholder') || '';
+                        if (!dLbl && dInp.id) {
+                            var safeId = dInp.id.replace(/([\\"])/g, '\\$1');
+                            var forLbl = document.querySelector('label[for="' + safeId + '"]');
+                            if (forLbl) dLbl = forLbl.innerText || forLbl.textContent || '';
+                        }
+                        if (!dLbl && dInp.closest) {
+                            var wrapLbl = dInp.closest('label');
+                            if (wrapLbl) dLbl = wrapLbl.innerText || wrapLbl.textContent || '';
+                        }
+                        if (!dLbl) dLbl = dInp.name || '';
                         if (matchTitle(dLbl, targetTitle)) {
-                            if (setNativeValue(dInp, targetVal)) {
+                            if (dInp.tagName === 'SELECT') {
+                                var selMatched = false;
+                                for (var optIdx = 0; optIdx < dInp.options.length; optIdx++) {
+                                    var optEl = dInp.options[optIdx];
+                                    if (optionMatches(optEl.text, targetVal, 1) || optionMatches(optEl.value, targetVal, 1) ||
+                                        optionMatches(optEl.text, targetVal, 2) || optionMatches(optEl.value, targetVal, 2)) {
+                                        dInp.selectedIndex = optIdx;
+                                        dInp.dispatchEvent(new Event('change', { bubbles: true }));
+                                        selMatched = true;
+                                        break;
+                                    }
+                                }
+                                if (selMatched) {
+                                    matched = true;
+                                    count++;
+                                    recordFilled(targetTitle);
+                                    break;
+                                }
+                            } else if (setNativeValue(dInp, targetVal)) {
                                 matched = true;
                                 count++;
                                 recordFilled(targetTitle);
@@ -9377,19 +9367,69 @@ public final class ApplicationFormModel: ObservableObject {
         
         // 3. Check Saved Form Copies (newest first — remember savedFormCopies inserts newest at index 0)
         for copy in savedFormCopies {
-            if let exact = copy.answers[cleanLabel], !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return exact
+            if let match = matchAnswerInDictionary(copy.answers, cleanLabel: cleanLabel, rawLabel: label) {
+                return match
             }
-            if let exactRaw = copy.answers[label], !exactRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return exactRaw
+        }
+        
+        // 4. Check Supabase Form Receipts
+        for receipt in SupabaseService.shared.formReceipts {
+            if let data = receipt.fieldsJSON.data(using: .utf8),
+               let fields = try? JSONDecoder().decode([FormInputField].self, from: data),
+               let match = matchAnswerInFields(fields, cleanLabel: cleanLabel, rawLabel: label) {
+                return match
             }
-            for (k, v) in copy.answers where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if matchQuestionTitles(k, cleanLabel) {
-                    return v
+        }
+        
+        // 5. Check Local History Sessions (newest first)
+        for session in historySessions.reversed() {
+            if let match = matchAnswerInFields(session.fields, cleanLabel: cleanLabel, rawLabel: label) {
+                return match
+            }
+        }
+        
+        // 6. Check Supabase Memory Items (kind == "form")
+        for item in SupabaseService.shared.memoryItems where item.kind == "form" {
+            if !item.metaJSON.isEmpty, let data = item.metaJSON.data(using: .utf8) {
+                if let dict = try? JSONDecoder().decode([String: String].self, from: data),
+                   let match = matchAnswerInDictionary(dict, cleanLabel: cleanLabel, rawLabel: label) {
+                    return match
+                }
+                if let fields = try? JSONDecoder().decode([FormInputField].self, from: data),
+                   let match = matchAnswerInFields(fields, cleanLabel: cleanLabel, rawLabel: label) {
+                    return match
                 }
             }
         }
         
+        return nil
+    }
+    
+    private func matchAnswerInDictionary(_ dict: [String: String], cleanLabel: String, rawLabel: String) -> String? {
+        if let exact = dict[cleanLabel], !exact.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return exact
+        }
+        if let exactRaw = dict[rawLabel], !exactRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return exactRaw
+        }
+        for (k, v) in dict where !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if matchQuestionTitles(k, cleanLabel) {
+                return v
+            }
+        }
+        return nil
+    }
+    
+    private func matchAnswerInFields(_ fields: [FormInputField], cleanLabel: String, rawLabel: String) -> String? {
+        for f in fields {
+            let trimmed = f.value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if f.label.caseInsensitiveCompare(cleanLabel) == .orderedSame ||
+               f.label.caseInsensitiveCompare(rawLabel) == .orderedSame ||
+               matchQuestionTitles(f.label, cleanLabel) {
+                return trimmed
+            }
+        }
         return nil
     }
     

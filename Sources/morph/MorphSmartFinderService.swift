@@ -573,7 +573,20 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
             "/__pycache__/",
             "/.swiftpm/",
             "/pods/",
-            "/.venv/"
+            "/.venv/",
+            "/venv/",
+            "/virtualenv/",
+            "/.conda/",
+            "/miniconda3/",
+            "/anaconda3/",
+            "/site-packages/",
+            "/dist-packages/",
+            "/.pytest_cache/",
+            "/.mypy_cache/",
+            "/.ruff_cache/",
+            "/.tox/",
+            "/.ipynb_checkpoints/",
+            "/__pypackages__/"
         ]
         if blockedSegments.contains(where: { lower.contains($0) }) {
             return true
@@ -587,9 +600,54 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
             "/.trash",
             "/__pycache__",
             "/.swiftpm",
-            "/.venv"
+            "/.venv",
+            "/venv",
+            "/virtualenv",
+            "/.conda",
+            "/site-packages",
+            "/dist-packages",
+            "/.pytest_cache",
+            "/.mypy_cache",
+            "/.ruff_cache",
+            "/.tox",
+            "/.ipynb_checkpoints",
+            "/__pypackages__"
         ]
         if blockedLeafFolders.contains(where: { lower.hasSuffix($0) }) {
+            return true
+        }
+
+        // Disregard Python source/bytecode files and app-internal bundle contents
+        let blockedExtensions = [".py", ".pyc", ".pyo", ".pyd"]
+        if blockedExtensions.contains(where: { lower.hasSuffix($0) }) {
+            return true
+        }
+
+        let appInternalSegments = [
+            ".app/",
+            ".framework/",
+            ".bundle/",
+            ".appex/",
+            ".xpc/",
+            ".kext/",
+            ".plugin/",
+            ".lproj/",
+            ".xcodeproj/",
+            ".xcworkspace/"
+        ]
+        if appInternalSegments.contains(where: { lower.contains($0) }) {
+            return true
+        }
+
+        let appInternalBundles = [
+            ".framework",
+            ".bundle",
+            ".appex",
+            ".xpc",
+            ".kext",
+            ".plugin"
+        ]
+        if appInternalBundles.contains(where: { lower.hasSuffix($0) }) {
             return true
         }
 
@@ -606,6 +664,45 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
         }
 
         return false
+    }
+
+    public static func userFolderSearchScopes(fileManager: FileManager = .default) -> [String] {
+        let home = NSHomeDirectory()
+        let candidates = [
+            home + "/Desktop",
+            home + "/Downloads",
+            home + "/Documents",
+            home + "/Movies",
+            home + "/Music",
+            home + "/Pictures",
+            home + "/Public",
+            home + "/Library/Mobile Documents",
+            home + "/Library/CloudStorage"
+        ]
+        let existing = candidates.filter { path in
+            var isDir: ObjCBool = false
+            return fileManager.fileExists(atPath: path, isDirectory: &isDir) && isDir.boolValue
+        }
+        return existing.isEmpty ? [kMDQueryScopeHome as String] : existing
+    }
+
+    public static func isUserFolderPath(_ path: String) -> Bool {
+        let normalized = fastStripDataVolumePrefix(path).lowercased()
+        let home = NSHomeDirectory().lowercased()
+        let allowedRoots = [
+            home + "/desktop",
+            home + "/downloads",
+            home + "/documents",
+            home + "/movies",
+            home + "/music",
+            home + "/pictures",
+            home + "/public",
+            home + "/library/mobile documents",
+            home + "/library/cloudstorage"
+        ]
+        return allowedRoots.contains { root in
+            normalized == root || normalized.hasPrefix(root + "/")
+        }
     }
 
     // MARK: - Direct Path Search (/... or ~/...)
@@ -700,12 +797,12 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
         let fm = FileManager.default
         let home = NSHomeDirectory()
         let roots: [(path: String, recurseOneLevel: Bool)] = [
-            ("/Applications", true),
-            ("/System/Applications", true),
-            (home + "/Applications", true),
             (home + "/Desktop", false),
             (home + "/Downloads", false),
-            (home + "/Documents", false)
+            (home + "/Documents", false),
+            (home + "/Movies", false),
+            (home + "/Music", false),
+            (home + "/Pictures", false)
         ]
 
         let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
@@ -721,6 +818,9 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
 
             for itemURL in items {
                 let normalized = Self.normalizeFileURL(itemURL)
+                if Self.isNoisePath(normalized.path) {
+                    continue
+                }
                 let vals = try? normalized.resourceValues(forKeys: Set(keys))
                 let isDir = vals?.isDirectory ?? false
                 let isApp = normalized.pathExtension.lowercased() == "app"
@@ -953,7 +1053,10 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
             return []
         }
 
-        MDQuerySetSearchScope(mdQuery, [kMDQueryScopeComputer as String] as CFArray, 0)
+        let scopes: [String] = explicitSystemQuery
+            ? [kMDQueryScopeComputer as String]
+            : Self.userFolderSearchScopes()
+        MDQuerySetSearchScope(mdQuery, scopes as CFArray, 0)
         MDQuerySetMaxCount(mdQuery, 450)
 
         let queryQueue = DispatchQueue(label: "com.morph.smartfinder.mdquery.\(UUID().uuidString)", qos: .userInitiated)
@@ -1000,10 +1103,16 @@ public final class SpotlightSmartFinderProvider: MorphFileSearchProviding, @unch
                         }
                         // Fast noise filter before hitting FileManager/normalization or reading 7 extra MDItem attributes
                         let fastStripped = Self.fastStripDataVolumePrefix(rawPath)
+                        if !explicitSystemQuery && !Self.isUserFolderPath(fastStripped) {
+                            continue
+                        }
                         if Self.isNoisePath(fastStripped, explicitlyRequested: explicitSystemQuery) {
                             continue
                         }
                         let normalizedURL = Self.normalizeFileURL(URL(fileURLWithPath: rawPath))
+                        if !explicitSystemQuery && !Self.isUserFolderPath(normalizedURL.path) {
+                            continue
+                        }
                         if Self.isNoisePath(normalizedURL.path, explicitlyRequested: explicitSystemQuery) {
                             continue
                         }

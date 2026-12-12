@@ -1047,4 +1047,70 @@ final class YTMContinuousPlaylistAndQueueTests: XCTestCase {
         XCTAssertTrue(requestedBrowseIds.contains("FEmusic_liked_videos"))
         XCTAssertFalse(requestedBrowseIds.contains("playlist?list=LM"))
     }
+
+    func testAbstractedErrorsNeverLeakRawHTTPOrTechnicalDetails() async {
+        let raw400 = NSError(domain: "TestHTTP", code: 400, userInfo: [NSLocalizedDescriptionKey: "Bad request: HTTP 400 from endpoint"])
+        let msg400 = YouTubeMusicEngine.friendlyErrorMessage(raw400)
+        XCTAssertFalse(msg400.contains("400"))
+        XCTAssertFalse(msg400.contains("HTTP"))
+
+        let raw429 = NSError(domain: "TestHTTP", code: 429, userInfo: [NSLocalizedDescriptionKey: "Too many requests (429)"])
+        let msg429 = YouTubeMusicEngine.friendlyErrorMessage(raw429)
+        XCTAssertFalse(msg429.contains("429"))
+        XCTAssertTrue(msg429.lowercased().contains("busy"))
+
+        let timeoutErr = URLError(.timedOut)
+        let msgTimeout = MediaControllerModel.friendlyYouTubeErrorMessage(timeoutErr)
+        XCTAssertFalse(msgTimeout.contains("NSURLError"))
+        XCTAssertTrue(msgTimeout.lowercased().contains("internet connection"))
+
+        let opaqueErr = NSError(domain: "NSCocoaErrorDomain", code: 3840, userInfo: [NSLocalizedDescriptionKey: "JSON text did not start with array or object"])
+        let msgOpaque = MediaControllerModel.friendlyYouTubeErrorMessage(opaqueErr)
+        XCTAssertFalse(msgOpaque.contains("JSON"))
+        XCTAssertFalse(msgOpaque.contains("3840"))
+
+        let engine = YouTubeMusicEngine()
+        engine.innerTubeOverride = { _, _ in
+            throw YouTubeMusicEngine.InnerTubeError.http(400)
+        }
+        await engine.refreshLibraryPlaylists()
+        XCTAssertNotNil(engine.libraryError)
+        XCTAssertFalse(engine.libraryError?.contains("400") ?? true)
+        XCTAssertFalse(engine.libraryError?.contains("HTTP") ?? true)
+
+        await engine.refreshQuickPicks()
+        XCTAssertNotNil(engine.quickPicksError)
+        XCTAssertFalse(engine.quickPicksError?.contains("400") ?? true)
+        XCTAssertFalse(engine.quickPicksError?.contains("HTTP") ?? true)
+    }
+
+    func testMidTrackStallWatchdogTriggersEnsurePlayback() {
+        let engine = YouTubeMusicEngine()
+        var evaluatedScripts: [String] = []
+        engine.onEvaluate = { js in
+            evaluatedScripts.append(js)
+        }
+        let media = MediaControllerModel(engine: engine)
+        media.isTestingSimulation = true
+
+        // First observation at 42.0s mid-track
+        engine.trackData = YTMTrackData(
+            title: "Test Track",
+            artist: "Test Artist",
+            isPlaying: true,
+            currentTime: 42.0,
+            duration: 210.0
+        )
+        let countAfterFirst = evaluatedScripts.count
+
+        // Second observation still frozen at 42.0s mid-track -> watchdog must call ensurePlayback()
+        engine.trackData = YTMTrackData(
+            title: "Test Track",
+            artist: "Test Artist",
+            isPlaying: true,
+            currentTime: 42.02,
+            duration: 210.0
+        )
+        XCTAssertGreaterThan(evaluatedScripts.count, countAfterFirst, "Mid-track freeze must trigger ensurePlayback() watchdog")
+    }
 }

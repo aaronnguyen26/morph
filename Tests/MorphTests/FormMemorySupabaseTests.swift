@@ -600,4 +600,61 @@ final class FormMemorySupabaseTests: XCTestCase {
         XCTAssertTrue(model.isFormCopyDetailOpen)
         XCTAssertEqual(model.selectedFormCopyId, savedRecord?.id)
     }
+    
+    func testResolveSavedInputFromHistorySessionsAndMemoryItems() throws {
+        formTracker.savedFormCopies.removeAll()
+        formTracker.profileAnswers.removeAll()
+        formTracker.adaptiveProfileEntries.removeAll()
+        formTracker.historySessions.removeAll()
+        supabase.formReceipts.removeAll()
+        supabase.memoryItems.removeAll()
+        formTracker.invalidateResolvedInputCache()
+        
+        // 1. Local historySessions source
+        var histSession = ApplicationFormSession(
+            formTitle: "Past Job App",
+            sourceAppName: "Safari",
+            sourceURL: "https://jobs.lever.co/acme/123",
+            recipientEmail: ""
+        )
+        histSession.fields = [
+            FormInputField(label: "Portfolio URL", value: "https://janedoe.dev")
+        ]
+        formTracker.historySessions.append(histSession)
+        
+        // 2. Supabase memoryItems source (kind == "form")
+        let memMeta = try JSONEncoder().encode(["Work Authorization": "US Citizen"])
+        let memMetaJSON = String(data: memMeta, encoding: .utf8) ?? "{}"
+        supabase.memoryItems.append(
+            GlassMemoryItem(
+                id: UUID().uuidString,
+                kind: "form",
+                title: "Previous Application",
+                body: "**Work Authorization:**\nUS Citizen",
+                metaJSON: memMetaJSON
+            )
+        )
+        
+        formTracker.startTracking(
+            title: "New Job App",
+            appName: "Google Chrome",
+            url: "https://boards.greenhouse.io/acme/jobs/456"
+        )
+        formTracker.addField(label: "Portfolio URL", value: "", category: .question)
+        formTracker.addField(label: "Work Authorization", value: "", category: .question)
+        
+        let fields = formTracker.activeSession!.fields
+        XCTAssertEqual(formTracker.resolveSavedInput(for: fields[0]), "https://janedoe.dev")
+        XCTAssertEqual(formTracker.resolveSavedInput(for: fields[1]), "US Citizen")
+    }
+    
+    func testBuildDOMInjectionAppleScriptSupportsSelectAndLabelFor() {
+        let script = FormInputAutoTracker.buildDOMInjectionAppleScript(
+            bundleID: "com.google.Chrome",
+            answers: ["Country": "United States", "Email": "jane@example.com"]
+        )
+        XCTAssertNotNil(script)
+        XCTAssertTrue(script?.contains("label[for=") == true)
+        XCTAssertTrue(script?.contains("dInp.tagName === 'SELECT'") == true)
+    }
 }

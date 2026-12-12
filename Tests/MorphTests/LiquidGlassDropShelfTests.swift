@@ -121,8 +121,9 @@ final class LiquidGlassDropShelfTests: XCTestCase {
     func testDroppingMultipleFilesStagesAllWithDeduplication() {
         let file1 = createTestFile(name: "Token1.json")
         let file2 = createTestFile(name: "Token2.json")
+        let nonStandardized = tempDir.appendingPathComponent(".").appendingPathComponent("Token1.json")
         
-        model.dropShelf.stageFiles(urls: [file1, file2, file1]) // include duplicate
+        model.dropShelf.stageFiles(urls: [file1, file2, file1, nonStandardized]) // include duplicate + non-standardized duplicate
         XCTAssertEqual(model.dropShelf.count, 2, "Duplicate file must be deduplicated")
         XCTAssertEqual(model.dropShelf.stagedItems[0].name, "Token1.json")
         XCTAssertEqual(model.dropShelf.stagedItems[1].name, "Token2.json")

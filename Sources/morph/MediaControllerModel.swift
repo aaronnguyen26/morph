@@ -2059,7 +2059,7 @@ public final class MediaControllerModel: ObservableObject {
         
         // Route to external browser session when internal engine is completely unauthenticated and browser is connected,
         // falling back to direct in-app YouTubeMusicEngine playback if no external browser YTM tab exists.
-        if isBrowserConnected && !engine.isSignedIn && engine.accountTier == .unknown && !isTestingEnvironment {
+        if isBrowserConnected && !engine.isSignedIn && engine.accountTier == .unknown {
             sourceName = "YouTube Music • Browser"
             let fallbackToDirectEngine: @MainActor () -> Void = { [weak self] in
                 guard let self = self, !self.userIntentionallyPaused else { return }
@@ -4301,7 +4301,10 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func executeBrowserPlayTrack(videoId: String, listId: String? = nil, onNoTabFound: (@MainActor () -> Void)? = nil) {
-        guard !isTestingEnvironment else { return }
+        if isTestingEnvironment {
+            if isTestingSimulation { onNoTabFound?() }
+            return
+        }
         let cleanVid = videoId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanVid.isEmpty else {
             onNoTabFound?()
@@ -4315,7 +4318,10 @@ public final class MediaControllerModel: ObservableObject {
     }
     
     public func executeBrowserSearch(query: String, onNoTabFound: (@MainActor () -> Void)? = nil) {
-        guard !isTestingEnvironment else { return }
+        if isTestingEnvironment {
+            if isTestingSimulation { onNoTabFound?() }
+            return
+        }
         let clean = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
             onNoTabFound?()

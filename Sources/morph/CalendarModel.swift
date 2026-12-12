@@ -53,6 +53,14 @@ public final class CalendarModel: ObservableObject {
     @Published public var configuredUserEmail: String?
     @Published public var isSignedIn: Bool = false
     @Published public var isAddingEvent: Bool = false
+    @Published public var accounts: [CalendarAccount] = []
+    @Published public var isAddingAccountOAuth: Bool = false
+    @Published public var accountAuthError: String? = nil
+    @Published public var isAccountSwitcherOpen: Bool = false
+    @Published public var isInlineSignInActive: Bool = false
+    @Published public var isAuthSuccessShowing: Bool = false
+    @Published public var lastAuthenticatedEmail: String? = nil
+    private let kAccountsStorageKey = "com.morph.calendar.accounts"
     @Published public var notificationsEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(notificationsEnabled, forKey: "com.morph.calendar.notifications_enabled")
@@ -70,6 +78,10 @@ public final class CalendarModel: ObservableObject {
     }
     private var sentNotificationEventIDs = Set<String>()
     public var deletedEventIDs = Set<String>()
+    public private(set) var completedEventIDs = Set<String>()
+    private let userDefaults: UserDefaults
+    private let kCompletedEventIDsKey = "com.morph.calendar.completed_ids"
+    private let kLocalEventsKey = "com.morph.calendar.local_events"
     
     public let engine: GoogleCalendarEngine
     public let eventKitEngine: EventKitCalendarEngine
@@ -87,8 +99,10 @@ public final class CalendarModel: ObservableObject {
         engine: GoogleCalendarEngine? = nil,
         eventKitEngine: EventKitCalendarEngine? = nil,
         icsEngine: GoogleICSEngine? = nil,
-        apiBridge: GoogleCalendarAPIBridge? = nil
+        apiBridge: GoogleCalendarAPIBridge? = nil,
+        userDefaults: UserDefaults = .standard
     ) {
+        self.userDefaults = userDefaults
         if let engine = engine {
             self.engine = engine
         } else if Self.isTestingEnvironment {
@@ -146,11 +160,26 @@ public final class CalendarModel: ObservableObject {
         setupEngineObservers()
         startAlertWatcher()
         
+        if !Self.isTestingEnvironment || userDefaults !== UserDefaults.standard {
+            loadPersistedLocalState()
+        }
+        
         if !Self.isTestingEnvironment {
             requestNotificationPermission()
+            loadPersistedAccounts()
             if configuredUserEmail == nil {
-                self.configuredUserEmail = "aaronn.nguyen.work@gmail.com"
-                self.isSignedIn = true
+                if let firstAcct = accounts.first {
+                    self.configuredUserEmail = firstAcct.email
+                    self.isSignedIn = true
+                } else {
+                    let legacyTokensPath = ("~/.mcp-auth/mcp-remote-v1/f257e7d5e7cfcb809c421abe8c7962ae_tokens.json" as NSString).expandingTildeInPath
+                    let hasLegacyToken = FileManager.default.fileExists(atPath: legacyTokensPath)
+                    if hasLegacyToken {
+                        self.isSignedIn = true
+                    }
+                }
+            } else if let email = configuredUserEmail {
+                addAccount(email: email, isVisible: true, isAuthenticated: self.apiBridge.isAuthenticated)
             }
             if self.isMacCalendarSyncEnabled && self.eventKitEngine.isAuthorized {
                 _ = self.eventKitEngine.fetchEvents(for: selectedDate, matchingEmail: configuredUserEmail)
@@ -177,7 +206,11 @@ public final class CalendarModel: ObservableObject {
             .store(in: &cancellables)
             
         engine.$configuredUserEmail
-            .assign(to: \.configuredUserEmail, on: self)
+            .sink { [weak self] newEmail in
+                guard let self = self else { return }
+                guard self.accounts.count <= 1 else { return }
+                self.configuredUserEmail = newEmail
+            }
             .store(in: &cancellables)
             
         engine.$rawEvents
@@ -248,73 +281,124 @@ public final class CalendarModel: ObservableObject {
     ) {
         var combined: [CalendarEvent] = []
         var seenIDs = Set<String>()
+        var seenSharedGoogleIDs = Set<String>()
         
         func isDeleted(_ evt: CalendarEvent) -> Bool {
-            let rawId = evt.id.hasPrefix("gcal_") ? String(evt.id.dropFirst(5)) : evt.id
-            return deletedEventIDs.contains(evt.id) || 
-                   deletedEventIDs.contains(rawId) || 
-                   deletedEventIDs.contains("gcal_\(rawId)")
+            let rawId: String
+            if evt.id.hasPrefix("gcal_") {
+                rawId = String(evt.id.dropFirst(5))
+            } else if evt.id.hasPrefix("gtask_") {
+                rawId = String(evt.id.dropFirst(6))
+            } else {
+                rawId = evt.id
+            }
+            if let acct = evt.accountEmail?.lowercased(), !acct.isEmpty {
+                if deletedEventIDs.contains("\(acct)|\(evt.id)") ||
+                   deletedEventIDs.contains("\(acct)|\(rawId)") ||
+                   deletedEventIDs.contains("\(acct)|gcal_\(rawId)") ||
+                   deletedEventIDs.contains("\(acct)|gtask_\(rawId)") {
+                    return true
+                }
+            }
+            return deletedEventIDs.contains(evt.id) ||
+                   deletedEventIDs.contains(rawId) ||
+                   deletedEventIDs.contains("gcal_\(rawId)") ||
+                   deletedEventIDs.contains("gtask_\(rawId)")
         }
         
-        func isAlreadyIncluded(_ evt: CalendarEvent) -> Bool {
+        func isAlreadyIncluded(_ evt: CalendarEvent, allowUntaggedLocal: Bool = false) -> Bool {
             if isDeleted(evt) { return true }
-            if seenIDs.contains(evt.id) { return true }
+            let isPurelyLocal = allowUntaggedLocal && evt.id.hasPrefix("local_") && (evt.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            if !isPurelyLocal && !isAccountVisible(evt.accountEmail) { return true }
+            if (evt.id.hasPrefix("gcal_") || evt.id.hasPrefix("gtask_")),
+               seenSharedGoogleIDs.contains(evt.id) {
+                return true
+            }
+            let acctKey = evt.accountEmail?.lowercased() ?? ""
+            let scopedID = "\(acctKey)|\(evt.id)"
+            if seenIDs.contains(scopedID) { return true }
             return combined.contains { existing in
-                existing.title.lowercased() == evt.title.lowercased() &&
-                abs(existing.startTime.timeIntervalSince(evt.startTime)) < 90
+                let sameAccount = (existing.accountEmail == nil || evt.accountEmail == nil || existing.accountEmail?.lowercased() == evt.accountEmail?.lowercased())
+                return sameAccount &&
+                    existing.title.lowercased() == evt.title.lowercased() &&
+                    abs(existing.startTime.timeIntervalSince(evt.startTime)) < 90
             }
         }
         
-        let googleEvents = overrideGoogleEvents ?? engine.rawEvents
-        let ekEvents = overrideEventKitEvents ?? eventKitEngine.events
-        let ics = overrideICSEvents ?? icsEngine.events
+        func trackIncluded(_ evt: CalendarEvent) {
+            var resolvedEvt = evt
+            let acctKey = resolvedEvt.accountEmail?.lowercased() ?? ""
+            let scopedID = "\(acctKey)|\(resolvedEvt.id)"
+            if !resolvedEvt.isCompleted && (completedEventIDs.contains(scopedID) || completedEventIDs.contains(resolvedEvt.id)) {
+                resolvedEvt.isCompleted = true
+            }
+            seenIDs.insert(scopedID)
+            if resolvedEvt.id.hasPrefix("gcal_") || resolvedEvt.id.hasPrefix("gtask_") {
+                seenSharedGoogleIDs.insert(resolvedEvt.id)
+            }
+            combined.append(resolvedEvt)
+        }
+        
+        let googleEvents = (overrideGoogleEvents ?? engine.rawEvents).map { evt -> CalendarEvent in
+            guard evt.accountEmail == nil else { return evt }
+            var copy = evt
+            copy.accountEmail = engine.configuredUserEmail ?? configuredUserEmail
+            return copy
+        }
+        let ekEvents = (overrideEventKitEvents ?? eventKitEngine.events).map { evt -> CalendarEvent in
+            guard evt.accountEmail == nil else { return evt }
+            var copy = evt
+            copy.accountEmail = configuredUserEmail
+            return copy
+        }
+        let ics = (overrideICSEvents ?? icsEngine.events).map { evt -> CalendarEvent in
+            guard evt.accountEmail == nil else { return evt }
+            var copy = evt
+            copy.accountEmail = configuredUserEmail
+            return copy
+        }
         let apiEvents = overrideAPIEvents ?? apiBridge.events
         
         // 1. Ingest Google Calendar REST API events (highest fidelity from Google Cloud OAuth)
         for evt in apiEvents {
             if !isAlreadyIncluded(evt) {
-                seenIDs.insert(evt.id)
-                combined.append(evt)
+                trackIncluded(evt)
             }
         }
         
         // 2. Ingest Google Calendar Engine events
         for evt in googleEvents {
             if !isAlreadyIncluded(evt) {
-                seenIDs.insert(evt.id)
-                combined.append(evt)
+                trackIncluded(evt)
             }
         }
         
         // 3. Ingest native macOS EventKit events (includes Google Calendar if connected in macOS)
         for evt in ekEvents {
             if !isAlreadyIncluded(evt) {
-                seenIDs.insert(evt.id)
-                combined.append(evt)
+                trackIncluded(evt)
             }
         }
         
         // 4. Ingest Google private ICS Feed events
         for evt in ics {
             if !isAlreadyIncluded(evt) {
-                seenIDs.insert(evt.id)
-                combined.append(evt)
+                trackIncluded(evt)
             }
         }
         
         // 5. Ingest optimistic local / user-added events in self.events that do not originate from external Google/EventKit/ICS sync feeds
         for evt in self.events {
-            let isExternalFeedEvent = evt.id.hasPrefix("google_") || evt.id.hasPrefix("gcal_") || evt.id.hasPrefix("ics_")
-            if !isExternalFeedEvent && !isAlreadyIncluded(evt) {
-                seenIDs.insert(evt.id)
-                combined.append(evt)
+            let isExternalFeedEvent = evt.id.hasPrefix("google_") || evt.id.hasPrefix("gcal_") || evt.id.hasPrefix("gtask_") || evt.id.hasPrefix("ics_")
+            if !isExternalFeedEvent && !isAlreadyIncluded(evt, allowUntaggedLocal: true) {
+                trackIncluded(evt)
             }
         }
         
         let finalEvents = combined
         
-        if configuredUserEmail != nil {
-            // Real profile user signed in: strictly show merged real events
+        if configuredUserEmail != nil || !accounts.isEmpty {
+            // Real profile user signed in: strictly show merged real events from visible accounts
             self.events = finalEvents.sorted(by: { $0.startTime < $1.startTime })
         } else if !finalEvents.isEmpty {
             self.events = finalEvents.sorted(by: { $0.startTime < $1.startTime })
@@ -325,11 +409,245 @@ public final class CalendarModel: ObservableObject {
         evaluateUpcomingAlerts()
     }
     
+    // MARK: - Multi-Account Management
+    
+    private func loadPersistedAccounts() {
+        var loaded: [CalendarAccount] = []
+        if let data = UserDefaults.standard.data(forKey: kAccountsStorageKey),
+           let decoded = try? JSONDecoder().decode([CalendarAccount].self, from: data) {
+            loaded = decoded
+        }
+        let discovered = apiBridge.discoverAuthenticatedAccounts()
+        for acct in discovered {
+            if let idx = loaded.firstIndex(where: { $0.id == acct.id }) {
+                loaded[idx].isAuthenticated = true
+                if loaded[idx].tokenFilePath == nil {
+                    loaded[idx].tokenFilePath = acct.tokenFilePath
+                }
+                if loaded[idx].avatarURL == nil, let avatar = acct.avatarURL {
+                    loaded[idx].avatarURL = avatar
+                }
+                let localPart = loaded[idx].email.components(separatedBy: "@").first ?? loaded[idx].email
+                if loaded[idx].displayName == localPart && acct.displayName != localPart {
+                    loaded[idx].displayName = acct.displayName
+                }
+            } else {
+                loaded.append(acct)
+            }
+        }
+        for idx in loaded.indices {
+            if loaded[idx].tokenFilePath == nil &&
+               !FileManager.default.fileExists(atPath: apiBridge.sanitizedTokenPath(for: loaded[idx].email)) {
+                loaded[idx].isAuthenticated = false
+            }
+        }
+        self.accounts = loaded
+        if !loaded.isEmpty {
+            self.isSignedIn = true
+        }
+        backfillAccountAvatarsFromChromePreferences()
+        saveAccounts()
+    }
+    
+    private func saveAccounts() {
+        guard !Self.isTestingEnvironment else { return }
+        if accounts.isEmpty {
+            UserDefaults.standard.removeObject(forKey: kAccountsStorageKey)
+        } else if let data = try? JSONEncoder().encode(accounts) {
+            UserDefaults.standard.set(data, forKey: kAccountsStorageKey)
+        }
+    }
+    
+    @discardableResult
+    public func addAccount(
+        email: String,
+        displayName: String? = nil,
+        avatarURL: String? = nil,
+        colorHex: String? = nil,
+        isVisible: Bool = true,
+        isAuthenticated: Bool = false,
+        tokenFilePath: String? = nil
+    ) -> CalendarAccount? {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !clean.isEmpty, clean.contains("@") else { return nil }
+        let cleanAvatar = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validAvatar = (cleanAvatar?.isEmpty == false) ? cleanAvatar : nil
+        
+        if let idx = accounts.firstIndex(where: { $0.id == clean }) {
+            if let name = displayName, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                accounts[idx].displayName = name
+            }
+            if let validAvatar {
+                accounts[idx].avatarURL = validAvatar
+            }
+            if let color = colorHex {
+                accounts[idx].colorHex = color
+            }
+            if isAuthenticated {
+                accounts[idx].isAuthenticated = true
+            }
+            if let path = tokenFilePath {
+                accounts[idx].tokenFilePath = path
+            }
+            saveAccounts()
+            mergeAllEvents()
+            return accounts[idx]
+        }
+        
+        let assignedColor = colorHex ?? CalendarAccount.accountPalette[accounts.count % CalendarAccount.accountPalette.count]
+        let newAccount = CalendarAccount(
+            email: clean,
+            displayName: displayName,
+            avatarURL: validAvatar,
+            colorHex: assignedColor,
+            isVisible: isVisible,
+            isAuthenticated: isAuthenticated,
+            tokenFilePath: tokenFilePath
+        )
+        accounts.append(newAccount)
+        self.isSignedIn = true
+        if self.configuredUserEmail == nil {
+            self.configuredUserEmail = clean
+        }
+        saveAccounts()
+        mergeAllEvents()
+        return newAccount
+    }
+    
+    public func removeAccount(email: String) {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        accounts.removeAll(where: { $0.id == clean })
+        apiBridge.removeToken(for: clean)
+        if configuredUserEmail?.lowercased() == clean {
+            configuredUserEmail = accounts.first?.email
+        }
+        if accounts.isEmpty && configuredUserEmail == nil {
+            isSignedIn = false
+        }
+        saveAccounts()
+        mergeAllEvents()
+    }
+    
+    public func toggleAccountVisibility(email: String) {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let idx = accounts.firstIndex(where: { $0.id == clean }) else { return }
+        let newState = !accounts[idx].isVisible
+        setAccountVisibility(email: clean, isVisible: newState)
+    }
+    
+    public func setAccountVisibility(email: String, isVisible: Bool) {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard let idx = accounts.firstIndex(where: { $0.id == clean }) else { return }
+        accounts[idx].isVisible = isVisible
+        saveAccounts()
+        mergeAllEvents()
+        if isVisible && !Self.isTestingEnvironment {
+            Task {
+                await syncGoogleCalendarAndApiAsync()
+            }
+        }
+    }
+    
+    public func isAccountVisible(_ email: String?) -> Bool {
+        guard !accounts.isEmpty else {
+            return true
+        }
+        guard let raw = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        guard let matched = accounts.first(where: { $0.id == raw }) else {
+            return false
+        }
+        return matched.isVisible
+    }
+    
+    public func accountColorHex(for email: String?) -> String? {
+        guard let raw = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return nil
+        }
+        return accounts.first(where: { $0.id == raw })?.colorHex
+    }
+    
+    public func accountShortLabel(for email: String?) -> String? {
+        guard let raw = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return nil
+        }
+        return accounts.first(where: { $0.id == raw })?.shortLabel
+    }
+    
+    @discardableResult
+    public func beginAddGoogleAccountOAuth(hintEmail: String? = nil) async -> CalendarAccount? {
+        isAddingAccountOAuth = true
+        accountAuthError = nil
+        defer { isAddingAccountOAuth = false }
+        
+        guard let authed = await apiBridge.authenticateNewAccount(hintEmail: hintEmail) else {
+            accountAuthError = "Google sign-in was cancelled or could not be completed."
+            return nil
+        }
+        
+        let stored = addAccount(
+            email: authed.email,
+            displayName: authed.displayName,
+            avatarURL: authed.avatarURL,
+            colorHex: authed.colorHex,
+            isVisible: true,
+            isAuthenticated: true,
+            tokenFilePath: authed.tokenFilePath
+        )
+        lastAuthenticatedEmail = authed.email
+        if !Self.isTestingEnvironment {
+            NSApp.activate(ignoringOtherApps: true)
+            MorphController.shared?.panel?.makeKeyAndOrderFront(nil)
+        }
+        await syncGoogleCalendarAndApiAsync()
+        return stored
+    }
+    
+    /// Opens Google Sign-In in the user's system browser via loopback OAuth2,
+    /// returning focus to Morph once authentication completes.
+    public func openInlineSignIn(hintEmail: String? = nil) {
+        guard !isAddingAccountOAuth else { return }
+        isAccountSwitcherOpen = false
+        accountAuthError = nil
+        isAuthSuccessShowing = false
+        isInlineSignInActive = false
+        isAddingAccountOAuth = true
+        
+        if Self.isTestingEnvironment {
+            return
+        }
+        
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            _ = await self.beginAddGoogleAccountOAuth(hintEmail: hintEmail)
+        }
+    }
+    
+    public func openCurrentOAuthInBrowser() {
+        guard !Self.isTestingEnvironment else { return }
+        if let url = apiBridge.currentOAuthURL {
+            NSWorkspace.shared.open(url)
+        } else {
+            engine.openGoogleSignInInBrowser()
+        }
+    }
+    
+    public func cancelInlineSignIn() {
+        apiBridge.cancelPendingOAuth()
+        isAddingAccountOAuth = false
+        isAuthSuccessShowing = false
+        withAnimation(MorphUniversalAnimation.stateExpansion) {
+            isInlineSignInActive = false
+        }
+    }
+    
     public func configureUser(email: String) {
         let clean = email.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty, clean.contains("@") else { return }
         self.configuredUserEmail = clean
         self.isSignedIn = true
+        addAccount(email: clean, isVisible: true, isAuthenticated: apiBridge.isAuthenticated)
         engine.configureAccount(email: clean)
         mergeAllEvents()
         
@@ -344,9 +662,11 @@ public final class CalendarModel: ObservableObject {
     public func clearUser() {
         self.configuredUserEmail = nil
         self.isSignedIn = false
+        self.accounts = []
         self.events = []
         self.activeAlertEvent = nil
         self.showNotchAlert = false
+        saveAccounts()
         engine.clearAccount()
         eventKitEngine.events = []
         icsEngine.events = []
@@ -411,11 +731,15 @@ public final class CalendarModel: ObservableObject {
         }
         
         let now = Date()
-        let leadSeconds = Double(notificationLeadMinutes * 60)
         let upcoming = events.filter { evt in
+            guard !evt.isCompleted && !evt.isAllDay else { return false }
+            let leadMinutes = evt.reminderMinutes ?? notificationLeadMinutes
+            let leadSeconds = Double(max(1, leadMinutes) * 60)
             let diff = evt.startTime.timeIntervalSince(now)
             return diff > 0 && diff <= leadSeconds && !dismissedAlertEventIDs.contains(evt.id)
         }
+        
+        scheduleUpcomingSystemNotifications()
         
         if let next = upcoming.sorted(by: { $0.startTime < $1.startTime }).first {
             if self.activeAlertEvent?.id != next.id || !self.showNotchAlert {
@@ -446,10 +770,15 @@ public final class CalendarModel: ObservableObject {
         }
     }
     
-    private func dispatchSystemNotification(for event: CalendarEvent) {
-        guard !Self.isTestingEnvironment else { return }
+    private static var canUseUserNotifications: Bool {
+        !isTestingEnvironment && Bundle.main.bundleIdentifier != nil
+    }
+    
+    private func buildNotificationContent(for event: CalendarEvent) -> UNMutableNotificationContent {
         let content = UNMutableNotificationContent()
-        content.title = "Upcoming Meeting in \(event.minutesUntilStart)m"
+        let lead = event.reminderMinutes ?? notificationLeadMinutes
+        let minsUntil = max(1, min(event.minutesUntilStart, lead))
+        content.title = "Upcoming Meeting in \(minsUntil)m"
         content.subtitle = event.title
         var bodyText = event.formattedTimeRange
         if let loc = event.location, !loc.isEmpty {
@@ -460,14 +789,61 @@ public final class CalendarModel: ObservableObject {
         }
         content.body = bodyText
         content.sound = .default
-        
+        return content
+    }
+    
+    private func dispatchSystemNotification(for event: CalendarEvent) {
+        guard Self.canUseUserNotifications else { return }
+        let content = buildNotificationContent(for: event)
         let request = UNNotificationRequest(
             identifier: "morph_cal_\(event.id)",
             content: content,
             trigger: nil // Deliver immediately
         )
-        
         UNUserNotificationCenter.current().add(request) { _ in }
+    }
+    
+    private func scheduleUpcomingSystemNotifications() {
+        guard Self.canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getPendingNotificationRequests { [weak self] pending in
+            let staleIds = pending.map(\.identifier).filter { $0.hasPrefix("morph_cal_") }
+            if !staleIds.isEmpty {
+                center.removePendingNotificationRequests(withIdentifiers: staleIds)
+            }
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                guard self.notificationsEnabled else { return }
+                let now = Date()
+                let horizon = now.addingTimeInterval(86400)
+                for evt in self.events {
+                    guard !evt.isCompleted && !evt.isAllDay,
+                          !self.sentNotificationEventIDs.contains(evt.id),
+                          !self.dismissedAlertEventIDs.contains(evt.id),
+                          evt.startTime > now && evt.startTime <= horizon else { continue }
+                    let leadSeconds = Double(max(1, evt.reminderMinutes ?? self.notificationLeadMinutes) * 60)
+                    let fireDate = evt.startTime.addingTimeInterval(-leadSeconds)
+                    let interval = fireDate.timeIntervalSince(now)
+                    // Only schedule future triggers (>= 5s out); nearer ones are handled by evaluateUpcomingAlerts immediate dispatch
+                    guard interval >= 5 else { continue }
+                    let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+                    let request = UNNotificationRequest(
+                        identifier: "morph_cal_\(evt.id)",
+                        content: self.buildNotificationContent(for: evt),
+                        trigger: trigger
+                    )
+                    center.add(request) { _ in }
+                }
+            }
+        }
+    }
+    
+    private func cancelSystemNotification(for eventId: String) {
+        guard Self.canUseUserNotifications else { return }
+        let center = UNUserNotificationCenter.current()
+        let ids = ["morph_cal_\(eventId)"]
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        center.removeDeliveredNotifications(withIdentifiers: ids)
     }
     
     public func dismissNotchAlert(for eventId: String? = nil) {
@@ -574,10 +950,34 @@ public final class CalendarModel: ObservableObject {
     }
     
     public var availableCalendarLabels: [CalendarLabelOption] {
+        return availableCalendarLabels(for: nil)
+    }
+
+    public func availableCalendarLabels(for accountEmail: String?) -> [CalendarLabelOption] {
+        let normalizedTarget = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filterByAccount = (normalizedTarget?.isEmpty == false)
+
+        if !filterByAccount && !accounts.isEmpty && accounts.allSatisfy({ !$0.isVisible }) {
+            return []
+        }
         if !apiBridge.availableCalendars.isEmpty {
-            return apiBridge.availableCalendars.map { cal in
-                let color = cal.colorHex ?? (cal.isPrimary ? "#3b6fb5" : "#6ab7ff")
-                return CalendarLabelOption(id: cal.id, name: cal.summary, colorHex: color, isPrimary: cal.isPrimary)
+            let matchingCalendars = apiBridge.availableCalendars.filter { cal in
+                if filterByAccount {
+                    return cal.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedTarget
+                }
+                return isAccountVisible(cal.accountEmail)
+            }
+            if !matchingCalendars.isEmpty {
+                return matchingCalendars.map { cal in
+                    let color = cal.colorHex ?? accountColorHex(for: cal.accountEmail) ?? (cal.isPrimary ? "#3b6fb5" : "#6ab7ff")
+                    return CalendarLabelOption(
+                        id: cal.id,
+                        name: cal.summary,
+                        colorHex: color,
+                        isPrimary: cal.isPrimary,
+                        accountEmail: cal.accountEmail
+                    )
+                }
             }
         }
         
@@ -585,10 +985,14 @@ public final class CalendarModel: ObservableObject {
         var seenNames = Set<String>()
         var options: [CalendarLabelOption] = []
         for evt in events {
+            if filterByAccount,
+               evt.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != normalizedTarget {
+                continue
+            }
             if let name = evt.calendarName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty, !seenNames.contains(name.lowercased()) {
                 seenNames.insert(name.lowercased())
                 let hex = evt.colorHex ?? "#6ab7ff"
-                options.append(CalendarLabelOption(id: name.lowercased(), name: name, colorHex: hex, isPrimary: options.isEmpty))
+                options.append(CalendarLabelOption(id: name.lowercased(), name: name, colorHex: hex, isPrimary: options.isEmpty, accountEmail: evt.accountEmail))
             }
         }
         if !options.isEmpty {
@@ -597,12 +1001,25 @@ public final class CalendarModel: ObservableObject {
         
         // Final fallback: standard Google Calendar palette with recognizable names
         return [
-            CalendarLabelOption(id: "primary", name: "Personal", colorHex: "#4285f4", isPrimary: true),
-            CalendarLabelOption(id: "work", name: "Work", colorHex: "#34a853", isPrimary: false),
-            CalendarLabelOption(id: "study", name: "Study", colorHex: "#a142f4", isPrimary: false),
-            CalendarLabelOption(id: "focus", name: "Focus", colorHex: "#f4511e", isPrimary: false),
-            CalendarLabelOption(id: "general", name: "General", colorHex: "#039be5", isPrimary: false)
+            CalendarLabelOption(id: "primary", name: "Personal", colorHex: "#4285f4", isPrimary: true, accountEmail: filterByAccount ? normalizedTarget : nil),
+            CalendarLabelOption(id: "work", name: "Work", colorHex: "#34a853", isPrimary: false, accountEmail: filterByAccount ? normalizedTarget : nil),
+            CalendarLabelOption(id: "study", name: "Study", colorHex: "#a142f4", isPrimary: false, accountEmail: filterByAccount ? normalizedTarget : nil),
+            CalendarLabelOption(id: "focus", name: "Focus", colorHex: "#f4511e", isPrimary: false, accountEmail: filterByAccount ? normalizedTarget : nil),
+            CalendarLabelOption(id: "general", name: "General", colorHex: "#039be5", isPrimary: false, accountEmail: filterByAccount ? normalizedTarget : nil)
         ]
+    }
+
+    public func availableTaskLists(for accountEmail: String?) -> [GoogleTaskListInfo] {
+        let normalizedTarget = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let target = normalizedTarget, !target.isEmpty {
+            return apiBridge.availableTaskLists.filter {
+                $0.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == target
+            }
+        }
+        if !accounts.isEmpty && accounts.allSatisfy({ !$0.isVisible }) {
+            return []
+        }
+        return apiBridge.availableTaskLists.filter { isAccountVisible($0.accountEmail) }
     }
     
     public func previousMonth() {
@@ -725,7 +1142,7 @@ public final class CalendarModel: ObservableObject {
         }
         if !Self.isTestingEnvironment {
             Task {
-                let apiEvents = await apiBridge.fetchAllGoogleCalendarEvents()
+                let apiEvents = await apiBridge.fetchAllGoogleCalendarEvents(for: accounts)
                 await MainActor.run {
                     if !apiEvents.isEmpty {
                         self.isSignedIn = true
@@ -788,7 +1205,30 @@ public final class CalendarModel: ObservableObject {
         
         // Ingest Google Calendar API events if OAuth tokens are available
         if !Self.isTestingEnvironment {
-            let apiEvents = await apiBridge.fetchAllGoogleCalendarEvents()
+            if let migrated = await apiBridge.migrateLegacyTokenIfNeeded() {
+                addAccount(
+                    email: migrated.email,
+                    displayName: migrated.displayName,
+                    avatarURL: migrated.avatarURL,
+                    colorHex: nil,
+                    isVisible: migrated.isVisible,
+                    isAuthenticated: true,
+                    tokenFilePath: migrated.tokenFilePath
+                )
+            }
+            for discovered in apiBridge.discoverAuthenticatedAccounts() {
+                addAccount(
+                    email: discovered.email,
+                    displayName: discovered.displayName,
+                    avatarURL: discovered.avatarURL,
+                    colorHex: nil,
+                    isVisible: discovered.isVisible,
+                    isAuthenticated: true,
+                    tokenFilePath: discovered.tokenFilePath
+                )
+            }
+            await backfillMissingAccountProfiles()
+            let apiEvents = await apiBridge.fetchAllGoogleCalendarEvents(for: accounts)
             if !apiEvents.isEmpty {
                 self.isSignedIn = true
             }
@@ -817,6 +1257,86 @@ public final class CalendarModel: ObservableObject {
         } else if let firstEmail = chromeEmails.first {
             self.configuredUserEmail = firstEmail
             self.isSignedIn = true
+        }
+        backfillAccountAvatarsFromChromePreferences(chromeAccounts: accounts)
+    }
+    
+    private func backfillAccountAvatarsFromChromePreferences(chromeAccounts provided: [[String: Any]]? = nil) {
+        guard !Self.isTestingEnvironment else { return }
+        let chromeAccounts: [[String: Any]]
+        if let provided {
+            chromeAccounts = provided
+        } else {
+            let path = ("~/Library/Application Support/Google/Chrome/Default/Preferences" as NSString).expandingTildeInPath
+            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let parsed = json["account_info"] as? [[String: Any]] else {
+                return
+            }
+            chromeAccounts = parsed
+        }
+        
+        var didUpdate = false
+        for info in chromeAccounts {
+            guard let rawEmail = info["email"] as? String else { continue }
+            let cleanEmail = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let idx = self.accounts.firstIndex(where: { $0.id == cleanEmail }) else { continue }
+            
+            if self.accounts[idx].avatarURL == nil || self.accounts[idx].avatarURL?.isEmpty == true,
+               let pic = (info["picture_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !pic.isEmpty {
+                self.accounts[idx].avatarURL = pic
+                didUpdate = true
+            }
+            let localPart = cleanEmail.components(separatedBy: "@").first ?? cleanEmail
+            if self.accounts[idx].displayName == localPart,
+               let fullName = (info["full_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !fullName.isEmpty {
+                self.accounts[idx].displayName = fullName
+                didUpdate = true
+            }
+        }
+        for idx in self.accounts.indices {
+            if self.accounts[idx].avatarURL == nil || self.accounts[idx].avatarURL?.isEmpty == true {
+                let resolved = YTMProfileManager.shared.resolveAvatarForProfile(email: self.accounts[idx].email)
+                if let url = resolved.url?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+                    self.accounts[idx].avatarURL = url
+                    didUpdate = true
+                }
+            }
+        }
+        if didUpdate {
+            saveAccounts()
+        }
+    }
+    
+    private func backfillMissingAccountProfiles() async {
+        guard !Self.isTestingEnvironment else { return }
+        backfillAccountAvatarsFromChromePreferences()
+        
+        var didUpdate = false
+        for idx in accounts.indices {
+            let needsAvatar = (accounts[idx].avatarURL == nil || accounts[idx].avatarURL?.isEmpty == true)
+            let localPart = accounts[idx].email.components(separatedBy: "@").first ?? accounts[idx].email
+            let needsName = (accounts[idx].displayName == localPart)
+            guard needsAvatar || needsName else { continue }
+            guard let profile = await apiBridge.fetchUserProfile(
+                for: accounts[idx].email,
+                tokenFilePath: accounts[idx].tokenFilePath
+            ) else {
+                continue
+            }
+            if needsAvatar, let avatar = profile.avatarURL, !avatar.isEmpty {
+                accounts[idx].avatarURL = avatar
+                didUpdate = true
+            }
+            if needsName, let name = profile.displayName, !name.isEmpty {
+                accounts[idx].displayName = name
+                didUpdate = true
+            }
+        }
+        if didUpdate {
+            saveAccounts()
         }
     }
     
@@ -886,6 +1406,10 @@ public final class CalendarModel: ObservableObject {
         let eventDesc = description ?? (isAllDay ? "All-Day Event / Deadline via Morph" : "Created via Morph Dynamic Notch")
         let eventLoc = location ?? (addMeetLink && !isAllDay ? "Google Meet" : nil)
         
+        let resolvedTargetAccount = apiBridge.availableCalendars.first(where: { $0.id == targetCalendarId })?.accountEmail
+            ?? accounts.first(where: { $0.isVisible })?.email
+            ?? configuredUserEmail
+        
         // Optimistically create local CalendarEvent
         let localEvent = CalendarEvent(
             id: "local_\(UUID().uuidString)",
@@ -897,12 +1421,15 @@ public final class CalendarModel: ObservableObject {
             meetLink: initialMeet,
             location: eventLoc,
             colorHex: colorHex,
-            calendarName: calendarName
+            calendarName: calendarName,
+            accountEmail: resolvedTargetAccount,
+            calendarId: targetCalendarId
         )
         if !events.contains(where: { $0.id == localEvent.id }) {
             events.append(localEvent)
             events.sort(by: { $0.startTime < $1.startTime })
         }
+        savePersistedLocalState()
         evaluateUpcomingAlerts()
         
         // 1. Direct Google Calendar REST API event creation (updates user's real Google Calendar)
@@ -919,7 +1446,8 @@ public final class CalendarModel: ObservableObject {
                     calendarId: targetCalendarId,
                     colorHex: colorHex,
                     calendarName: calendarName,
-                    timeZoneIdentifier: timeZoneIdentifier
+                    timeZoneIdentifier: timeZoneIdentifier,
+                    accountEmail: resolvedTargetAccount
                 ) {
                     await MainActor.run {
                         // Replace optimistic local event with real Google Calendar event ID
@@ -969,7 +1497,12 @@ public final class CalendarModel: ObservableObject {
         targetCalendarId: String? = nil,
         calendarName: String? = nil,
         customMeetLink: String? = nil,
-        timeZoneIdentifier: String? = nil
+        timeZoneIdentifier: String? = nil,
+        attendees: [String] = [],
+        isTask: Bool = false,
+        targetAccountEmail: String? = nil,
+        recurrence: [String]? = nil,
+        reminderMinutes: Int? = nil
     ) {
         let cal = Calendar.current
         self.selectedDate = startTime
@@ -998,13 +1531,20 @@ public final class CalendarModel: ObservableObject {
         
         let trimmedLink = customMeetLink?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCustomLink = (trimmedLink?.isEmpty == false) ? trimmedLink : nil
-        let initialMeet = isAllDay ? nil : (resolvedCustomLink ?? (hasMeetLink ? "https://meet.google.com/new" : nil))
-        let eventDesc = description ?? (isAllDay ? "All-Day Event / Task via Morph" : "Created via Morph Dynamic Notch")
-        let eventLoc = location ?? (initialMeet != nil ? (initialMeet!.lowercased().contains("zoom") ? "Zoom" : "Google Meet") : nil)
+        let initialMeet = (isAllDay || isTask) ? nil : (resolvedCustomLink ?? (hasMeetLink ? "https://meet.google.com/new" : nil))
+        let eventDesc = description ?? (isTask ? (calendarName ?? "My Tasks") : (isAllDay ? "All-Day Event / Task via Morph" : "Created via Morph Dynamic Notch"))
+        let eventLoc = isTask ? nil : (location ?? (initialMeet != nil ? (initialMeet!.lowercased().contains("zoom") ? "Zoom" : "Google Meet") : nil))
+        
+        let normalizedTargetAcct = targetAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedTargetAccount = (normalizedTargetAcct?.isEmpty == false ? normalizedTargetAcct : nil)
+            ?? (isTask ? apiBridge.availableTaskLists.first(where: { $0.id == targetCalendarId })?.accountEmail : nil)
+            ?? apiBridge.availableCalendars.first(where: { $0.id == targetCalendarId })?.accountEmail
+            ?? accounts.first(where: { $0.isVisible })?.email
+            ?? configuredUserEmail
         
         // Optimistically create local CalendarEvent
         let localEvent = CalendarEvent(
-            id: "local_\(UUID().uuidString)",
+            id: isTask ? "local_gtask_\(UUID().uuidString)" : "local_\(UUID().uuidString)",
             title: title,
             description: eventDesc,
             startTime: start,
@@ -1012,19 +1552,44 @@ public final class CalendarModel: ObservableObject {
             isAllDay: isAllDay,
             meetLink: initialMeet,
             location: eventLoc,
+            attendees: isTask ? [] : attendees,
             colorHex: colorHex,
-            calendarName: calendarName
+            calendarName: calendarName,
+            accountEmail: resolvedTargetAccount,
+            calendarId: targetCalendarId,
+            recurrence: isTask ? nil : recurrence,
+            reminderMinutes: isTask ? nil : reminderMinutes
         )
         if !events.contains(where: { $0.id == localEvent.id }) {
             events.append(localEvent)
             events.sort(by: { $0.startTime < $1.startTime })
         }
+        savePersistedLocalState()
         evaluateUpcomingAlerts()
         
-        // 1. Direct Google Calendar REST API event creation (updates user's real Google Calendar)
+        // 1. Direct Google Calendar / Tasks REST API creation
         if !Self.isTestingEnvironment {
             Task {
-                if let apiCreated = await apiBridge.createGoogleCalendarEvent(
+                if isTask {
+                    if let apiCreated = await apiBridge.createGoogleTask(
+                        title: title,
+                        dueDate: start,
+                        isAllDay: isAllDay,
+                        notes: description,
+                        taskListId: targetCalendarId,
+                        accountEmail: resolvedTargetAccount
+                    ) {
+                        await MainActor.run {
+                            self.events.removeAll(where: { $0.id == localEvent.id })
+                            if !self.events.contains(where: { $0.id == apiCreated.id }) {
+                                self.events.append(apiCreated)
+                                self.events.sort(by: { $0.startTime < $1.startTime })
+                            }
+                            self.savePersistedLocalState()
+                            self.evaluateUpcomingAlerts()
+                        }
+                    }
+                } else if let apiCreated = await apiBridge.createGoogleCalendarEvent(
                     title: title,
                     startTime: start,
                     endTime: end,
@@ -1035,7 +1600,11 @@ public final class CalendarModel: ObservableObject {
                     calendarId: targetCalendarId,
                     colorHex: colorHex,
                     calendarName: calendarName,
-                    timeZoneIdentifier: timeZoneIdentifier
+                    timeZoneIdentifier: timeZoneIdentifier,
+                    accountEmail: resolvedTargetAccount,
+                    attendees: attendees,
+                    recurrence: recurrence,
+                    reminderMinutes: reminderMinutes
                 ) {
                     await MainActor.run {
                         self.events.removeAll(where: { $0.id == localEvent.id })
@@ -1050,7 +1619,8 @@ public final class CalendarModel: ObservableObject {
         }
         
         // 2. Also save to EventKit if authorized and explicitly enabled (and not running in automated tests)
-        if !Self.isTestingEnvironment,
+        if !isTask,
+           !Self.isTestingEnvironment,
            isMacCalendarSyncEnabled,
            eventKitEngine.isAuthorized,
            let created = eventKitEngine.createEvent(
@@ -1071,36 +1641,174 @@ public final class CalendarModel: ObservableObject {
         }
     }
     
-    public func deleteEvent(id: String) {
+    private func completionKey(for event: CalendarEvent) -> String {
+        let acct = event.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        return "\(acct)|\(event.id)"
+    }
+    
+    private var shouldPersistLocalState: Bool {
+        !Self.isTestingEnvironment || userDefaults !== UserDefaults.standard
+    }
+    
+    private func loadPersistedLocalState() {
+        if let savedIDs = userDefaults.array(forKey: kCompletedEventIDsKey) as? [String] {
+            self.completedEventIDs = Set(savedIDs)
+        }
+        if let data = userDefaults.data(forKey: kLocalEventsKey),
+           let decoded = try? JSONDecoder().decode([CalendarEvent].self, from: data) {
+            for var evt in decoded {
+                let key = completionKey(for: evt)
+                if completedEventIDs.contains(key) || completedEventIDs.contains(evt.id) {
+                    evt.isCompleted = true
+                }
+                if !self.events.contains(where: { $0.id == evt.id }) {
+                    self.events.append(evt)
+                }
+            }
+            self.events.sort(by: { $0.startTime < $1.startTime })
+        }
+    }
+    
+    private func savePersistedLocalState() {
+        guard shouldPersistLocalState else { return }
+        userDefaults.set(Array(completedEventIDs), forKey: kCompletedEventIDsKey)
+        let localOnly = self.events.filter { $0.id.hasPrefix("local_") }
+        if localOnly.isEmpty {
+            userDefaults.removeObject(forKey: kLocalEventsKey)
+        } else if let data = try? JSONEncoder().encode(localOnly) {
+            userDefaults.set(data, forKey: kLocalEventsKey)
+        }
+    }
+    
+    public func toggleTaskCompletion(_ task: CalendarEvent) {
+        let newCompleted = !task.isCompleted
+        func matches(_ evt: CalendarEvent) -> Bool {
+            guard evt.id == task.id else { return false }
+            if let taskAcct = task.accountEmail?.lowercased(), !taskAcct.isEmpty,
+               let evtAcct = evt.accountEmail?.lowercased(), !evtAcct.isEmpty {
+                return taskAcct == evtAcct
+            }
+            return true
+        }
+
+        let key = completionKey(for: task)
+        if newCompleted {
+            completedEventIDs.insert(key)
+            completedEventIDs.insert(task.id)
+            cancelSystemNotification(for: task.id)
+            if activeAlertEvent?.id == task.id {
+                dismissNotchAlert(for: task.id)
+            }
+        } else {
+            completedEventIDs.remove(key)
+            completedEventIDs.remove(task.id)
+        }
+
+        for idx in self.events.indices where matches(self.events[idx]) {
+            self.events[idx].isCompleted = newCompleted
+        }
+        for idx in self.apiBridge.events.indices where matches(self.apiBridge.events[idx]) {
+            self.apiBridge.events[idx].isCompleted = newCompleted
+        }
+        savePersistedLocalState()
+        evaluateUpcomingAlerts()
+
+        if task.id.hasPrefix("gtask_") && !Self.isTestingEnvironment {
+            Task {
+                let success = await apiBridge.toggleGoogleTaskCompletion(
+                    id: task.id,
+                    isCompleted: newCompleted,
+                    taskListId: task.calendarId,
+                    accountEmail: task.accountEmail
+                )
+                if !success {
+                    await MainActor.run {
+                        if task.isCompleted {
+                            self.completedEventIDs.insert(key)
+                            self.completedEventIDs.insert(task.id)
+                        } else {
+                            self.completedEventIDs.remove(key)
+                            self.completedEventIDs.remove(task.id)
+                        }
+                        for idx in self.events.indices where matches(self.events[idx]) {
+                            self.events[idx].isCompleted = task.isCompleted
+                        }
+                        for idx in self.apiBridge.events.indices where matches(self.apiBridge.events[idx]) {
+                            self.apiBridge.events[idx].isCompleted = task.isCompleted
+                        }
+                        self.savePersistedLocalState()
+                    }
+                }
+            }
+        }
+    }
+    
+    public func deleteEvent(id: String, accountEmail: String? = nil) {
         // 1. Record ID and its prefixed/unprefixed variants in deletedEventIDs to prevent resurrection
-        deletedEventIDs.insert(id)
-        let rawId = id.hasPrefix("gcal_") ? String(id.dropFirst(5)) : id
-        deletedEventIDs.insert(rawId)
-        deletedEventIDs.insert("gcal_\(rawId)")
+        let isTask = id.hasPrefix("gtask_")
+        let rawId: String
+        if id.hasPrefix("gcal_") {
+            rawId = String(id.dropFirst(5))
+        } else if isTask {
+            rawId = String(id.dropFirst(6))
+        } else {
+            rawId = id
+        }
+        let normalizedAcct = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let acct = normalizedAcct, !acct.isEmpty {
+            deletedEventIDs.insert("\(acct)|\(id)")
+            deletedEventIDs.insert("\(acct)|\(rawId)")
+            deletedEventIDs.insert("\(acct)|gcal_\(rawId)")
+            deletedEventIDs.insert("\(acct)|gtask_\(rawId)")
+        } else {
+            deletedEventIDs.insert(id)
+            deletedEventIDs.insert(rawId)
+            deletedEventIDs.insert("gcal_\(rawId)")
+            deletedEventIDs.insert("gtask_\(rawId)")
+        }
+        
+        func matchesTarget(_ evt: CalendarEvent) -> Bool {
+            let idMatches = evt.id == id || evt.id == rawId || evt.id == "gcal_\(rawId)" || evt.id == "gtask_\(rawId)"
+            guard idMatches else { return false }
+            if let acct = normalizedAcct, !acct.isEmpty, let evtAcct = evt.accountEmail?.lowercased() {
+                return evtAcct == acct
+            }
+            return true
+        }
+        
+        let existingEvent = self.events.first(where: matchesTarget) ?? self.apiBridge.events.first(where: matchesTarget)
+        let resolvedAcct = normalizedAcct ?? existingEvent?.accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         
         // 2. Remove immediately from all in-memory arrays
-        self.events.removeAll(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
-        self.engine.rawEvents.removeAll(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
-        self.apiBridge.events.removeAll(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
-        self.eventKitEngine.events.removeAll(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
-        self.icsEngine.events.removeAll(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
+        self.events.removeAll(where: matchesTarget)
+        self.engine.rawEvents.removeAll(where: matchesTarget)
+        self.apiBridge.events.removeAll(where: matchesTarget)
+        self.eventKitEngine.events.removeAll(where: matchesTarget)
+        self.icsEngine.events.removeAll(where: matchesTarget)
         
-        if activeAlertEvent?.id == id || activeAlertEvent?.id == rawId || activeAlertEvent?.id == "gcal_\(rawId)" {
+        if activeAlertEvent?.id == id || activeAlertEvent?.id == rawId || activeAlertEvent?.id == "gcal_\(rawId)" || activeAlertEvent?.id == "gtask_\(rawId)" {
             dismissNotchAlert(for: id)
         }
+        cancelSystemNotification(for: id)
+        cancelSystemNotification(for: rawId)
+        savePersistedLocalState()
         evaluateUpcomingAlerts()
         
-        // 3. Dispatch deletion to Google Calendar API Bridge
+        // 3. Dispatch deletion to Google Calendar / Tasks API Bridge
         if !Self.isTestingEnvironment {
             Task {
-                await apiBridge.deleteGoogleCalendarEvent(id: id)
+                if isTask {
+                    await apiBridge.deleteGoogleTask(id: id, taskListId: existingEvent?.calendarId, accountEmail: resolvedAcct)
+                } else {
+                    await apiBridge.deleteGoogleCalendarEvent(id: id, accountEmail: resolvedAcct)
+                }
             }
         }
         
         // 4. Dispatch deletion to EventKit if authorized and explicitly enabled
-        if !Self.isTestingEnvironment && isMacCalendarSyncEnabled && eventKitEngine.isAuthorized {
-            eventKitEngine.deleteEvent(id: id, matchingEmail: configuredUserEmail)
-            eventKitEngine.deleteEvent(id: rawId, matchingEmail: configuredUserEmail)
+        if !isTask && !Self.isTestingEnvironment && isMacCalendarSyncEnabled && eventKitEngine.isAuthorized {
+            eventKitEngine.deleteEvent(id: id, matchingEmail: resolvedAcct ?? configuredUserEmail)
+            eventKitEngine.deleteEvent(id: rawId, matchingEmail: resolvedAcct ?? configuredUserEmail)
         }
     }
     
@@ -1117,15 +1825,36 @@ public final class CalendarModel: ObservableObject {
         targetCalendarId: String? = nil,
         calendarName: String? = nil,
         customMeetLink: String? = nil,
-        timeZoneIdentifier: String? = nil
+        timeZoneIdentifier: String? = nil,
+        attendees: [String] = [],
+        isTask: Bool = false,
+        targetAccountEmail: String? = nil,
+        recurrence: [String]? = nil,
+        reminderMinutes: Int? = nil
     ) {
-        let rawId = id.hasPrefix("gcal_") ? String(id.dropFirst(5)) : id
-        let existing = events.first(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" })
+        let effectiveIsTask = isTask || id.hasPrefix("gtask_")
+        let rawId: String
+        if id.hasPrefix("gcal_") {
+            rawId = String(id.dropFirst(5))
+        } else if id.hasPrefix("gtask_") {
+            rawId = String(id.dropFirst(6))
+        } else {
+            rawId = id
+        }
+        let existing = events.first(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" || $0.id == "gtask_\(rawId)" })
         let trimmedLink = customMeetLink?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedCustomLink = (trimmedLink?.isEmpty == false) ? trimmedLink : nil
-        let resolvedMeet = isAllDay ? nil : (resolvedCustomLink ?? (hasMeetLink ? (existing?.meetLink ?? "https://meet.google.com/new") : nil))
-        let resolvedDesc = description ?? (isAllDay ? "All-Day Event / Task via Morph" : "Created via Morph Dynamic Notch")
-        let resolvedLoc = location ?? (resolvedMeet != nil ? (resolvedMeet!.lowercased().contains("zoom") ? "Zoom" : "Google Meet") : nil)
+        let resolvedMeet = (isAllDay || effectiveIsTask) ? nil : (resolvedCustomLink ?? (hasMeetLink ? (existing?.meetLink ?? "https://meet.google.com/new") : nil))
+        let resolvedDesc = description ?? (effectiveIsTask ? (calendarName ?? existing?.calendarName ?? "My Tasks") : (isAllDay ? "All-Day Event / Task via Morph" : "Created via Morph Dynamic Notch"))
+        let resolvedLoc = effectiveIsTask ? nil : (location ?? (resolvedMeet != nil ? (resolvedMeet!.lowercased().contains("zoom") ? "Zoom" : "Google Meet") : nil))
+
+        let normalizedTargetAcct = targetAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolvedAccount = (normalizedTargetAcct?.isEmpty == false ? normalizedTargetAcct : nil)
+            ?? existing?.accountEmail
+            ?? (effectiveIsTask ? apiBridge.availableTaskLists.first(where: { $0.id == targetCalendarId })?.accountEmail : nil)
+            ?? apiBridge.availableCalendars.first(where: { $0.id == targetCalendarId })?.accountEmail
+            ?? accounts.first(where: { $0.isVisible })?.email
+            ?? configuredUserEmail
 
         let updated = CalendarEvent(
             id: existing?.id ?? id,
@@ -1136,14 +1865,19 @@ public final class CalendarModel: ObservableObject {
             isAllDay: isAllDay,
             meetLink: resolvedMeet,
             location: resolvedLoc,
-            attendees: existing?.attendees ?? [],
+            attendees: effectiveIsTask ? [] : attendees,
             colorHex: colorHex ?? existing?.colorHex,
             calendarName: calendarName ?? existing?.calendarName,
-            hasAlerted: existing?.hasAlerted ?? false
+            accountEmail: resolvedAccount,
+            calendarId: targetCalendarId ?? existing?.calendarId,
+            hasAlerted: existing?.hasAlerted ?? false,
+            isCompleted: existing?.isCompleted ?? false,
+            recurrence: effectiveIsTask ? nil : (recurrence ?? existing?.recurrence),
+            reminderMinutes: effectiveIsTask ? nil : (reminderMinutes ?? existing?.reminderMinutes)
         )
 
         func replaceIn(_ list: inout [CalendarEvent]) {
-            if let idx = list.firstIndex(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" }) {
+            if let idx = list.firstIndex(where: { $0.id == id || $0.id == rawId || $0.id == "gcal_\(rawId)" || $0.id == "gtask_\(rawId)" }) {
                 list[idx] = updated
             } else {
                 list.append(updated)
@@ -1154,11 +1888,28 @@ public final class CalendarModel: ObservableObject {
         replaceIn(&self.events)
         replaceIn(&self.apiBridge.events)
         replaceIn(&self.engine.rawEvents)
+        savePersistedLocalState()
         evaluateUpcomingAlerts()
 
         if !Self.isTestingEnvironment {
             Task {
-                if let remoteUpdated = await apiBridge.updateGoogleCalendarEvent(
+                if effectiveIsTask {
+                    if let remoteUpdated = await apiBridge.updateGoogleTask(
+                        id: id,
+                        title: title,
+                        dueDate: startTime,
+                        isAllDay: isAllDay,
+                        notes: description,
+                        isCompleted: existing?.isCompleted ?? false,
+                        taskListId: targetCalendarId,
+                        accountEmail: resolvedAccount
+                    ) {
+                        await MainActor.run {
+                            self.mergeAllEvents()
+                            let _ = remoteUpdated
+                        }
+                    }
+                } else if let remoteUpdated = await apiBridge.updateGoogleCalendarEvent(
                     id: id,
                     title: title,
                     startTime: startTime,
@@ -1170,7 +1921,11 @@ public final class CalendarModel: ObservableObject {
                     calendarId: targetCalendarId,
                     colorHex: colorHex,
                     calendarName: calendarName,
-                    timeZoneIdentifier: timeZoneIdentifier
+                    timeZoneIdentifier: timeZoneIdentifier,
+                    accountEmail: resolvedAccount,
+                    attendees: attendees,
+                    recurrence: recurrence ?? existing?.recurrence,
+                    reminderMinutes: reminderMinutes ?? existing?.reminderMinutes
                 ) {
                     await MainActor.run {
                         self.mergeAllEvents()
@@ -1182,7 +1937,7 @@ public final class CalendarModel: ObservableObject {
     }
 
     public func deleteEvent(_ event: CalendarEvent) {
-        deleteEvent(id: event.id)
+        deleteEvent(id: event.id, accountEmail: event.accountEmail)
     }
 }
 

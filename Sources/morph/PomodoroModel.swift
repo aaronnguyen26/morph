@@ -50,15 +50,18 @@ public final class PomodoroModel: ObservableObject {
     @Published public var isRunning: Bool = false
     @Published public var isCompleted: Bool = false
     @Published public var completedSessionsCount: Int = 0
+    @Published public var totalFocusedMinutes: Int = 0
     @Published public var preferredDurations: [PomodoroMode: TimeInterval] = [:]
     
     private var timerCancellable: AnyCancellable?
+    private var targetEndDate: Date?
     private let userDefaults = UserDefaults.standard
     
     private let kModeKey = "MorphPomodoroMode"
     private let kTimeRemainingKey = "MorphPomodoroTimeRemaining"
     private let kTotalDurationKey = "MorphPomodoroTotalDuration"
     private let kCompletedCountKey = "MorphPomodoroCompletedCount"
+    private let kTotalFocusedMinutesKey = "MorphPomodoroTotalFocusedMinutes"
     
     public init() {
         restoreState()
@@ -130,8 +133,12 @@ public final class PomodoroModel: ObservableObject {
     
     public func start() {
         guard !isRunning else { return }
+        if timeRemaining <= 0 {
+            timeRemaining = totalDuration
+        }
         isRunning = true
         isCompleted = false
+        targetEndDate = Date().addingTimeInterval(timeRemaining)
         MorphHaptics.levelChange()
         
         timerCancellable = Timer.publish(every: 1.0, tolerance: 0.2, on: .main, in: .common)
@@ -146,12 +153,14 @@ public final class PomodoroModel: ObservableObject {
     
     public func pause() {
         let wasRunning = isRunning
+        if wasRunning, let endDate = targetEndDate {
+            timeRemaining = max(0, endDate.timeIntervalSinceNow)
+        }
+        targetEndDate = nil
         isRunning = false
         timerCancellable?.cancel()
         timerCancellable = nil
         if wasRunning {
-            MorphHaptics.levelChange()
-        } else {
             MorphHaptics.levelChange()
         }
         saveState()
@@ -207,19 +216,27 @@ public final class PomodoroModel: ObservableObject {
         if isCompleted && timeRemaining > 0 {
             isCompleted = false
         }
+        if isRunning {
+            targetEndDate = Date().addingTimeInterval(timeRemaining)
+        }
         saveState()
     }
     
     private func tick() {
-        if timeRemaining > 1 {
-            timeRemaining -= 1
+        let remaining = targetEndDate.map { $0.timeIntervalSinceNow } ?? (timeRemaining - 1)
+        if remaining > 0.5 {
+            timeRemaining = round(remaining)
         } else {
             // Completed
             timeRemaining = 0
-            pause()
+            targetEndDate = nil
+            isRunning = false
+            timerCancellable?.cancel()
+            timerCancellable = nil
             isCompleted = true
             if mode == .work {
                 completedSessionsCount += 1
+                totalFocusedMinutes += max(1, Int(round(totalDuration / 60.0)))
             }
             MorphHaptics.generic()
             if !MorphEnvironment.isTestingEnvironment {
@@ -238,6 +255,7 @@ public final class PomodoroModel: ObservableObject {
         userDefaults.set(timeRemaining, forKey: kTimeRemainingKey)
         userDefaults.set(totalDuration, forKey: kTotalDurationKey)
         userDefaults.set(completedSessionsCount, forKey: kCompletedCountKey)
+        userDefaults.set(totalFocusedMinutes, forKey: kTotalFocusedMinutesKey)
     }
     
     private func restoreState() {
@@ -270,5 +288,6 @@ public final class PomodoroModel: ObservableObject {
             self.timeRemaining = self.totalDuration
         }
         self.completedSessionsCount = userDefaults.integer(forKey: kCompletedCountKey)
+        self.totalFocusedMinutes = userDefaults.integer(forKey: kTotalFocusedMinutesKey)
     }
 }

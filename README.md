@@ -76,3 +76,36 @@ cd morph
 ```
 
 The build script compiles the binary and installs `Morph.app` to `/Applications/Morph.app`.
+
+For SwiftPM development and targeted test execution:
+
+```bash
+swift build
+swift test --filter CalendarGoalAuditTests
+```
+
+---
+
+## Documentation
+
+- [System Architecture](docs/ARCHITECTURE.md) — `NotchPanel`, `MorphController`, `NotchModel`, 7 feature modules, persistence, and permissions
+- [Feature Reference](docs/FEATURES.md) — Implementation status, key symbols, known issues, and pending UI work
+- [Testing, Apple HIG & Release](docs/TESTING_AND_RELEASE.md) — Test suites, pre-existing test notes, HIG audit, and notarization roadmap
+- [Contributing & Handoff Roadmap](docs/CONTRIBUTING.md) — Swift 6 / `@MainActor` standards and prioritized next-team roadmap
+- [Design System](DESIGN.md) — Monochromatic visual discipline, geometry, and keyboard conventions
+
+---
+
+## Project Structure
+
+```text
+morph/
+├── Package.swift                 # Swift 6.0 / macOS 14+ package manifest
+├── Sources/morph/                # AppKit shell, @MainActor models, SwiftUI views, engines
+├── Tests/MorphTests/             # Unit & integration test suites + Fixtures/
+├── scripts/build_app.sh          # Debug/release .app bundler & /Applications installer
+├── Morph.app/Contents/Info.plist # App bundle metadata & usage descriptions
+├── docs/                         # Engineering handoff documentation
+├── DESIGN.md                     # Visual & UX design guidelines
+└── GEMINI.md                     # Repository AI operating rules
+```

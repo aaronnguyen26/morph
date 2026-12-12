@@ -160,7 +160,8 @@ public final class DropShelfModel: ObservableObject {
     
     @discardableResult
     public func stageFile(url: URL) -> DropShelfItem {
-        if let existing = stagedItems.first(where: { $0.url == url }) {
+        let standardized = url.standardizedFileURL
+        if let existing = stagedItems.first(where: { $0.url.standardizedFileURL == standardized }) {
             if holdShelfOnDrop {
                 isHeldOpen = true
             }
@@ -241,18 +242,28 @@ public final class DropShelfModel: ObservableObject {
     }
     
     public func triggerShareSheet(item: DropShelfItem, from view: NSView? = nil) {
+        lastActionMessage = "Shared: \(item.name)"
+        guard !MorphEnvironment.isTestingEnvironment else { return }
         let picker = NSSharingServicePicker(items: [item.url])
-        if let targetView = view ?? NSApp.keyWindow?.contentView {
+        if let targetView = view ?? Self.resolveShareAnchorView() {
             picker.show(relativeTo: targetView.bounds, of: targetView, preferredEdge: .minY)
         }
     }
     
     public func triggerShareAll(from view: NSView? = nil) {
         guard !stagedItems.isEmpty else { return }
+        lastActionMessage = "Shared \(stagedItems.count) files"
+        guard !MorphEnvironment.isTestingEnvironment else { return }
         let picker = NSSharingServicePicker(items: stagedItems.map { $0.url })
-        if let targetView = view ?? NSApp.keyWindow?.contentView {
+        if let targetView = view ?? Self.resolveShareAnchorView() {
             picker.show(relativeTo: targetView.bounds, of: targetView, preferredEdge: .minY)
         }
+    }
+
+    private static func resolveShareAnchorView() -> NSView? {
+        NSApp.keyWindow?.contentView
+            ?? NSApp.mainWindow?.contentView
+            ?? NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil })?.contentView
     }
     
     public func revealAllInFinder() {

@@ -257,32 +257,58 @@ public struct YTMProfileSwitcherView: View {
         VStack(spacing: 3) {
             let isUserSignedIn = media.isSignedIn || media.engine.isSignedIn || (media.activeProfile != nil && media.activeProfile?.email.isEmpty == false)
             if isUserSignedIn {
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    media.addNewProfile()
-                    onDismiss()
-                }) {
+                if media.isWaitingForBrowserSignIn {
                     HStack(spacing: 8) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(Color.white.opacity(0.85))
-                        
-                        Text("Switch Google Account...")
-                            .font(.system(size: 12, weight: .medium, design: .rounded))
-                            .foregroundColor(Color.white.opacity(0.90))
-                        
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("Waiting for browser sign-in...")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.80))
                         Spacer()
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            media.cancelBrowserSignIn()
+                        }) {
+                            Text("Cancel")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.85))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(Color.white.opacity(0.12)))
+                        }
+                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(hoveredAction == "add" ? Color.white.opacity(0.08) : Color.clear)
-                    )
-                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    Button(action: {
+                        MorphHaptics.levelChange()
+                        media.addNewProfile()
+                        onDismiss()
+                    }) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(Color.white.opacity(0.85))
+                            
+                            Text("Switch Google Account...")
+                                .font(.system(size: 12, weight: .medium, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.90))
+                            
+                            Spacer()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(hoveredAction == "add" ? Color.white.opacity(0.08) : Color.clear)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hoveredAction = $0 ? "add" : nil }
                 }
-                .buttonStyle(.plain)
-                .onHover { hoveredAction = $0 ? "add" : nil }
                 
                 Button(action: {
                     MorphHaptics.levelChange()

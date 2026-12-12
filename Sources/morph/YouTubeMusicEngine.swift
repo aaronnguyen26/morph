@@ -1729,26 +1729,28 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
                 var v = (typeof window._morphGetActiveVideo === 'function') ? window._morphGetActiveVideo() : (document.querySelector('#movie_player video, .html5-video-player video') || document.querySelector('video'));
                 var pState = (p && typeof p.getPlayerState === 'function') ? p.getPlayerState() : -1;
                 if (p && typeof p.getPlayerState === 'function') {
-                    if (pState === 1 && v && !v.paused && !v.ended) {
-                        window._morphBufferingSince = 0;
-                        return;
-                    }
-                    if (pState === 3) {
-                        var nowBuf = Date.now();
-                        if (!window._morphBufferingSince) {
+                    if (pState === 1 || pState === 3) {
+                        if (pState === 1 && v && !v.paused && !v.ended) {
+                            window._morphBufferingSince = 0;
+                            return;
+                        }
+                        if (pState === 3) {
+                            var nowBuf = Date.now();
+                            if (!window._morphBufferingSince) {
+                                window._morphBufferingSince = nowBuf;
+                                return;
+                            }
+                            if (nowBuf - window._morphBufferingSince < 4500) {
+                                return;
+                            }
+                            // Buffering stalled >= 4.5s: nudge player to recover stream
                             window._morphBufferingSince = nowBuf;
-                            return;
-                        }
-                        if (nowBuf - window._morphBufferingSince < 4500) {
-                            return;
-                        }
-                        // Buffering stalled >= 4.5s: nudge player to recover stream
-                        window._morphBufferingSince = nowBuf;
-                        if (v && isFinite(v.currentTime) && typeof p.seekTo === 'function') {
-                            try { p.seekTo(v.currentTime, true); } catch(eSeekBuf) {}
-                        }
-                        if (typeof p.playVideo === 'function') {
-                            try { p.playVideo(); } catch(ePlayBuf) {}
+                            if (v && isFinite(v.currentTime) && typeof p.seekTo === 'function') {
+                                try { p.seekTo(v.currentTime, true); } catch(eSeekBuf) {}
+                            }
+                            if (typeof p.playVideo === 'function') {
+                                try { p.playVideo(); } catch(ePlayBuf) {}
+                            }
                         }
                     } else {
                         window._morphBufferingSince = 0;

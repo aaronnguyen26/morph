@@ -17,6 +17,7 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     @Published public var currentURLString: String = "https://calendar.google.com/calendar/r"
     
     public private(set) var webView: WKWebView!
+    public private(set) var authWebView: WKWebView!
     private var calendarWindow: NSWindow?
     private var windowDelegate: CalendarWindowDelegate?
     private var syncTimer: AnyCancellable?
@@ -63,6 +64,40 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         self.webView.customUserAgent = kCustomUserAgent
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
+        
+        setupAuthWebView()
+    }
+    
+    private func setupAuthWebView() {
+        let authController = WKUserContentController()
+        let stealthScript = WKUserScript(
+            source: chromeStealthJavaScript,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: false
+        )
+        authController.addUserScript(stealthScript)
+        
+        let authConfig = WKWebViewConfiguration()
+        authConfig.userContentController = authController
+        authConfig.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+        let prefs = WKPreferences()
+        prefs.javaScriptCanOpenWindowsAutomatically = true
+        authConfig.preferences = prefs
+        
+        self.authWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 460, height: 480), configuration: authConfig)
+        self.authWebView.customUserAgent = kCustomUserAgent
+        self.authWebView.navigationDelegate = self
+        self.authWebView.uiDelegate = self
+    }
+    
+    public func resetAndLoadAuthURL(_ url: URL) {
+        let store = authWebView.configuration.websiteDataStore
+        let types = WKWebsiteDataStore.allWebsiteDataTypes()
+        store.removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            DispatchQueue.main.async {
+                self?.authWebView.load(URLRequest(url: url))
+            }
+        }
     }
     
     private func setupPeriodicSync() {
@@ -175,17 +210,25 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     }
     
     public func openGoogleSignInInBrowser() {
-        let emailToUse = configuredUserEmail ?? "aaronn.nguyen.work@gmail.com"
-        let escaped = emailToUse.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? emailToUse
-        let signInURL = "https://accounts.google.com/AccountChooser?Email=\(escaped)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
+        let signInURL: String
+        if let email = configuredUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            let escaped = email.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? email
+            signInURL = "https://accounts.google.com/AccountChooser?Email=\(escaped)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
+        } else {
+            signInURL = "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
+        }
         guard let url = URL(string: signInURL) else { return }
         openInSystemBrowser(url: url)
     }
     
     public func openGoogleCalendarInBrowser() {
-        let emailToUse = configuredUserEmail ?? "aaronn.nguyen.work@gmail.com"
-        let escapedEmail = emailToUse.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? emailToUse
-        let targetURLString = "https://accounts.google.com/AccountChooser?Email=\(escapedEmail)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
+        let targetURLString: String
+        if let email = configuredUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            let escapedEmail = email.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? email
+            targetURLString = "https://accounts.google.com/AccountChooser?Email=\(escapedEmail)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
+        } else {
+            targetURLString = "https://calendar.google.com/calendar/r"
+        }
         guard let url = URL(string: targetURLString) else { return }
         openInSystemBrowser(url: url)
     }
@@ -449,7 +492,8 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
                     isAllDay: isAllDay,
                     meetLink: meetLink,
                     location: loc,
-                    attendees: attendees
+                    attendees: attendees,
+                    accountEmail: self.configuredUserEmail
                 )
                 parsedList.append(event)
             }

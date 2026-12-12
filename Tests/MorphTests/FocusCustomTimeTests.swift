@@ -13,6 +13,8 @@ final class FocusCustomTimeTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "MorphPomodoroTotalDuration")
         UserDefaults.standard.removeObject(forKey: "MorphPomodoroTimeRemaining")
         UserDefaults.standard.removeObject(forKey: "MorphPomodoroMode")
+        UserDefaults.standard.removeObject(forKey: "MorphPomodoroCompletedCount")
+        UserDefaults.standard.removeObject(forKey: "MorphPomodoroTotalFocusedMinutes")
     }
     
     override func tearDown() {
@@ -22,6 +24,8 @@ final class FocusCustomTimeTests: XCTestCase {
         UserDefaults.standard.removeObject(forKey: "MorphPomodoroTotalDuration")
         UserDefaults.standard.removeObject(forKey: "MorphPomodoroTimeRemaining")
         UserDefaults.standard.removeObject(forKey: "MorphPomodoroMode")
+        UserDefaults.standard.removeObject(forKey: "MorphPomodoroCompletedCount")
+        UserDefaults.standard.removeObject(forKey: "MorphPomodoroTotalFocusedMinutes")
         super.tearDown()
     }
     
@@ -154,5 +158,39 @@ final class FocusCustomTimeTests: XCTestCase {
         // Adjust remaining time to half
         pomodoro.adjustTime(deltaMinutes: -5)
         XCTAssertEqual(pomodoro.progress, 0.5, accuracy: 0.01)
+    }
+    
+    func testStartFromZeroResetsToTotalDuration() {
+        let pomodoro = PomodoroModel()
+        pomodoro.setCustomDuration(minutes: 15, saveAsPreference: false)
+        pomodoro.timeRemaining = 0
+        pomodoro.isCompleted = true
+        
+        pomodoro.start()
+        XCTAssertTrue(pomodoro.isRunning)
+        XCTAssertFalse(pomodoro.isCompleted)
+        XCTAssertEqual(pomodoro.timeRemaining, 15 * 60)
+        pomodoro.pause()
+    }
+    
+    func testPauseWhenNotRunningDoesNotTriggerHaptic() {
+        let pomodoro = PomodoroModel()
+        MorphHaptics.resetTestCounter()
+        let before = MorphHaptics.lastPerformedFeedbackCount
+        pomodoro.pause()
+        XCTAssertEqual(MorphHaptics.lastPerformedFeedbackCount, before)
+    }
+    
+    func testStatePersistsAcrossModelInstances() {
+        let first = PomodoroModel()
+        first.setPreferredDuration(minutes: 37, for: .work)
+        first.switchMode(.shortBreak)
+        first.setPreferredDuration(minutes: 8, for: .shortBreak)
+        
+        let restored = PomodoroModel()
+        XCTAssertEqual(restored.mode, .shortBreak)
+        XCTAssertEqual(restored.totalDuration, 8 * 60)
+        XCTAssertEqual(restored.preferredDuration(for: .work), 37 * 60)
+        XCTAssertEqual(restored.preferredDuration(for: .shortBreak), 8 * 60)
     }
 }
