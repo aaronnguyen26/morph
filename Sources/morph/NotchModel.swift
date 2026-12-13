@@ -1142,15 +1142,10 @@ public final class NotchModel: ObservableObject {
         }
     }
     
-    /// Opens Google Sign-In in the user's default web browser.
+    /// Opens Google Sign-In in the user's default web browser and syncs the session back to Morph.
     public func openGoogleSignInInBrowser() {
         guard !isTesting else { return }
-        if calendar.apiBridge.hasOAuthClientConfig {
-            calendar.openInlineSignIn()
-            return
-        }
-        guard let url = URL(string: "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr") else { return }
-        NSWorkspace.shared.open(url)
+        calendar.openInlineSignIn()
     }
 
     public func signOutProfile() {

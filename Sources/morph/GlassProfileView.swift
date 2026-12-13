@@ -208,28 +208,76 @@ public struct GlassProfileView: View {
                 Spacer(minLength: 4)
             }
             
-            Button(action: {
-                MorphHaptics.levelChange()
-                model.openGoogleSignInInBrowser()
-            }) {
-                HStack(spacing: 6) {
-                    Image(systemName: "globe")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text("Sign In with Google")
-                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
-                    Image(systemName: "arrow.up.right")
-                        .font(.system(size: 9.5, weight: .bold))
+            if model.calendar.isAddingAccountOAuth {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(.white)
+                        Text("Waiting for sign-in in browser...")
+                            .font(.system(size: 11.5, weight: .medium, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.88))
+                        Spacer()
+                    }
+                    
+                    HStack(spacing: 8) {
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            Task {
+                                await model.calendar.syncGoogleCalendarAndApiAsync(fromExplicitSignIn: true)
+                            }
+                        }) {
+                            Text("Sync Now")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundColor(.black)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(Capsule().fill(Color.white))
+                        }
+                        .buttonStyle(.plain)
+                        
+                        Button(action: {
+                            MorphHaptics.levelChange()
+                            model.calendar.cancelInlineSignIn()
+                        }) {
+                            Text("Cancel")
+                                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                .foregroundColor(Color.white.opacity(0.88))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(
+                                    Capsule()
+                                        .fill(Color.white.opacity(0.12))
+                                        .overlay(Capsule().stroke(Color.white.opacity(0.22), lineWidth: 0.7))
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .foregroundColor(.black)
-                .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .background(
-                    Capsule()
-                        .fill(Color.white)
-                )
+            } else {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.openGoogleSignInInBrowser()
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("Sign In with Google")
+                            .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9.5, weight: .bold))
+                    }
+                    .foregroundColor(.black)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 30)
+                    .background(
+                        Capsule()
+                            .fill(Color.white)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Open Google Sign-In in your default browser")
             }
-            .buttonStyle(.plain)
-            .help("Open Google Sign-In in your default browser")
         }
         .padding(11)
         .background(
@@ -258,6 +306,23 @@ public struct GlassProfileView: View {
                             .aspectRatio(contentMode: .fill)
                             .frame(width: 42, height: 42)
                             .clipShape(Circle())
+                    } else if let avatarStr = currentUser.avatarURL, let avatarURL = URL(string: avatarStr) {
+                        AsyncImage(url: avatarURL) { phase in
+                            if let img = phase.image {
+                                img.resizable()
+                                    .aspectRatio(contentMode: .fill)
+                                    .frame(width: 42, height: 42)
+                                    .clipShape(Circle())
+                            } else if !currentUser.displayInitials.isEmpty {
+                                Text(currentUser.displayInitials)
+                                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.white)
+                            } else {
+                                Image(systemName: "person.fill")
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundColor(.white.opacity(0.85))
+                            }
+                        }
                     } else if !currentUser.displayInitials.isEmpty {
                         Text(currentUser.displayInitials)
                             .font(.system(size: 15, weight: .semibold, design: .rounded))

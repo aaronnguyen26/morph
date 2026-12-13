@@ -557,24 +557,63 @@ public struct CalendarView: View {
                     }
                     
                     VStack(spacing: 6) {
-                        Button(action: {
-                            calendar.signInWithGoogle()
-                        }) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "person.crop.circle.badge.plus")
-                                    .font(.system(size: 9, weight: .bold))
-                                Text("Sign In with Google")
-                                    .font(.system(size: 9.5, weight: .bold))
+                        if calendar.isAddingAccountOAuth {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Waiting for sign-in in browser...")
+                                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                                    .foregroundColor(theme.textPrimary)
                             }
-                            .foregroundColor(theme.activePillText)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 5.5)
-                            .background(theme.activePillBackground)
-                            .clipShape(Capsule())
-                            .shadow(color: theme.windowShadow.opacity(0.25), radius: 2, y: 1)
+                            HStack(spacing: 6) {
+                                Button(action: {
+                                    Task {
+                                        await calendar.syncGoogleCalendarAndApiAsync(fromExplicitSignIn: true)
+                                    }
+                                }) {
+                                    Text("Sync Now")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(theme.activePillText)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(theme.activePillBackground)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                                
+                                Button(action: {
+                                    calendar.cancelInlineSignIn()
+                                }) {
+                                    Text("Cancel")
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundColor(theme.textSecondary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .background(theme.cardBackgroundElevated)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        } else {
+                            Button(action: {
+                                calendar.signInWithGoogle()
+                            }) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "person.crop.circle.badge.plus")
+                                        .font(.system(size: 9, weight: .bold))
+                                    Text("Sign In with Google")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                }
+                                .foregroundColor(theme.activePillText)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 5.5)
+                                .background(theme.activePillBackground)
+                                .clipShape(Capsule())
+                                .shadow(color: theme.windowShadow.opacity(0.25), radius: 2, y: 1)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Sign in to Google in your browser")
                         }
-                        .buttonStyle(.plain)
-                        .help("Sign in to Google in your browser")
                     }
                     .padding(.top, 4)
                     

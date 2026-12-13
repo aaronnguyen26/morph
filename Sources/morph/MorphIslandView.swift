@@ -6186,22 +6186,39 @@ public struct MorphIslandView: View {
                                 .foregroundColor(Color.white.opacity(0.85))
                         }
 
-                        Button(action: {
-                            MorphHaptics.levelChange()
-                            model.calendar.cancelInlineSignIn()
-                        }) {
-                            Text("Cancel")
-                                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                                .foregroundColor(Color.white.opacity(0.85))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 5)
-                                .background(
-                                    Capsule()
-                                        .fill(Color.white.opacity(0.12))
-                                        .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.8))
-                                )
+                        HStack(spacing: 8) {
+                            Button(action: {
+                                MorphHaptics.levelChange()
+                                Task {
+                                    await model.calendar.syncGoogleCalendarAndApiAsync(fromExplicitSignIn: true)
+                                }
+                            }) {
+                                Text("Sync Now")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundColor(.black)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(Color.white))
+                            }
+                            .buttonStyle(.plain)
+                            
+                            Button(action: {
+                                MorphHaptics.levelChange()
+                                model.calendar.cancelInlineSignIn()
+                            }) {
+                                Text("Cancel")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundColor(Color.white.opacity(0.85))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color.white.opacity(0.12))
+                                            .overlay(Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.8))
+                                    )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
                     }
                     .padding(.top, 4)
                 } else {

@@ -1276,14 +1276,34 @@ public final class SupabaseService: ObservableObject {
     
     /// Automatically populates or updates the local profile when a user signs in via Google/Gmail
     /// so Profile, Form Receipts, Calendar, and Music stay in sync without extra setup.
-    public func syncFromGoogleAccount(email: String, displayName: String? = nil) {
+    public func syncFromGoogleAccount(email: String, displayName: String? = nil, avatarURL: String? = nil) {
         let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !cleanEmail.isEmpty, cleanEmail.contains("@") else { return }
+        let cleanAvatar = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validAvatar = (cleanAvatar?.isEmpty == false) ? cleanAvatar : nil
         
-        if let existing = getRegisteredProfile(identifier: cleanEmail),
+        if var existing = getRegisteredProfile(identifier: cleanEmail),
            currentUser.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            var existingChanged = false
+            if (existing.avatarURL == nil || existing.avatarURL?.isEmpty == true), let validAvatar {
+                existing.avatarURL = validAvatar
+                existingChanged = true
+            }
+            if let rawName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty,
+               (existing.firstName.isEmpty || existing.firstName == "Local" || existing.firstName == "User" || existing.firstName == "Guest") {
+                let parts = rawName.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                if let first = parts.first {
+                    existing.firstName = first
+                    existing.lastName = parts.dropFirst().joined(separator: " ")
+                    existing.avatarInitials = "\(first.prefix(1))\(existing.lastName.prefix(1))".uppercased()
+                    existingChanged = true
+                }
+            }
             self.currentUser = existing
             saveToLocalCache(existing)
+            if existingChanged {
+                saveUserToRegistry(existing)
+            }
             self.connectionState = isConfigured ? .connected : .local
             self.lastSyncTime = Date()
             return
@@ -1293,6 +1313,12 @@ public final class SupabaseService: ObservableObject {
         var changed = false
         if updated.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updated.email = cleanEmail
+            changed = true
+        }
+        if (updated.avatarURL == nil || updated.avatarURL?.isEmpty == true),
+           let validAvatar,
+           updated.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == cleanEmail {
+            updated.avatarURL = validAvatar
             changed = true
         }
         if let rawName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty,

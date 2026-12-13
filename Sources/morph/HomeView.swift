@@ -209,18 +209,13 @@ public struct HomeView: View {
             
             // Dynamic Context Status Capsule or Sign-In Prompt
             if !model.supabase.currentUser.isAuthenticated {
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    model.openGoogleSignInInBrowser()
-                }) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "person.crop.circle.badge.plus")
-                            .font(.system(size: 8.5, weight: .semibold))
-                        Text("Sign in to get started")
+                if model.calendar.isAddingAccountOAuth {
+                    HStack(spacing: 5) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Waiting for browser sign-in...")
                             .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
                             .lineLimit(1)
-                        Image(systemName: "arrow.up.right")
-                            .font(.system(size: 7.5, weight: .bold))
                     }
                     .foregroundColor(model.theme.textPrimary)
                     .padding(.horizontal, 9)
@@ -230,9 +225,32 @@ public struct HomeView: View {
                     .overlay(
                         Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.5)
                     )
+                } else {
+                    Button(action: {
+                        MorphHaptics.levelChange()
+                        model.openGoogleSignInInBrowser()
+                    }) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.crop.circle.badge.plus")
+                                .font(.system(size: 8.5, weight: .semibold))
+                            Text("Sign in to get started")
+                                .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                .lineLimit(1)
+                            Image(systemName: "arrow.up.right")
+                                .font(.system(size: 7.5, weight: .bold))
+                        }
+                        .foregroundColor(model.theme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.10))
+                        .clipShape(Capsule())
+                        .overlay(
+                            Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Sign in with Google in your default browser")
                 }
-                .buttonStyle(.plain)
-                .help("Sign in with Google in your default browser")
             } else {
                 HStack(spacing: 4) {
                     Text(contextualSubtitle)

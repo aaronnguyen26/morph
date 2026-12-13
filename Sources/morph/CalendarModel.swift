@@ -90,6 +90,7 @@ public final class CalendarModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var alertTimer: AnyCancellable?
     private var liveSyncTimer: AnyCancellable?
+    private var browserSignInTask: Task<Void, Never>?
     
     private static var isTestingEnvironment: Bool {
         return MorphEnvironment.isTestingEnvironment
@@ -607,10 +608,10 @@ public final class CalendarModel: ObservableObject {
         accountAuthError = nil
         
         // Zero-setup fallback: when no OAuth client JSON/env is configured,
-        // open Google Calendar sign-in in the user's default browser.
+        // open Google Calendar sign-in in the user's default browser and wait for sync.
         if !apiBridge.hasOAuthClientConfig {
             if !Self.isTestingEnvironment {
-                engine.openGoogleSignInInBrowser(hintEmail: hintEmail)
+                startBrowserSignInPolling(hintEmail: hintEmail)
             }
             return nil
         }
@@ -643,15 +644,44 @@ public final class CalendarModel: ObservableObject {
             )
             SupabaseService.shared.syncFromGoogleAccount(
                 email: authed.email,
-                displayName: authed.displayName
+                displayName: authed.displayName,
+                avatarURL: authed.avatarURL
             )
         }
         await syncGoogleCalendarAndApiAsync()
         return stored
     }
     
-    /// Opens Google Sign-In via loopback OAuth2 (when configured) or Morph's built-in WebKit Google session
-    /// so any user cloning from GitHub can sign in with one click without external config files.
+    private func startBrowserSignInPolling(hintEmail: String? = nil) {
+        browserSignInTask?.cancel()
+        engine.openGoogleSignInInBrowser(hintEmail: hintEmail)
+        isAddingAccountOAuth = true
+        browserSignInTask = Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let initialAccountCount = self.accounts.count
+            let wasSignedIn = self.isSignedIn
+            for _ in 0..<75 {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, self.isAddingAccountOAuth else { return }
+                await self.syncGoogleCalendarAndApiAsync(fromExplicitSignIn: true)
+                if (!wasSignedIn && self.isSignedIn && !self.accounts.isEmpty) || self.accounts.count > initialAccountCount {
+                    self.isAddingAccountOAuth = false
+                    self.isAuthSuccessShowing = true
+                    NSApp.activate(ignoringOtherApps: true)
+                    MorphController.shared?.panel?.makeKeyAndOrderFront(nil)
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        self?.isAuthSuccessShowing = false
+                    }
+                    return
+                }
+            }
+            self.isAddingAccountOAuth = false
+        }
+    }
+    
+    /// Opens Google Sign-In via loopback OAuth2 (when configured) or the user's default browser
+    /// with live session detection so any user can sign in with one click without external config files.
     public func openInlineSignIn(hintEmail: String? = nil) {
         guard !isAddingAccountOAuth else { return }
         isAccountSwitcherOpen = false
@@ -665,23 +695,7 @@ public final class CalendarModel: ObservableObject {
         }
         
         if !apiBridge.hasOAuthClientConfig {
-            engine.openGoogleSignInInBrowser(hintEmail: hintEmail)
-            isAddingAccountOAuth = true
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                let initialAccountCount = self.accounts.count
-                let wasSignedIn = self.isSignedIn
-                for _ in 0..<60 {
-                    try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard !Task.isCancelled, self.isAddingAccountOAuth else { return }
-                    await self.syncGoogleCalendarAndApiAsync()
-                    if (!wasSignedIn && self.isSignedIn) || self.accounts.count > initialAccountCount {
-                        self.isAddingAccountOAuth = false
-                        return
-                    }
-                }
-                self.isAddingAccountOAuth = false
-            }
+            startBrowserSignInPolling(hintEmail: hintEmail)
             return
         }
         
@@ -702,6 +716,8 @@ public final class CalendarModel: ObservableObject {
     }
     
     public func cancelInlineSignIn() {
+        browserSignInTask?.cancel()
+        browserSignInTask = nil
         apiBridge.cancelPendingOAuth()
         isAddingAccountOAuth = false
         isAuthSuccessShowing = false
@@ -1220,13 +1236,7 @@ public final class CalendarModel: ObservableObject {
     }
     
     public func signInWithGoogle() {
-        // 1. Open Google sign-in directly in the user's default browser
-        engine.openGoogleSignInInBrowser()
-        
-        // 2. Automatically sync Google API bridge and Chrome accounts without touching Mac Calendar
-        Task {
-            await syncGoogleCalendarAndApiAsync()
-        }
+        openInlineSignIn()
     }
     
     /// Syncs with the native macOS system calendar ONLY if explicitly enabled or requested by the user.
@@ -1260,9 +1270,9 @@ public final class CalendarModel: ObservableObject {
         syncWithSystemCalendar(requestPermissionIfNeeded: true)
     }
     
-    /// Syncs Google Calendar via API Bridge and Chrome browser session.
+    /// Syncs Google Calendar via API Bridge and active browser sessions (Chrome, Polar, Safari, Arc, Brave, Edge).
     /// This NEVER prompts for macOS Apple Calendar (EventKit) permissions.
-    public func syncGoogleCalendarAndApiAsync() async {
+    public func syncGoogleCalendarAndApiAsync(fromExplicitSignIn: Bool = false) async {
         if isMacCalendarSyncEnabled && eventKitEngine.isAuthorized {
             _ = eventKitEngine.fetchEvents(for: selectedDate, matchingEmail: configuredUserEmail)
             mergeAllEvents()
@@ -1297,66 +1307,114 @@ public final class CalendarModel: ObservableObject {
             if !apiEvents.isEmpty {
                 self.isSignedIn = true
             }
+            
+            // Inspect active browser tabs and Chromium/Polar profiles for signed-in Google sessions
+            let allowDiskDiscovery = fromExplicitSignIn || isAddingAccountOAuth || isSignedIn || configuredUserEmail != nil
+            let browserSnapshot = await engine.syncFromBrowserSession(allowDiskProfileDiscovery: allowDiskDiscovery)
+            if browserSnapshot.hasSignedInSession {
+                self.isSignedIn = true
+                if let primaryEmail = browserSnapshot.email, !primaryEmail.isEmpty {
+                    if self.configuredUserEmail == nil {
+                        self.configuredUserEmail = primaryEmail
+                    }
+                    addAccount(
+                        email: primaryEmail,
+                        displayName: browserSnapshot.displayName,
+                        avatarURL: browserSnapshot.avatarURL,
+                        isVisible: true,
+                        isAuthenticated: true
+                    )
+                    YTMProfileManager.shared.handleDetectedEmail(
+                        primaryEmail,
+                        avatarURL: browserSnapshot.avatarURL,
+                        displayName: browserSnapshot.displayName
+                    )
+                    SupabaseService.shared.syncFromGoogleAccount(
+                        email: primaryEmail,
+                        displayName: browserSnapshot.displayName,
+                        avatarURL: browserSnapshot.avatarURL
+                    )
+                }
+                if !browserSnapshot.events.isEmpty {
+                    mergeAllEvents(overrideGoogleEvents: browserSnapshot.events)
+                }
+            }
+            
             mergeAllEvents()
         }
         
-        // If user is already authenticated in Chrome, detect Chrome accounts
-        checkChromeGoogleAccountSync()
+        // Backfill avatars/names from Chromium browser profiles (Chrome, Polar, Arc, Brave, Edge)
+        if fromExplicitSignIn || isAddingAccountOAuth || isSignedIn || configuredUserEmail != nil {
+            checkChromeGoogleAccountSync()
+        }
     }
     
-    /// Checks if user is signed in to Google in Chrome and syncs the account
+    /// Checks if user is signed in to Google in Chromium browsers (Chrome, Polar, Arc, Brave, Edge) and syncs the account.
     public func checkChromeGoogleAccountSync() {
         guard !Self.isTestingEnvironment else { return }
-        let path = ("~/Library/Application Support/Google/Chrome/Default/Preferences" as NSString).expandingTildeInPath
-        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let accounts = json["account_info"] as? [[String: Any]] else {
-            return
-        }
+        let discovered = GoogleCalendarEngine.discoverChromiumBrowserAccounts()
+        guard !discovered.isEmpty else { return }
         
-        let chromeEmails = accounts.compactMap { $0["email"] as? String }
-        if let targetEmail = configuredUserEmail {
-            if chromeEmails.contains(where: { $0.lowercased() == targetEmail.lowercased() }) {
-                self.isSignedIn = true
-            }
-        } else if let firstEmail = chromeEmails.first {
-            self.configuredUserEmail = firstEmail
+        if let targetEmail = configuredUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           let matched = discovered.first(where: { $0.email == targetEmail }) {
             self.isSignedIn = true
+            addAccount(
+                email: matched.email,
+                displayName: matched.displayName,
+                avatarURL: matched.avatarURL,
+                isVisible: true,
+                isAuthenticated: true
+            )
+            YTMProfileManager.shared.handleDetectedEmail(
+                matched.email,
+                avatarURL: matched.avatarURL,
+                displayName: matched.displayName
+            )
+            SupabaseService.shared.syncFromGoogleAccount(
+                email: matched.email,
+                displayName: matched.displayName,
+                avatarURL: matched.avatarURL
+            )
+        } else if let preferred = discovered.first(where: { $0.isRunning }) ?? discovered.first {
+            self.configuredUserEmail = preferred.email
+            self.isSignedIn = true
+            addAccount(
+                email: preferred.email,
+                displayName: preferred.displayName,
+                avatarURL: preferred.avatarURL,
+                isVisible: true,
+                isAuthenticated: true
+            )
+            YTMProfileManager.shared.handleDetectedEmail(
+                preferred.email,
+                avatarURL: preferred.avatarURL,
+                displayName: preferred.displayName
+            )
+            SupabaseService.shared.syncFromGoogleAccount(
+                email: preferred.email,
+                displayName: preferred.displayName,
+                avatarURL: preferred.avatarURL
+            )
         }
-        backfillAccountAvatarsFromChromePreferences(chromeAccounts: accounts)
+        backfillAccountAvatarsFromChromePreferences(discovered: discovered)
     }
     
-    private func backfillAccountAvatarsFromChromePreferences(chromeAccounts provided: [[String: Any]]? = nil) {
+    private func backfillAccountAvatarsFromChromePreferences(discovered provided: [GoogleCalendarEngine.BrowserGoogleAccountInfo]? = nil) {
         guard !Self.isTestingEnvironment else { return }
-        let chromeAccounts: [[String: Any]]
-        if let provided {
-            chromeAccounts = provided
-        } else {
-            let path = ("~/Library/Application Support/Google/Chrome/Default/Preferences" as NSString).expandingTildeInPath
-            guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let parsed = json["account_info"] as? [[String: Any]] else {
-                return
-            }
-            chromeAccounts = parsed
-        }
+        let browserAccounts = provided ?? GoogleCalendarEngine.discoverChromiumBrowserAccounts()
         
         var didUpdate = false
-        for info in chromeAccounts {
-            guard let rawEmail = info["email"] as? String else { continue }
-            let cleanEmail = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard let idx = self.accounts.firstIndex(where: { $0.id == cleanEmail }) else { continue }
+        for info in browserAccounts {
+            guard let idx = self.accounts.firstIndex(where: { $0.id == info.email }) else { continue }
             
-            if self.accounts[idx].avatarURL == nil || self.accounts[idx].avatarURL?.isEmpty == true,
-               let pic = (info["picture_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !pic.isEmpty {
+            if (self.accounts[idx].avatarURL == nil || self.accounts[idx].avatarURL?.isEmpty == true),
+               let pic = info.avatarURL, !pic.isEmpty {
                 self.accounts[idx].avatarURL = pic
                 didUpdate = true
             }
-            let localPart = cleanEmail.components(separatedBy: "@").first ?? cleanEmail
+            let localPart = info.email.components(separatedBy: "@").first ?? info.email
             if self.accounts[idx].displayName == localPart,
-               let fullName = (info["full_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !fullName.isEmpty {
+               let fullName = info.displayName, !fullName.isEmpty {
                 self.accounts[idx].displayName = fullName
                 didUpdate = true
             }

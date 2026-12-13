@@ -223,10 +223,21 @@ public final class MorphController: NSObject {
                     if ytm.didOpenBrowserForSignIn && !self.model.media.isSignedIn {
                         ytm.syncSessionFromBrowser()
                     }
+                    if self.model.calendar.isAddingAccountOAuth {
+                        await self.model.calendar.syncGoogleCalendarAndApiAsync(fromExplicitSignIn: true)
+                        if self.model.calendar.isSignedIn && !self.model.calendar.accounts.isEmpty {
+                            self.model.calendar.isAddingAccountOAuth = false
+                        }
+                        if !self.model.media.isSignedIn {
+                            ytm.syncSessionFromBrowser()
+                        }
+                        self.lastActiveSyncTimestamp = now
+                        return
+                    }
                     guard now - self.lastActiveSyncTimestamp >= 30.0 else { return }
                     self.lastActiveSyncTimestamp = now
-                    if self.model.calendar.engine.isSignedIn || GoogleCalendarAPIBridge.shared.isAuthenticated || self.model.calendar.icsEngine.feedURL != nil {
-                        self.model.calendar.syncWithGoogle()
+                    if self.model.calendar.isSignedIn || self.model.calendar.engine.isSignedIn || GoogleCalendarAPIBridge.shared.isAuthenticated || self.model.calendar.icsEngine.feedURL != nil {
+                        await self.model.calendar.syncGoogleCalendarAndApiAsync()
                     }
                     if !self.model.media.isSignedIn && ytm.hasActiveWebView {
                         ytm.syncSessionFromBrowser()

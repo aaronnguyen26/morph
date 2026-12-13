@@ -362,72 +362,84 @@ public final class YTMProfileManager: ObservableObject {
         DispatchQueue.main.async { self.objectWillChange.send() }
     }
     
-    /// Resolves local avatar PNG and remote GAIA picture URL from Chrome profiles on disk for a specific email.
+    private static func chromiumBrowserBaseDirectories() -> [String] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            home + "/Library/Application Support/Google/Chrome",
+            home + "/Library/Application Support/Polar",
+            home + "/Library/Application Support/Arc/User Data",
+            home + "/Library/Application Support/BraveSoftware/Brave-Browser",
+            home + "/Library/Application Support/Microsoft Edge"
+        ]
+    }
+    
+    /// Resolves local avatar PNG and remote GAIA picture URL from Chromium browser profiles on disk for a specific email.
     public func resolveAvatarForProfile(email: String) -> (localPath: String?, url: String?) {
         guard !email.isEmpty else { return (nil, nil) }
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let chromeBase = home + "/Library/Application Support/Google/Chrome"
-        let localStatePath = chromeBase + "/Local State"
-        guard FileManager.default.fileExists(atPath: localStatePath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let profileDict = json["profile"] as? [String: Any],
-              let infoCache = profileDict["info_cache"] as? [String: Any] else {
-            return (nil, nil)
-        }
-        
-        for (folder, value) in infoCache {
-            guard let info = value as? [String: Any] else { continue }
-            let user = (info["user_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if user.lowercased() == email.lowercased() {
-                let picName = info["gaia_picture_file_name"] as? String ?? "Google Profile Picture.png"
-                let picPath = "\(chromeBase)/\(folder)/\(picName)"
-                let url = info["last_downloaded_gaia_picture_url_with_size"] as? String
-                let validPath = FileManager.default.fileExists(atPath: picPath) ? picPath : nil
-                return (validPath, url)
+        for browserBase in Self.chromiumBrowserBaseDirectories() {
+            let localStatePath = browserBase + "/Local State"
+            guard FileManager.default.fileExists(atPath: localStatePath),
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let profileDict = json["profile"] as? [String: Any],
+                  let infoCache = profileDict["info_cache"] as? [String: Any] else {
+                continue
+            }
+            
+            for (folder, value) in infoCache {
+                guard let info = value as? [String: Any] else { continue }
+                let user = (info["user_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if user.lowercased() == email.lowercased() {
+                    let picName = info["gaia_picture_file_name"] as? String ?? "Google Profile Picture.png"
+                    let picPath = "\(browserBase)/\(folder)/\(picName)"
+                    let url = info["last_downloaded_gaia_picture_url_with_size"] as? String
+                    let validPath = FileManager.default.fileExists(atPath: picPath) ? picPath : nil
+                    return (validPath, url)
+                }
             }
         }
         
         return (nil, nil)
     }
     
-    /// Scans Google Chrome's Local State configuration to detect all signed-in Google profiles
-    /// (e.g. Cabdi flathcabdi393@gmail.com, Aaron minh7898888@gmail.com) so the user can import with one click.
+    /// Scans Chromium browsers' Local State configuration (Chrome, Polar, Arc, Brave, Edge) to detect all signed-in Google profiles
+    /// so the user can import with one click.
     public func detectAvailableBrowserProfiles() -> [(name: String, email: String, profileFolder: String, avatarLocalPath: String?, avatarURL: String?)] {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let chromeBase = home + "/Library/Application Support/Google/Chrome"
-        let localStatePath = chromeBase + "/Local State"
-        guard FileManager.default.fileExists(atPath: localStatePath),
-              let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let profileDict = json["profile"] as? [String: Any],
-              let infoCache = profileDict["info_cache"] as? [String: Any] else {
-            return []
-        }
-        
         var results: [(name: String, email: String, profileFolder: String, avatarLocalPath: String?, avatarURL: String?)] = []
-        let existingEmails = Set(profiles.map { $0.email.lowercased() })
+        var seenEmails = Set(profiles.map { $0.email.lowercased() })
         
-        for (folder, value) in infoCache {
-            guard let info = value as? [String: Any] else { continue }
-            let email = (info["user_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !email.isEmpty, email.contains("@") else { continue }
-            
-            // Skip if already in Morph profiles
-            if existingEmails.contains(email.lowercased()) {
+        for browserBase in Self.chromiumBrowserBaseDirectories() {
+            let localStatePath = browserBase + "/Local State"
+            guard FileManager.default.fileExists(atPath: localStatePath),
+                  let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let profileDict = json["profile"] as? [String: Any],
+                  let infoCache = profileDict["info_cache"] as? [String: Any] else {
                 continue
             }
             
-            let name = (info["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let gaiaName = (info["gaia_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let effectiveName = !name.isEmpty ? name : (!gaiaName.isEmpty ? gaiaName : (email.components(separatedBy: "@").first ?? "Profile"))
-            
-            let picName = info["gaia_picture_file_name"] as? String ?? "Google Profile Picture.png"
-            let picPath = "\(chromeBase)/\(folder)/\(picName)"
-            let url = info["last_downloaded_gaia_picture_url_with_size"] as? String
-            let validPath = FileManager.default.fileExists(atPath: picPath) ? picPath : nil
-            
-            results.append((name: effectiveName, email: email, profileFolder: folder, avatarLocalPath: validPath, avatarURL: url))
+            for (folder, value) in infoCache {
+                guard let info = value as? [String: Any] else { continue }
+                let email = (info["user_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !email.isEmpty, email.contains("@") else { continue }
+                
+                // Skip if already in Morph profiles or already discovered
+                if seenEmails.contains(email.lowercased()) {
+                    continue
+                }
+                seenEmails.insert(email.lowercased())
+                
+                let name = (info["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let gaiaName = (info["gaia_name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let effectiveName = !name.isEmpty ? name : (!gaiaName.isEmpty ? gaiaName : (email.components(separatedBy: "@").first ?? "Profile"))
+                
+                let picName = info["gaia_picture_file_name"] as? String ?? "Google Profile Picture.png"
+                let picPath = "\(browserBase)/\(folder)/\(picName)"
+                let url = info["last_downloaded_gaia_picture_url_with_size"] as? String
+                let validPath = FileManager.default.fileExists(atPath: picPath) ? picPath : nil
+                
+                results.append((name: effectiveName, email: email, profileFolder: folder, avatarLocalPath: validPath, avatarURL: url))
+            }
         }
         
         return results.sorted { $0.name < $1.name }

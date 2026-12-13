@@ -268,52 +268,60 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     
     @discardableResult
     private func reuseExistingBrowserTabIfPossible(targetURL: URL) -> Bool {
-        // Check Google Chrome for existing Google Calendar / Accounts tabs and activate/reuse
-        let chromeScript = """
-        tell application "Google Chrome"
-            repeat with w in windows
-                set tabIndex to 1
-                repeat with t in tabs of w
-                    set theURL to (URL of t as text)
-                    if theURL contains "calendar.google.com" or theURL contains "accounts.google.com" then
-                        set URL of t to "\(targetURL.absoluteString)"
-                        set active tab index of w to tabIndex
-                        set index of w to 1
-                        activate
-                        return true
-                    end if
-                    set tabIndex to tabIndex + 1
+        // Check running Chromium browsers for existing Google Calendar / Accounts tabs and activate/reuse
+        let chromiumApps: [(bundleId: String, appName: String)] = [
+            ("com.google.Chrome", "Google Chrome"),
+            ("company.thebrowser.Browser", "Arc"),
+            ("com.brave.Browser", "Brave Browser"),
+            ("com.microsoft.edgemac", "Microsoft Edge")
+        ]
+        for browser in chromiumApps where !NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleId).isEmpty {
+            let script = """
+            tell application "\(browser.appName)"
+                repeat with w in windows
+                    set tabIndex to 1
+                    repeat with t in tabs of w
+                        set theURL to (URL of t as text)
+                        if theURL contains "calendar.google.com" or theURL contains "accounts.google.com" then
+                            set URL of t to "\(targetURL.absoluteString)"
+                            set active tab index of w to tabIndex
+                            set index of w to 1
+                            activate
+                            return true
+                        end if
+                        set tabIndex to tabIndex + 1
+                    end repeat
                 end repeat
-            end repeat
-            return false
-        end tell
-        """
-        
-        if MorphAppleScriptRunner.runBoolean(chromeScript, timeout: 2.5) {
-            return true
+                return false
+            end tell
+            """
+            if MorphAppleScriptRunner.runBoolean(script, timeout: 2.5) {
+                return true
+            }
         }
         
         // Check Safari for existing Google Calendar / Accounts tabs and activate/reuse
-        let safariScript = """
-        tell application "Safari"
-            repeat with w in windows
-                repeat with t in tabs of w
-                    set theURL to (URL of t as text)
-                    if theURL contains "calendar.google.com" or theURL contains "accounts.google.com" then
-                        set URL of t to "\(targetURL.absoluteString)"
-                        set current tab of w to t
-                        set index of w to 1
-                        activate
-                        return true
-                    end if
+        if !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty {
+            let safariScript = """
+            tell application "Safari"
+                repeat with w in windows
+                    repeat with t in tabs of w
+                        set theURL to (URL of t as text)
+                        if theURL contains "calendar.google.com" or theURL contains "accounts.google.com" then
+                            set URL of t to "\(targetURL.absoluteString)"
+                            set current tab of w to t
+                            set index of w to 1
+                            activate
+                            return true
+                        end if
+                    end repeat
                 end repeat
-            end repeat
-            return false
-        end tell
-        """
-        
-        if MorphAppleScriptRunner.runBoolean(safariScript, timeout: 2.5) {
-            return true
+                return false
+            end tell
+            """
+            if MorphAppleScriptRunner.runBoolean(safariScript, timeout: 2.5) {
+                return true
+            }
         }
         
         return false
@@ -444,65 +452,369 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         }
         
         if let eventsArray = dict["events"] as? [[String: Any]] {
-
-            var parsedList: [CalendarEvent] = []
-            let now = Date()
-            let cal = Calendar.current
-            
-            for item in eventsArray {
-                guard let title = item["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-                let id = (item["id"] as? String) ?? UUID().uuidString
-                let desc = (item["description"] as? String) ?? ""
-                let meetLink = item["meetLink"] as? String
-                let loc = item["location"] as? String
-                let attendees = (item["attendees"] as? [String]) ?? []
-                let isAllDay = (item["isAllDay"] as? Bool) ?? false
-                
-                var start = now.addingTimeInterval(3600)
-                var end = start.addingTimeInterval(1800)
-                
-                if let startMs = item["startTimeMs"] as? Double, startMs > 0 {
-                    start = Date(timeIntervalSince1970: startMs / 1000.0)
-                } else if let timeStr = item["timeText"] as? String, !timeStr.isEmpty {
-                    // Try parsing simple time like "10:30am" or "2:00 PM"
-                    let df = DateFormatter()
-                    df.dateFormat = "h:mma"
-                    df.locale = Locale(identifier: "en_US_POSIX")
-                    let cleanTime = timeStr.replacingOccurrences(of: " ", with: "").uppercased()
-                    if let parsedTime = df.date(from: cleanTime) {
-                        let comp = cal.dateComponents([.hour, .minute], from: parsedTime)
-                        if let combined = cal.date(bySettingHour: comp.hour ?? 12, minute: comp.minute ?? 0, second: 0, of: now) {
-                            start = combined
-                        }
-                    }
-                }
-                
-                if let endMs = item["endTimeMs"] as? Double, endMs > 0 {
-                    end = Date(timeIntervalSince1970: endMs / 1000.0)
-                } else {
-                    end = start.addingTimeInterval(1800)
-                }
-                
-                let event = CalendarEvent(
-                    id: id,
-                    title: title.trimmingCharacters(in: .whitespacesAndNewlines),
-                    description: desc,
-                    startTime: start,
-                    endTime: end,
-                    isAllDay: isAllDay,
-                    meetLink: meetLink,
-                    location: loc,
-                    attendees: attendees,
-                    accountEmail: self.configuredUserEmail
-                )
-                parsedList.append(event)
-            }
-            
-            self.rawEvents = parsedList
+            self.rawEvents = Self.parseEvents(from: eventsArray, accountEmail: self.configuredUserEmail)
         }
         
         self.lastSyncDate = Date()
         self.isSyncing = false
+    }
+    
+    public nonisolated static func parseEvents(from eventsArray: [[String: Any]], accountEmail: String?) -> [CalendarEvent] {
+        var parsedList: [CalendarEvent] = []
+        let now = Date()
+        let cal = Calendar.current
+        
+        for item in eventsArray {
+            guard let title = item["title"] as? String, !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let id = (item["id"] as? String) ?? UUID().uuidString
+            let desc = (item["description"] as? String) ?? ""
+            let meetLink = item["meetLink"] as? String
+            let loc = item["location"] as? String
+            let attendees = (item["attendees"] as? [String]) ?? []
+            let isAllDay = (item["isAllDay"] as? Bool) ?? false
+            
+            var start = now.addingTimeInterval(3600)
+            var end = start.addingTimeInterval(1800)
+            
+            if let startMs = item["startTimeMs"] as? Double, startMs > 0 {
+                start = Date(timeIntervalSince1970: startMs / 1000.0)
+            } else if let timeStr = item["timeText"] as? String, !timeStr.isEmpty {
+                let df = DateFormatter()
+                df.dateFormat = "h:mma"
+                df.locale = Locale(identifier: "en_US_POSIX")
+                let cleanTime = timeStr.replacingOccurrences(of: " ", with: "").uppercased()
+                if let parsedTime = df.date(from: cleanTime) {
+                    let comp = cal.dateComponents([.hour, .minute], from: parsedTime)
+                    if let combined = cal.date(bySettingHour: comp.hour ?? 12, minute: comp.minute ?? 0, second: 0, of: now) {
+                        start = combined
+                    }
+                }
+            }
+            
+            if let endMs = item["endTimeMs"] as? Double, endMs > 0 {
+                end = Date(timeIntervalSince1970: endMs / 1000.0)
+            } else {
+                end = start.addingTimeInterval(1800)
+            }
+            
+            let event = CalendarEvent(
+                id: id,
+                title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+                description: desc,
+                startTime: start,
+                endTime: end,
+                isAllDay: isAllDay,
+                meetLink: meetLink,
+                location: loc,
+                attendees: attendees,
+                accountEmail: accountEmail
+            )
+            parsedList.append(event)
+        }
+        
+        return parsedList
+    }
+    
+    // MARK: - Browser Session Sync (Chrome, Polar, Safari, Arc, Brave, Edge)
+    
+    public struct BrowserGoogleAccountInfo: Sendable, Equatable {
+        public let email: String
+        public let displayName: String?
+        public let avatarURL: String?
+        public let browserName: String
+        public let isRunning: Bool
+    }
+    
+    public struct BrowserGoogleSessionSnapshot: Sendable {
+        public let email: String?
+        public let displayName: String?
+        public let avatarURL: String?
+        public let events: [CalendarEvent]
+        public let hasSignedInSession: Bool
+        public let discoveredAccounts: [BrowserGoogleAccountInfo]
+    }
+    
+    /// Discovers signed-in Google accounts from Chromium browser profiles on disk
+    /// (Polar, Google Chrome, Arc, Brave, Microsoft Edge), prioritizing currently running browsers.
+    public nonisolated static func discoverChromiumBrowserAccounts() -> [BrowserGoogleAccountInfo] {
+        guard !MorphEnvironment.isTestingEnvironment else { return [] }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let runningBundleIDs = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleIdentifier })
+        let runningNames = Set(NSWorkspace.shared.runningApplications.compactMap { $0.localizedName })
+        
+        let browserConfigs: [(name: String, basePath: String, bundleIDs: [String])] = [
+            ("Polar", home + "/Library/Application Support/Polar", ["com.polar.Polar", "ai.polar.Polar", "com.electron.polar"]),
+            ("Google Chrome", home + "/Library/Application Support/Google/Chrome", ["com.google.Chrome"]),
+            ("Arc", home + "/Library/Application Support/Arc/User Data", ["company.thebrowser.Browser"]),
+            ("Brave Browser", home + "/Library/Application Support/BraveSoftware/Brave-Browser", ["com.brave.Browser"]),
+            ("Microsoft Edge", home + "/Library/Application Support/Microsoft Edge", ["com.microsoft.edgemac"])
+        ]
+        
+        var collected: [BrowserGoogleAccountInfo] = []
+        var seenEmails = Set<String>()
+        
+        func appendAccount(email: String?, displayName: String?, avatarURL: String?, browserName: String, isRunning: Bool) {
+            guard let raw = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !raw.isEmpty, raw.contains("@"), !seenEmails.contains(raw) else { return }
+            seenEmails.insert(raw)
+            let cleanName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanAvatar = avatarURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            collected.append(BrowserGoogleAccountInfo(
+                email: raw,
+                displayName: (cleanName?.isEmpty == false) ? cleanName : nil,
+                avatarURL: (cleanAvatar?.isEmpty == false) ? cleanAvatar : nil,
+                browserName: browserName,
+                isRunning: isRunning
+            ))
+        }
+        
+        // Sort so running browsers are inspected first
+        let sortedConfigs = browserConfigs.sorted { lhs, rhs in
+            let lhsRunning = lhs.bundleIDs.contains(where: { runningBundleIDs.contains($0) }) || runningNames.contains(lhs.name)
+            let rhsRunning = rhs.bundleIDs.contains(where: { runningBundleIDs.contains($0) }) || runningNames.contains(rhs.name)
+            return lhsRunning && !rhsRunning
+        }
+        
+        let fm = FileManager.default
+        for config in sortedConfigs {
+            guard fm.fileExists(atPath: config.basePath) else { continue }
+            let isRunning = config.bundleIDs.contains(where: { runningBundleIDs.contains($0) }) || runningNames.contains(config.name)
+            
+            // 1. Check Preferences -> account_info across Default and Profile * folders
+            if let entries = try? fm.contentsOfDirectory(atPath: config.basePath) {
+                let profileFolders = entries.filter { $0 == "Default" || $0.hasPrefix("Profile ") }.sorted()
+                for folder in profileFolders {
+                    let prefsPath = (config.basePath as NSString).appendingPathComponent("\(folder)/Preferences")
+                    if let data = try? Data(contentsOf: URL(fileURLWithPath: prefsPath)),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let accountInfo = json["account_info"] as? [[String: Any]] {
+                        for info in accountInfo {
+                            appendAccount(
+                                email: info["email"] as? String,
+                                displayName: (info["full_name"] as? String) ?? (info["given_name"] as? String),
+                                avatarURL: info["picture_url"] as? String,
+                                browserName: config.name,
+                                isRunning: isRunning
+                            )
+                        }
+                    }
+                }
+            }
+            
+            // 2. Check Local State -> profile.info_cache
+            let localStatePath = (config.basePath as NSString).appendingPathComponent("Local State")
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: localStatePath)),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let profileDict = json["profile"] as? [String: Any],
+               let infoCache = profileDict["info_cache"] as? [String: Any] {
+                for (_, value) in infoCache {
+                    guard let info = value as? [String: Any] else { continue }
+                    let email = info["user_name"] as? String
+                    let name = (info["gaia_name"] as? String) ?? (info["name"] as? String)
+                    let avatar = info["last_downloaded_gaia_picture_url_with_size"] as? String
+                    appendAccount(email: email, displayName: name, avatarURL: avatar, browserName: config.name, isRunning: isRunning)
+                }
+            }
+        }
+        
+        return collected
+    }
+    
+    /// Inspects open browser tabs (Chrome, Arc, Brave, Edge, Safari) and Chromium disk profiles (including Polar)
+    /// to detect a signed-in Google session, extract account metadata & Calendar DOM events, and update engine state.
+    @discardableResult
+    public func syncFromBrowserSession(allowDiskProfileDiscovery: Bool = true) async -> BrowserGoogleSessionSnapshot {
+        guard !Self.isTestingEnvironment else {
+            return BrowserGoogleSessionSnapshot(email: nil, displayName: nil, avatarURL: nil, events: [], hasSignedInSession: false, discoveredAccounts: [])
+        }
+        
+        let currentConfiguredEmail = self.configuredUserEmail
+        
+        let snapshot: BrowserGoogleSessionSnapshot = await Task.detached(priority: .utility) {
+            let discoveredAccounts = Self.discoverChromiumBrowserAccounts()
+            
+            let tabExtractJS = """
+            (function(){try{var h=window.location.hostname||'';var isCal=h.indexOf('calendar.google.com')!==-1;var isGoogle=isCal||h.indexOf('myaccount.google.com')!==-1||h.indexOf('mail.google.com')!==-1||h.indexOf('music.youtube.com')!==-1;if(!isGoogle)return JSON.stringify({signedIn:false});var hasLogin=!!document.querySelector('a[href*="ServiceLogin"],a[href*="accounts.google.com/signin"]');var signedIn=!hasLogin;var email=null,name=null,avatar=null;var els=document.querySelectorAll('a[href*="SignOutOptions"],[data-email],a[aria-label*="@"],div[aria-label*="@"],button#avatar-btn,img#avatar-btn');for(var i=0;i<els.length;i++){var el=els[i];var lbl=(el.getAttribute('aria-label')||el.getAttribute('data-email')||'');var em=lbl.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);if(em&&!email)email=em[0];var nm=lbl.match(/Google Account:\\s*([^(\\n]+)/i);if(nm&&nm[1]&&!name)name=nm[1].trim();var img=el.tagName==='IMG'?el:el.querySelector('img');if(img&&img.src&&!avatar)avatar=img.src;if(email&&avatar)break;}if(!email&&window.ytcfg&&typeof window.ytcfg.get==='function'){var ye=window.ytcfg.get('USER_EMAIL');if(ye&&ye.indexOf('@')!==-1)email=ye;}if(!email&&document.title){var tm=document.title.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/);if(tm)email=tm[0];}var evts=[];if(isCal&&signedIn){var nodes=document.querySelectorAll('[data-eventid],[data-event-chip],[data-eventchip],[role="button"][data-date],div[data-key],.N4D8Eb');for(var j=0;j<Math.min(nodes.length,60);j++){var n=nodes[j];var txt=(n.innerText||n.textContent||'').trim();var aria=(n.getAttribute('aria-label')||'').trim();if(!txt&&!aria)continue;var id=n.getAttribute('data-eventid')||n.getAttribute('data-key')||('evt_'+j);var title='',timeText='',desc='';if(aria&&aria.indexOf(',')!==-1){var parts=aria.split(',').map(function(s){return s.trim();});if(/\\d{1,2}(:\\d{2})?\\s*(am|pm)/i.test(parts[0])){timeText=parts[0];title=parts[1]||parts[0];}else{title=parts[0];for(var p=1;p<parts.length;p++){if(/\\d{1,2}(:\\d{2})?\\s*(am|pm)/i.test(parts[p])){timeText=parts[p];break;}}}desc=parts.slice(2).join(' • ');}if(!title&&txt){var lines=txt.split('\\n').map(function(s){return s.trim();}).filter(Boolean);title=lines[0]||'';if(lines.length>1){if(/\\d{1,2}(:\\d{2})?\\s*(am|pm)/i.test(lines[0])){timeText=lines[0];title=lines[1]||lines[0];}else if(/\\d{1,2}(:\\d{2})?\\s*(am|pm)/i.test(lines[1])){timeText=lines[1];}}}if(!title||title.length<2)continue;var meet=null;var ml=n.querySelector('a[href*="meet.google.com"]');if(ml)meet=ml.href;evts.push({id:id,title:title,timeText:timeText,description:desc,meetLink:meet});}}return JSON.stringify({signedIn:signedIn,accountEmail:email,displayName:name,avatarURL:avatar,events:evts});}catch(e){return JSON.stringify({signedIn:false});}})()
+            """
+            
+            var tabSignedIn = false
+            var tabEmail: String? = nil
+            var tabName: String? = nil
+            var tabAvatar: String? = nil
+            var tabEvents: [CalendarEvent] = []
+            
+            func extractEmailFromText(_ text: String) -> String? {
+                let pattern = "[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}"
+                guard let regex = try? NSRegularExpression(pattern: pattern),
+                      let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+                      let range = Range(match.range, in: text) else {
+                    return nil
+                }
+                return String(text[range]).lowercased()
+            }
+            
+            func parseTabPayload(_ rawJSON: String) -> Bool {
+                guard let data = rawJSON.data(using: .utf8),
+                      let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let signedIn = dict["signedIn"] as? Bool, signedIn else {
+                    return false
+                }
+                tabSignedIn = true
+                if let em = (dict["accountEmail"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !em.isEmpty, em.contains("@") {
+                    tabEmail = em
+                }
+                if let nm = (dict["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !nm.isEmpty {
+                    tabName = nm
+                }
+                if let av = (dict["avatarURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !av.isEmpty {
+                    tabAvatar = av
+                }
+                if let eventsArr = dict["events"] as? [[String: Any]], !eventsArr.isEmpty {
+                    tabEvents = Self.parseEvents(from: eventsArr, accountEmail: tabEmail ?? currentConfiguredEmail)
+                }
+                return true
+            }
+            
+            let runningBrowsers: [(bundleId: String, appName: String)] = [
+                ("com.google.Chrome", "Google Chrome"),
+                ("company.thebrowser.Browser", "Arc"),
+                ("com.brave.Browser", "Brave Browser"),
+                ("com.microsoft.edgemac", "Microsoft Edge")
+            ].filter { !NSRunningApplication.runningApplications(withBundleIdentifier: $0.bundleId).isEmpty }
+            
+            let escapedJS = tabExtractJS.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+            
+            for browser in runningBrowsers {
+                let metaScript = """
+                tell application "\(browser.appName)"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            set u to (URL of t as text)
+                            if u contains "calendar.google.com" or u contains "myaccount.google.com" or u contains "mail.google.com" or u contains "music.youtube.com" then
+                                set ttl to (title of t as text)
+                                set jsRes to ""
+                                try
+                                    set jsRes to execute t javascript "\(escapedJS)"
+                                end try
+                                return u & "|||" & ttl & "|||" & jsRes
+                            end if
+                        end repeat
+                    end repeat
+                    return ""
+                end tell
+                """
+                if let output = MorphAppleScriptRunner.run(metaScript, timeout: 2.5), !output.isEmpty {
+                    let parts = output.components(separatedBy: "|||")
+                    let tabURL = parts.count > 0 ? parts[0] : ""
+                    let tabTitle = parts.count > 1 ? parts[1] : ""
+                    let jsRes = parts.count > 2 ? parts[2] : ""
+                    
+                    if !jsRes.isEmpty, parseTabPayload(jsRes) {
+                        if tabEmail == nil {
+                            tabEmail = extractEmailFromText(tabTitle) ?? extractEmailFromText(tabURL)
+                        }
+                        break
+                    } else if tabURL.contains("calendar.google.com") || tabURL.contains("myaccount.google.com") || tabURL.contains("mail.google.com") {
+                        // Tab landed on authenticated Google surface even if JS from Apple Events is disabled
+                        if let em = extractEmailFromText(tabTitle) ?? extractEmailFromText(tabURL) {
+                            tabSignedIn = true
+                            tabEmail = em
+                            break
+                        }
+                    }
+                }
+            }
+            
+            if !tabSignedIn && !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Safari").isEmpty {
+                let safariScript = """
+                tell application "Safari"
+                    repeat with w in windows
+                        repeat with t in tabs of w
+                            set u to (URL of t as text)
+                            if u contains "calendar.google.com" or u contains "myaccount.google.com" or u contains "mail.google.com" or u contains "music.youtube.com" then
+                                set ttl to (name of t as text)
+                                set jsRes to ""
+                                try
+                                    set jsRes to do JavaScript "\(escapedJS)" in t
+                                end try
+                                return u & "|||" & ttl & "|||" & jsRes
+                            end if
+                        end repeat
+                    end repeat
+                    return ""
+                end tell
+                """
+                if let output = MorphAppleScriptRunner.run(safariScript, timeout: 2.5), !output.isEmpty {
+                    let parts = output.components(separatedBy: "|||")
+                    let tabURL = parts.count > 0 ? parts[0] : ""
+                    let tabTitle = parts.count > 1 ? parts[1] : ""
+                    let jsRes = parts.count > 2 ? parts[2] : ""
+                    
+                    if !jsRes.isEmpty, parseTabPayload(jsRes) {
+                        if tabEmail == nil {
+                            tabEmail = extractEmailFromText(tabTitle) ?? extractEmailFromText(tabURL)
+                        }
+                    } else if tabURL.contains("calendar.google.com") || tabURL.contains("myaccount.google.com") || tabURL.contains("mail.google.com") {
+                        if let em = extractEmailFromText(tabTitle) ?? extractEmailFromText(tabURL) {
+                            tabSignedIn = true
+                            tabEmail = em
+                        }
+                    }
+                }
+            }
+            
+            // Merge tab metadata with disk-discovered Chromium profiles (e.g. Polar / Chrome / Arc / Brave / Edge)
+            var resolvedEmail = tabEmail
+            var resolvedName = tabName
+            var resolvedAvatar = tabAvatar
+            
+            if let em = resolvedEmail, let matchingDisk = discoveredAccounts.first(where: { $0.email == em }) {
+                if resolvedName == nil { resolvedName = matchingDisk.displayName }
+                if resolvedAvatar == nil { resolvedAvatar = matchingDisk.avatarURL }
+            } else if resolvedEmail == nil, allowDiskProfileDiscovery {
+                // Prefer an account from a currently running browser (e.g. Polar/Chrome/Arc), else first discovered
+                let preferred = discoveredAccounts.first(where: { $0.isRunning }) ?? discoveredAccounts.first
+                if let preferred {
+                    resolvedEmail = preferred.email
+                    if resolvedName == nil { resolvedName = preferred.displayName }
+                    if resolvedAvatar == nil { resolvedAvatar = preferred.avatarURL }
+                }
+            }
+            
+            let hasSession = tabSignedIn || (allowDiskProfileDiscovery && resolvedEmail != nil)
+            return BrowserGoogleSessionSnapshot(
+                email: resolvedEmail,
+                displayName: resolvedName,
+                avatarURL: resolvedAvatar,
+                events: tabEvents,
+                hasSignedInSession: hasSession,
+                discoveredAccounts: discoveredAccounts
+            )
+        }.value
+        
+        if snapshot.hasSignedInSession {
+            if let email = snapshot.email, !email.isEmpty {
+                if self.configuredUserEmail == nil {
+                    self.configuredUserEmail = email
+                }
+            }
+            if let name = snapshot.displayName, !name.isEmpty {
+                self.accountDisplayName = name
+            }
+            if let avatar = snapshot.avatarURL, !avatar.isEmpty {
+                self.accountAvatarURL = avatar
+            }
+            if !snapshot.events.isEmpty {
+                self.rawEvents = snapshot.events
+            }
+            self.isSignedIn = true
+            self.lastSyncDate = Date()
+        }
+        
+        return snapshot
     }
     
     // MARK: - Chrome Stealth Fingerprint Script (Injected at .atDocumentStart)
