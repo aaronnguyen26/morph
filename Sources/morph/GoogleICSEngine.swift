@@ -60,19 +60,25 @@ public final class GoogleICSEngine: ObservableObject {
     
     public func parseICS(_ ics: String) -> [CalendarEvent] {
         var result: [CalendarEvent] = []
-        let lines = ics.components(separatedBy: .newlines)
+        // Unfold RFC 5545 folded lines (CRLF/LF followed by a single space or tab)
+        let unfolded = ics
+            .replacingOccurrences(of: "\r\n ", with: "")
+            .replacingOccurrences(of: "\r\n\t", with: "")
+            .replacingOccurrences(of: "\n ", with: "")
+            .replacingOccurrences(of: "\n\t", with: "")
+        let lines = unfolded.components(separatedBy: .newlines)
         
         var inEvent = false
         var currentSummary = ""
         var currentDesc = ""
         var currentStart: Date?
         var currentEnd: Date?
+        var currentIsAllDay = false
         var currentUID = ""
         var currentLoc = ""
         
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(secondsFromGMT: 0)
         
         for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -82,12 +88,13 @@ public final class GoogleICSEngine: ObservableObject {
                 currentDesc = ""
                 currentStart = nil
                 currentEnd = nil
+                currentIsAllDay = false
                 currentUID = ""
                 currentLoc = ""
             } else if line == "END:VEVENT" {
                 inEvent = false
                 if let start = currentStart {
-                    let end = currentEnd ?? start.addingTimeInterval(1800)
+                    let end = currentEnd ?? start.addingTimeInterval(currentIsAllDay ? 86400 : 1800)
                     var meetLink: String? = nil
                     if currentDesc.contains("meet.google.com") {
                         meetLink = extractMeetLink(from: currentDesc)
@@ -101,7 +108,7 @@ public final class GoogleICSEngine: ObservableObject {
                         description: currentDesc,
                         startTime: start,
                         endTime: end,
-                        isAllDay: false,
+                        isAllDay: currentIsAllDay,
                         meetLink: meetLink,
                         location: currentLoc.isEmpty ? (meetLink != nil ? "Google Meet" : nil) : currentLoc,
                         attendees: []
@@ -118,11 +125,11 @@ public final class GoogleICSEngine: ObservableObject {
                 } else if line.hasPrefix("UID:") {
                     currentUID = String(line.dropFirst(4))
                 } else if line.hasPrefix("DTSTART") {
-                    let val = line.components(separatedBy: ":").last ?? ""
-                    currentStart = parseICSDate(val, formatter: df)
+                    let parsed = parseICSDateLine(line, formatter: df)
+                    currentStart = parsed.date
+                    currentIsAllDay = parsed.isAllDay
                 } else if line.hasPrefix("DTEND") {
-                    let val = line.components(separatedBy: ":").last ?? ""
-                    currentEnd = parseICSDate(val, formatter: df)
+                    currentEnd = parseICSDateLine(line, formatter: df).date
                 }
             }
         }
@@ -131,19 +138,33 @@ public final class GoogleICSEngine: ObservableObject {
         return result
     }
     
-    private func parseICSDate(_ dateStr: String, formatter: DateFormatter) -> Date? {
-        let clean = dateStr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.count == 16 && clean.hasSuffix("Z") {
-            formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
-            return formatter.date(from: clean)
-        } else if clean.count == 15 {
-            formatter.dateFormat = "yyyyMMdd'T'HHmmss"
-            return formatter.date(from: clean)
-        } else if clean.count == 8 {
-            formatter.dateFormat = "yyyyMMdd"
-            return formatter.date(from: clean)
+    private func parseICSDateLine(_ line: String, formatter: DateFormatter) -> (date: Date?, isAllDay: Bool) {
+        let parts = line.components(separatedBy: ":")
+        let meta = parts.first ?? ""
+        let val = (parts.last ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        
+        var tz = TimeZone.current
+        for param in meta.components(separatedBy: ";") where param.hasPrefix("TZID=") {
+            let tzName = String(param.dropFirst(5)).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if let resolved = TimeZone(identifier: tzName) {
+                tz = resolved
+            }
         }
-        return nil
+        
+        if val.count == 16 && val.hasSuffix("Z") {
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyyMMdd'T'HHmmss'Z'"
+            return (formatter.date(from: val), false)
+        } else if val.count == 15 {
+            formatter.timeZone = tz
+            formatter.dateFormat = "yyyyMMdd'T'HHmmss"
+            return (formatter.date(from: val), false)
+        } else if val.count == 8 {
+            formatter.timeZone = TimeZone.current
+            formatter.dateFormat = "yyyyMMdd"
+            return (formatter.date(from: val), true)
+        }
+        return (nil, false)
     }
     
     private func extractMeetLink(from text: String) -> String? {

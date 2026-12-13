@@ -13,11 +13,26 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     @Published public var lastSyncDate: Date?
     @Published public var rawEvents: [CalendarEvent] = []
     @Published public var configuredUserEmail: String?
+    @Published public var accountDisplayName: String?
+    @Published public var accountAvatarURL: String?
     @Published public var isCalendarWindowVisible: Bool = false
     @Published public var currentURLString: String = "https://calendar.google.com/calendar/r"
     
-    public private(set) var webView: WKWebView!
-    public private(set) var authWebView: WKWebView!
+    private var _webView: WKWebView?
+    private var _authWebView: WKWebView?
+    public var loadedWebView: WKWebView? { _webView }
+    public var webView: WKWebView {
+        if let existing = _webView { return existing }
+        let created = createMainWebView()
+        _webView = created
+        return created
+    }
+    public var authWebView: WKWebView {
+        if let existing = _authWebView { return existing }
+        let created = createAuthWebView()
+        _authWebView = created
+        return created
+    }
     private var calendarWindow: NSWindow?
     private var windowDelegate: CalendarWindowDelegate?
     private var syncTimer: AnyCancellable?
@@ -28,11 +43,10 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     
     public override init() {
         super.init()
-        setupWebView()
         setupPeriodicSync()
     }
     
-    private func setupWebView() {
+    private func createMainWebView() -> WKWebView {
         let contentController = WKUserContentController()
         contentController.add(self, name: kHandlerName)
         
@@ -60,15 +74,14 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         preferences.javaScriptCanOpenWindowsAutomatically = true
         config.preferences = preferences
         
-        self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 720), configuration: config)
-        self.webView.customUserAgent = kCustomUserAgent
-        self.webView.navigationDelegate = self
-        self.webView.uiDelegate = self
-        
-        setupAuthWebView()
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 720), configuration: config)
+        wv.customUserAgent = kCustomUserAgent
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        return wv
     }
     
-    private func setupAuthWebView() {
+    private func createAuthWebView() -> WKWebView {
         let authController = WKUserContentController()
         let stealthScript = WKUserScript(
             source: chromeStealthJavaScript,
@@ -84,10 +97,11 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         prefs.javaScriptCanOpenWindowsAutomatically = true
         authConfig.preferences = prefs
         
-        self.authWebView = WKWebView(frame: NSRect(x: 0, y: 0, width: 460, height: 480), configuration: authConfig)
-        self.authWebView.customUserAgent = kCustomUserAgent
-        self.authWebView.navigationDelegate = self
-        self.authWebView.uiDelegate = self
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 460, height: 480), configuration: authConfig)
+        wv.customUserAgent = kCustomUserAgent
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        return wv
     }
     
     public func resetAndLoadAuthURL(_ url: URL) {
@@ -106,7 +120,7 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self = self else { return }
-                guard self.isSignedIn || self.isCalendarWindowVisible else { return }
+                guard self._webView != nil, (self.isSignedIn || self.isCalendarWindowVisible) else { return }
                 self.refresh()
             }
     }
@@ -141,10 +155,13 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     }
     
     public func refresh() {
+        guard _webView != nil || isSignedIn || configuredUserEmail != nil || isCalendarWindowVisible else {
+            return
+        }
         isSyncing = true
         
         // First try triggering extraction directly if already on calendar page
-        if let current = webView.url?.absoluteString, current.contains("calendar.google.com") {
+        if let current = _webView?.url?.absoluteString, current.contains("calendar.google.com") {
             webView.evaluateJavaScript("if (typeof window.morphExtractCalendar === 'function') { window.morphExtractCalendar(); }") { [weak self] _, _ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
                     self?.isSyncing = false
@@ -169,9 +186,12 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         }
     }
     
-    public func loadGoogleSignIn() {
+    public func loadGoogleSignIn(hintEmail: String? = nil) {
+        let effectiveEmail = (hintEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? hintEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : configuredUserEmail
         var signInURL = "https://accounts.google.com/ServiceLogin?service=cl&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
-        if let email = configuredUserEmail, !email.isEmpty {
+        if let email = effectiveEmail, !email.isEmpty {
             let escaped = email.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? email
             signInURL = "https://accounts.google.com/AccountChooser?Email=\(escaped)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
         }
@@ -432,15 +452,22 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     }
     
     public func parseIncomingPayload(_ dict: [String: Any]) {
+        let isOnCalendarHost = Self.isTestingEnvironment || (_webView?.url?.host?.contains("calendar.google.com") == true)
         if let signedIn = dict["isSignedIn"] as? Bool {
-            self.isSignedIn = signedIn
+            self.isSignedIn = isOnCalendarHost && signedIn
         }
         
         if let emailFromPage = dict["accountEmail"] as? String, !emailFromPage.isEmpty {
             // Verify and track matched account email
-            if self.configuredUserEmail == nil {
+            if self.configuredUserEmail == nil || isOnCalendarHost {
                 self.configuredUserEmail = emailFromPage
             }
+        }
+        if let nameFromPage = dict["displayName"] as? String, !nameFromPage.isEmpty {
+            self.accountDisplayName = nameFromPage
+        }
+        if let avatarFromPage = dict["avatarURL"] as? String, !avatarFromPage.isEmpty {
+            self.accountAvatarURL = avatarFromPage
         }
         
         if let eventsArray = dict["events"] as? [[String: Any]] {
@@ -636,15 +663,22 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
             window.morphExtractCalendar = function() {
                 try {
                     var events = [];
-                    var signedIn = !document.querySelector('a[href*="ServiceLogin"], a[href*="accounts.google.com/signin"]');
+                    var isOnCalendar = window.location.hostname === 'calendar.google.com';
+                    var signedIn = isOnCalendar && !document.querySelector('a[href*="ServiceLogin"], a[href*="accounts.google.com/signin"]');
                     
-                    // Detect active Google Account email from DOM
+                    // Detect active Google Account email, display name, and avatar from DOM
                     var accountEmail = null;
+                    var displayName = null;
+                    var avatarURL = null;
                     var accountEl = document.querySelector('a[href*="SignOutOptions"], [data-email], a[aria-label*="@"], div[aria-label*="@"]');
                     if (accountEl) {
                         var label = accountEl.getAttribute('aria-label') || accountEl.getAttribute('data-email') || '';
                         var emailMatch = label.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\\\.[a-zA-Z]{2,}/);
                         if (emailMatch) accountEmail = emailMatch[0];
+                        var nameMatch = label.match(/Google Account:\\s*([^(\\n]+)/i);
+                        if (nameMatch && nameMatch[1]) displayName = nameMatch[1].trim();
+                        var imgEl = accountEl.querySelector('img');
+                        if (imgEl && imgEl.src) avatarURL = imgEl.src;
                     }
                     
                     // 1. Check for modern Google Calendar event elements
@@ -736,6 +770,8 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
                     window.webkit.messageHandlers.\(kHandlerName).postMessage({
                         isSignedIn: signedIn,
                         accountEmail: accountEmail,
+                        displayName: displayName,
+                        avatarURL: avatarURL,
                         events: events
                     });
                 } catch(e) {}
@@ -782,26 +818,26 @@ public struct CalendarWindowToolbarView: View {
                 }) {
                     Image(systemName: "chevron.left")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(engine.webView?.canGoBack == true ? .white : Color.white.opacity(0.3))
+                        .foregroundColor(engine.loadedWebView?.canGoBack == true ? .white : Color.white.opacity(0.3))
                         .frame(width: 26, height: 26)
                         .background(Color.white.opacity(0.08))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(engine.webView?.canGoBack != true)
+                .disabled(engine.loadedWebView?.canGoBack != true)
                 
                 Button(action: {
                     engine.goForward()
                 }) {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(engine.webView?.canGoForward == true ? .white : Color.white.opacity(0.3))
+                        .foregroundColor(engine.loadedWebView?.canGoForward == true ? .white : Color.white.opacity(0.3))
                         .frame(width: 26, height: 26)
                         .background(Color.white.opacity(0.08))
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .disabled(engine.webView?.canGoForward != true)
+                .disabled(engine.loadedWebView?.canGoForward != true)
                 
                 Button(action: {
                     engine.refresh()

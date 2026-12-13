@@ -20,7 +20,7 @@ public struct GmailSendResult: Sendable, Equatable {
 public final class GmailEngine: ObservableObject, @unchecked Sendable {
     public static let shared = GmailEngine()
     
-    private let clientInfoPath = ("~/.config/google-mcp/oauth_client.json" as NSString).expandingTildeInPath
+    private let morphTokensDir = ("~/.config/morph/calendar_tokens" as NSString).expandingTildeInPath
     private let mcpAuthDir = ("~/.mcp-auth/mcp-remote-v1" as NSString).expandingTildeInPath
     private let fallbackTokenPath = ("~/.mcp-auth/mcp-remote-v1/74bf805ce97f3633174f8c8a5f5fa03b_tokens.json" as NSString).expandingTildeInPath
     
@@ -37,10 +37,10 @@ public final class GmailEngine: ObservableObject, @unchecked Sendable {
     /// Finds the token file that contains gmail scope
     public func resolveGmailTokenPath() -> String? {
         let fm = FileManager.default
-        if fm.fileExists(atPath: mcpAuthDir) {
-            if let files = try? fm.contentsOfDirectory(atPath: mcpAuthDir) {
+        for dir in [morphTokensDir, mcpAuthDir] where fm.fileExists(atPath: dir) {
+            if let files = try? fm.contentsOfDirectory(atPath: dir) {
                 for file in files where file.hasSuffix(".json") {
-                    let fullPath = (mcpAuthDir as NSString).appendingPathComponent(file)
+                    let fullPath = (dir as NSString).appendingPathComponent(file)
                     if let data = try? Data(contentsOf: URL(fileURLWithPath: fullPath)),
                        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                        let scope = json["scope"] as? String,
@@ -61,10 +61,7 @@ public final class GmailEngine: ObservableObject, @unchecked Sendable {
         }
         
         guard let tokenPath = resolveGmailTokenPath(),
-              let clientData = try? Data(contentsOf: URL(fileURLWithPath: clientInfoPath)),
-              let clientJson = try? JSONSerialization.jsonObject(with: clientData) as? [String: Any],
-              let clientId = clientJson["client_id"] as? String,
-              let clientSecret = clientJson["client_secret"] as? String,
+              let (clientId, clientSecret) = MorphSecrets.googleOAuthClientCredentials(),
               let tokensData = try? Data(contentsOf: URL(fileURLWithPath: tokenPath)),
               let tokensJson = try? JSONSerialization.jsonObject(with: tokensData) as? [String: Any],
               let refreshToken = tokensJson["refresh_token"] as? String else {

@@ -288,6 +288,9 @@ public final class YTMProfileManager: ObservableObject {
         self.profiles = [profile]
         self.activeProfileId = profile.id
         saveProfiles()
+        if trimmedEmail.contains("@") && !MorphEnvironment.isTestingEnvironment {
+            SupabaseService.shared.syncFromGoogleAccount(email: trimmedEmail, displayName: effectiveName)
+        }
         DispatchQueue.main.async { self.objectWillChange.send() }
     }
     

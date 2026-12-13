@@ -38,9 +38,13 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
     // Map event ID -> Account Email
     private var eventAccountMap: [String: String] = [:]
     
-    private let clientInfoPath = ("~/.config/google-mcp/oauth_client.json" as NSString).expandingTildeInPath
     private let tokensPath = ("~/.mcp-auth/mcp-remote-v1/f257e7d5e7cfcb809c421abe8c7962ae_tokens.json" as NSString).expandingTildeInPath
     private let calendarTokensDir = ("~/.config/morph/calendar_tokens" as NSString).expandingTildeInPath
+    
+    /// True when optional Google OAuth2 client credentials are configured via env, secrets.plist, or oauth_client.json.
+    public var hasOAuthClientConfig: Bool {
+        MorphSecrets.googleOAuthClientCredentials() != nil
+    }
     
     private var accessToken: String?
     private var tokenExpiry: Date?
@@ -181,10 +185,7 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
             }
         }
         
-        guard let clientData = try? Data(contentsOf: URL(fileURLWithPath: clientInfoPath)),
-              let clientJson = try? JSONSerialization.jsonObject(with: clientData) as? [String: Any],
-              let clientId = clientJson["client_id"] as? String,
-              let clientSecret = clientJson["client_secret"] as? String else {
+        guard let (clientId, clientSecret) = MorphSecrets.googleOAuthClientCredentials() else {
             return nil
         }
         
@@ -361,10 +362,7 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
             return token
         }
         
-        guard let clientData = try? Data(contentsOf: URL(fileURLWithPath: clientInfoPath)),
-              let clientJson = try? JSONSerialization.jsonObject(with: clientData) as? [String: Any],
-              let clientId = clientJson["client_id"] as? String,
-              let clientSecret = clientJson["client_secret"] as? String else {
+        guard let (clientId, clientSecret) = MorphSecrets.googleOAuthClientCredentials() else {
             return nil
         }
         
@@ -956,10 +954,7 @@ public final class GoogleCalendarAPIBridge: ObservableObject {
         onAuthURLReady: (@MainActor @Sendable (URL) -> Void)? = nil
     ) async -> CalendarAccount? {
         guard !Self.isTestingEnvironment else { return nil }
-        guard let clientData = try? Data(contentsOf: URL(fileURLWithPath: clientInfoPath)),
-              let clientJson = try? JSONSerialization.jsonObject(with: clientData) as? [String: Any],
-              let clientId = clientJson["client_id"] as? String,
-              let clientSecret = clientJson["client_secret"] as? String else {
+        guard let (clientId, clientSecret) = MorphSecrets.googleOAuthClientCredentials() else {
             return nil
         }
         
