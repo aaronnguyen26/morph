@@ -98,9 +98,13 @@ public struct ApplicationFormTrackerView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             let email = formTracker.recipientEmail
-            if email.isEmpty || email.contains("example.com") || email.contains("minh7898888") {
-                emailInput = ApplicationFormModel.defaultRecipientEmail
-                formTracker.setRecipientEmail(ApplicationFormModel.defaultRecipientEmail)
+            if email.contains("example.com") || email.contains("minh7898888") {
+                let signedInEmail = model.supabase.currentUser.email
+                emailInput = signedInEmail
+                formTracker.setRecipientEmail(signedInEmail)
+            } else if email.isEmpty && model.supabase.currentUser.isAuthenticated {
+                emailInput = model.supabase.currentUser.email
+                formTracker.setRecipientEmail(model.supabase.currentUser.email)
             } else {
                 emailInput = email
             }

@@ -49,8 +49,8 @@ public struct GlassProfileView: View {
                 firstName: cleanFirst,
                 lastName: cleanLast,
                 email: cleanEmail,
-                targetRole: cleanRole.isEmpty ? "Morph Explorer" : cleanRole,
-                currentStatus: cleanStatus.isEmpty ? "Ready" : cleanStatus
+                targetRole: cleanRole,
+                currentStatus: cleanStatus
             )
             
             if !cleanEmail.isEmpty && cleanEmail.contains("@") {
@@ -82,6 +82,12 @@ public struct GlassProfileView: View {
                     // MARK: - Section 1: User Profile & Connected Services Bento
                     if isEditing {
                         editProfileCard
+                            .transition(.asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.98)),
+                                removal: .opacity.combined(with: .scale(scale: 0.98))
+                            ))
+                    } else if !currentUser.isAuthenticated {
+                        signInOnboardingCard
                             .transition(.asymmetric(
                                 insertion: .opacity.combined(with: .scale(scale: 0.98)),
                                 removal: .opacity.combined(with: .scale(scale: 0.98))
@@ -145,7 +151,7 @@ public struct GlassProfileView: View {
                     }
                     .buttonStyle(.plain)
                 }
-            } else {
+            } else if currentUser.isAuthenticated {
                 Button(action: {
                     MorphHaptics.levelChange()
                     startEditing()
@@ -172,6 +178,67 @@ public struct GlassProfileView: View {
         .frame(height: 28)
     }
     
+    // MARK: - Unauthenticated Onboarding Card
+    private var signInOnboardingCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(Color.white.opacity(0.09))
+                        .frame(width: 40, height: 40)
+                        .overlay(Circle().stroke(Color.white.opacity(0.18), lineWidth: 0.6))
+                    
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.9))
+                }
+                
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Sign in to get started")
+                        .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    
+                    Text("Sign in with Google in your browser to sync Calendar, Music, and Profile.")
+                        .font(.system(size: 10.5, weight: .regular, design: .rounded))
+                        .foregroundColor(Color.white.opacity(0.62))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                
+                Spacer(minLength: 4)
+            }
+            
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.openGoogleSignInInBrowser()
+            }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text("Sign In with Google")
+                        .font(.system(size: 11.5, weight: .semibold, design: .rounded))
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 9.5, weight: .bold))
+                }
+                .foregroundColor(.black)
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(
+                    Capsule()
+                        .fill(Color.white)
+                )
+            }
+            .buttonStyle(.plain)
+            .help("Open Google Sign-In in your default browser")
+        }
+        .padding(11)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color.white.opacity(0.04))
+                .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Color.white.opacity(0.08), lineWidth: 0.6))
+        )
+    }
+
     // MARK: - View Mode Profile Bento Card
     private var viewProfileCard: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -191,35 +258,43 @@ public struct GlassProfileView: View {
                             .aspectRatio(contentMode: .fill)
                             .frame(width: 42, height: 42)
                             .clipShape(Circle())
-                    } else {
+                    } else if !currentUser.displayInitials.isEmpty {
                         Text(currentUser.displayInitials)
                             .font(.system(size: 15, weight: .semibold, design: .rounded))
                             .foregroundColor(.white)
+                    } else {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
                     }
                 }
                 
                 // Name, Email & Role
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(currentUser.displayName)
+                    Text(currentUser.displayName.isEmpty ? currentUser.email : currentUser.displayName)
                         .font(.system(size: 14, weight: .semibold, design: .rounded))
                         .foregroundColor(.white)
                         .lineLimit(1)
                     
-                    Text(currentUser.email.isEmpty ? "Local Explorer" : currentUser.email)
-                        .font(.system(size: 11, weight: .regular, design: .rounded))
-                        .foregroundColor(Color.white.opacity(0.58))
-                        .lineLimit(1)
+                    if !currentUser.email.isEmpty {
+                        Text(currentUser.email)
+                            .font(.system(size: 11, weight: .regular, design: .rounded))
+                            .foregroundColor(Color.white.opacity(0.58))
+                            .lineLimit(1)
+                    }
                 }
                 
                 Spacer(minLength: 4)
 
-                Text(currentUser.targetRole.isEmpty ? "Explorer" : currentUser.targetRole)
-                    .font(.system(size: 9.5, weight: .semibold, design: .rounded))
-                    .foregroundColor(.white.opacity(0.82))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(Color.white.opacity(0.08))
-                    .clipShape(Capsule())
+                if !currentUser.targetRole.isEmpty {
+                    Text(currentUser.targetRole)
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .foregroundColor(.white.opacity(0.82))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(Capsule())
+                }
             }
         }
         .padding(11)

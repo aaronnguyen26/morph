@@ -18,6 +18,7 @@ public struct UserProfile: Codable, Equatable, Sendable {
         if let base64 = avatarImageBase64, let data = Data(base64Encoded: base64) {
             return NSImage(data: data)
         }
+        guard isAuthenticated else { return nil }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
         let chromeBase = home + "/Library/Application Support/Google/Chrome"
         let defaultPic = "\(chromeBase)/Default/Google Profile Picture.png"
@@ -35,7 +36,7 @@ public struct UserProfile: Codable, Equatable, Sendable {
         if !email.isEmpty {
             return email.components(separatedBy: "@").first ?? email
         }
-        return "Morph Explorer"
+        return ""
     }
     
     public var displayInitials: String {
@@ -46,7 +47,7 @@ public struct UserProfile: Codable, Equatable, Sendable {
         if !initials.isEmpty {
             return initials.uppercased()
         }
-        return "ME"
+        return ""
     }
     
     public var isAuthenticated: Bool {
@@ -55,29 +56,19 @@ public struct UserProfile: Codable, Equatable, Sendable {
     }
     
     public static var guest: UserProfile {
-        UserProfile(
-            id: "guest_user",
-            firstName: "Guest",
-            lastName: "User",
-            email: "",
-            targetRole: "Explorer",
-            streakDays: 0,
-            totalFocusMinutes: 0,
-            currentStatus: "Signed Out",
-            avatarInitials: "GU"
-        )
+        UserProfile()
     }
 
     
     public init(
-        id: String = "local_user",
+        id: String = "",
         firstName: String = "",
         lastName: String = "",
         email: String = "",
-        targetRole: String = "Morph Explorer",
+        targetRole: String = "",
         streakDays: Int = 0,
         totalFocusMinutes: Int = 0,
-        currentStatus: String = "Ready",
+        currentStatus: String = "",
         avatarInitials: String = "",
         avatarImageBase64: String? = nil,
         avatarURL: String? = nil

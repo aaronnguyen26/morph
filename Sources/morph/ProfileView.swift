@@ -113,20 +113,24 @@ public struct ProfileView: View {
                             .aspectRatio(contentMode: .fill)
                             .frame(width: 42, height: 42)
                             .clipShape(Circle())
-                    } else {
+                    } else if !supabase.currentUser.displayInitials.isEmpty {
                         Text(supabase.currentUser.displayInitials)
                             .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .foregroundColor(model.theme.textPrimary)
+                    } else {
+                        Image(systemName: "person.fill")
+                            .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(model.theme.textPrimary)
                     }
                 }
                 
                 // Name & Role
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(supabase.currentUser.displayName)
+                    Text(supabase.currentUser.displayName.isEmpty ? supabase.currentUser.email : supabase.currentUser.displayName)
                         .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundColor(model.theme.textPrimary)
                     
-                    Text("\(supabase.currentUser.targetRole) — \(supabase.currentUser.email)")
+                    Text(supabase.currentUser.targetRole.isEmpty ? supabase.currentUser.email : "\(supabase.currentUser.targetRole) — \(supabase.currentUser.email)")
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(model.theme.textSecondary)
                         .lineLimit(1)
@@ -606,151 +610,67 @@ public struct ProfileView: View {
     
     // MARK: - Sign In Mode (Unauthenticated State)
     private var signInView: some View {
-        VStack(spacing: 9) {
-            // Header Row
-            HStack(spacing: 10) {
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
                 ZStack {
                     Circle()
                         .fill(model.theme.cardBackgroundElevated)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 42, height: 42)
                         .overlay(
                             Circle()
                                 .stroke(model.theme.activeBorder, lineWidth: 1)
                         )
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 15, weight: .semibold))
+                    Image(systemName: "person.crop.circle.badge.plus")
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundColor(model.theme.textPrimary)
                 }
                 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Sign In to Morph")
-                        .font(.system(size: 14, weight: .bold, design: .rounded))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Sign in to get started")
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
                         .foregroundColor(model.theme.textPrimary)
                     
-                    Text("Enter your username and password to access your profile & calendar")
-                        .font(.system(size: 9.5, weight: .medium))
+                    Text("Sign in with your Google account in your main browser to sync Calendar, Music, and Profile.")
+                        .font(.system(size: 10.5, weight: .medium))
                         .foregroundColor(model.theme.textSecondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 
-                Spacer()
-                
-                // Sign In Action Button
-                Button(action: {
-                    executeSignIn()
-                }) {
-                    HStack(spacing: 4) {
-                        if isSigningIn {
-                            ProgressView()
-                                .scaleEffect(0.6)
-                                .frame(width: 12, height: 12)
-                        } else {
-                            Image(systemName: "arrow.right.circle.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                        }
-                        Text("Sign In")
-                            .font(.system(size: 11, weight: .bold))
-                    }
-                    .foregroundColor(model.theme.activePillText)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(model.theme.activePillBackground)
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-                .disabled(isSigningIn || signInUsername.trimmingCharacters(in: .whitespaces).isEmpty || signInPassword.trimmingCharacters(in: .whitespaces).isEmpty)
-                .help("Sign in with your username and password")
+                Spacer(minLength: 4)
             }
             
-            // Error Message (if any)
-            if let error = signInErrorMessage {
-                HStack(spacing: 5) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .font(.system(size: 9))
-                    Text(error)
-                        .font(.system(size: 9.5, weight: .medium))
-                    Spacer()
+            Button(action: {
+                MorphHaptics.levelChange()
+                model.openGoogleSignInInBrowser()
+            }) {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("Sign In with Google")
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                    Image(systemName: "arrow.up.right")
+                        .font(.system(size: 10, weight: .bold))
                 }
-                .foregroundColor(model.theme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 3)
-                .background(model.theme.cardBackgroundElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .stroke(model.theme.activeBorder, lineWidth: 0.5)
-                )
+                .foregroundColor(model.theme.activePillText)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(model.theme.activePillBackground)
+                .clipShape(Capsule())
             }
-            
-            // Credentials Form: Username & Password
-            VStack(spacing: 6) {
-                // Username Field
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("USERNAME OR EMAIL")
-                            .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
-                            .foregroundColor(model.theme.textTertiary)
-                        Spacer()
-                        Text("Auto-configures Google Calendar SSO")
-                            .font(.system(size: 7, weight: .medium))
-                            .foregroundColor(model.theme.textSecondary)
-                    }
-                    HStack(spacing: 6) {
-                        Image(systemName: "person.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(model.theme.textTertiary)
-                        TextField("Username or email (e.g. aaron / user@gmail.com)", text: $signInUsername)
-                            .font(.system(size: 11, weight: .medium, design: .monospaced))
-                            .textFieldStyle(.plain)
-                            .foregroundColor(model.theme.textPrimary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(model.theme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(model.theme.hairlineBorder, lineWidth: 0.5)
-                    )
-                    .onSubmit {
-                        executeSignIn()
-                    }
-                }
-                
-                // Password Field
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack {
-                        Text("PASSWORD")
-                            .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
-                            .foregroundColor(model.theme.textTertiary)
-                        Spacer()
-                        Text("Secure Account Access")
-                            .font(.system(size: 7, weight: .medium))
-                            .foregroundColor(model.theme.textTertiary)
-                    }
-                    HStack(spacing: 6) {
-                        Image(systemName: "key.fill")
-                            .font(.system(size: 9))
-                            .foregroundColor(model.theme.textTertiary)
-                        SecureField("••••••••••••", text: $signInPassword)
-                            .font(.system(size: 11, weight: .medium))
-                            .textFieldStyle(.plain)
-                            .foregroundColor(model.theme.textPrimary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(model.theme.cardBackground)
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .stroke(model.theme.hairlineBorder, lineWidth: 0.5)
-                    )
-                    .onSubmit {
-                        executeSignIn()
-                    }
-                }
-            }
+            .buttonStyle(.plain)
+            .help("Open Google Sign-In in your default browser")
         }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(model.theme.liquidGlassCard)
+                .background(.ultraThinMaterial)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(model.theme.liquidGlassSpecularBorder, lineWidth: 0.8)
+        )
     }
     
     private func executeSignIn() {

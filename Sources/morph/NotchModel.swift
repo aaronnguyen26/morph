@@ -1095,7 +1095,7 @@ public final class NotchModel: ObservableObject {
         if !trimmedScratch.isEmpty {
             glassNotes = [GlassNote(title: "Scratchpad", body: trimmedScratch)]
         } else {
-            glassNotes = [GlassNote(title: "Quick Note", body: "Write your thoughts, ideas, or to-dos here. Changes save automatically.")]
+            glassNotes = []
         }
         
         glassSelectedDayIndex = glassTodayDayIndex
@@ -1142,6 +1142,17 @@ public final class NotchModel: ObservableObject {
         }
     }
     
+    /// Opens Google Sign-In in the user's default web browser.
+    public func openGoogleSignInInBrowser() {
+        guard !isTesting else { return }
+        if calendar.apiBridge.hasOAuthClientConfig {
+            calendar.openInlineSignIn()
+            return
+        }
+        guard let url = URL(string: "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr") else { return }
+        NSWorkspace.shared.open(url)
+    }
+
     public func signOutProfile() {
         UserDefaults.standard.set(false, forKey: "com.morph.has_completed_profile_onboarding")
         supabase.signOut()
@@ -2406,8 +2417,14 @@ public final class NotchModel: ObservableObject {
     
     public func presentIntermediaryCalendar(action: CalendarAction) {
         let briefing = self.calendar.fetchTodayBriefing()
-        let headline = "Monday 2"
-        let subtitle = briefing.detail.isEmpty ? "November 2026 • Sample events • Next up: Team Sync" : "November 2026 • \(briefing.detail)"
+        let now = Date()
+        let headlineFormatter = DateFormatter()
+        headlineFormatter.dateFormat = "EEEE d"
+        let monthFormatter = DateFormatter()
+        monthFormatter.dateFormat = "MMMM yyyy"
+        let headline = headlineFormatter.string(from: now)
+        let monthYear = monthFormatter.string(from: now)
+        let subtitle = briefing.detail.isEmpty ? "\(monthYear) • No events scheduled" : "\(monthYear) • \(briefing.detail)"
         self.activeIntermediaryStage = .calendar(headline: headline, subtitle: subtitle, meetLink: briefing.meetLink)
         self.isSpotlightBarActive = false
         self.spotlightQuery = ""

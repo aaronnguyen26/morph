@@ -386,10 +386,10 @@ public final class SupabaseService: ObservableObject {
                     self.connectionState = .connected
                 }
             } else {
-                self.connectionState = .offline
+                self.connectionState = isConfigured ? .offline : .local
             }
         } catch {
-            self.connectionState = .offline
+            self.connectionState = isConfigured ? .offline : .local
         }
         
         isSyncing = false
@@ -479,7 +479,7 @@ public final class SupabaseService: ObservableObject {
         // Create immutable telemetry record
         let record = FocusSessionRecord(
             userId: currentUser.id,
-            userEmail: currentUser.email.isEmpty ? "local_user@morph.app" : currentUser.email,
+            userEmail: currentUser.email,
             durationMinutes: minutes,
             mode: mode,
             taskLabel: label,
@@ -1152,7 +1152,7 @@ public final class SupabaseService: ObservableObject {
         self.focusSessions = []
         UserDefaults.standard.removeObject(forKey: userDefaultsKey)
         UserDefaults.standard.removeObject(forKey: sessionsCacheKey)
-        self.connectionState = .offline
+        self.connectionState = isConfigured ? .offline : .local
         self.lastSyncTime = nil
     }
     
@@ -1237,7 +1237,7 @@ public final class SupabaseService: ObservableObject {
             // First-time user profile
             let fName = firstName ?? (cleanUser.contains("@") ? cleanUser.components(separatedBy: "@").first?.capitalized : cleanUser.capitalized) ?? "User"
             let lName = lastName ?? ""
-            let rTitle = role ?? "Productive Pro"
+            let rTitle = role ?? ""
             
             var initials = ""
             if let fChar = fName.first { initials.append(fChar.uppercased()) }
@@ -1254,7 +1254,7 @@ public final class SupabaseService: ObservableObject {
                 targetRole: rTitle,
                 streakDays: 1,
                 totalFocusMinutes: 0,
-                currentStatus: "Ready",
+                currentStatus: "",
                 avatarInitials: initials,
                 avatarImageBase64: avatarImageBase64
             )

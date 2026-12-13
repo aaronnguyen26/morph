@@ -1029,9 +1029,19 @@ public final class MorphLocalIntelligenceEngine {
     
     private func answerProfileQuestion(model: NotchModel) -> MorphIntelligenceResult {
         let user = model.supabase.currentUser
-        let name = user.displayName
-        let email = user.email.isEmpty ? "Local Explorer (No cloud sync)" : user.email
-        let role = user.targetRole.isEmpty ? "Morph Explorer" : user.targetRole
+        guard user.isAuthenticated else {
+            return MorphIntelligenceResult(intentType: .specific(
+                answer: "You are not signed in yet. Open Profile to sign in with Google.",
+                domain: "Profile",
+                icon: "person.crop.circle.badge.plus",
+                tintColorHex: model.featureTintColorHex(.timer),
+                actionTitle: "Sign In",
+                targetState: .profile
+            ))
+        }
+        let name = user.displayName.isEmpty ? user.email : user.displayName
+        let email = user.email
+        let role = user.targetRole.isEmpty ? "None" : user.targetRole
         let status = user.currentStatus.isEmpty ? "Active" : user.currentStatus
         
         let answer = "You are signed in as \(name) (\(email)). Role: \(role), Status: \(status)."

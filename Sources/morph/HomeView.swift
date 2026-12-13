@@ -14,6 +14,22 @@ public struct HomeView: View {
         self.model = model
     }
     
+    // Personalized greeting without empty commas or placeholder names
+    private var personalizedGreetingText: String {
+        guard model.supabase.currentUser.isAuthenticated else {
+            return greetingText
+        }
+        let firstName = model.supabase.currentUser.firstName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !firstName.isEmpty {
+            return "\(greetingText), \(firstName)"
+        }
+        let displayName = model.supabase.currentUser.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !displayName.isEmpty {
+            return "\(greetingText), \(displayName)"
+        }
+        return greetingText
+    }
+    
     // Greeting based on current hour
     private var greetingText: String {
         let hour = Calendar.current.component(.hour, from: Date())
@@ -177,7 +193,7 @@ public struct HomeView: View {
                 MorphHaptics.levelChange()
                 model.openFeature(.profile)
             }) {
-                Text("\(greetingText), \(model.supabase.currentUser.firstName)")
+                Text(personalizedGreetingText)
                     .font(.system(size: 17, weight: .bold, design: .rounded))
                     .foregroundColor(model.theme.textPrimary)
                     .opacity(isHoveringGreeting ? 0.85 : 1.0)
@@ -191,20 +207,47 @@ public struct HomeView: View {
             }
             .help("Open Profile (⌘5)")
             
-            // Dynamic Context Status Capsule (Apple Frosted Glass)
-            HStack(spacing: 4) {
-                Text(contextualSubtitle)
-                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(model.theme.textSecondary)
-                    .lineLimit(1)
+            // Dynamic Context Status Capsule or Sign-In Prompt
+            if !model.supabase.currentUser.isAuthenticated {
+                Button(action: {
+                    MorphHaptics.levelChange()
+                    model.openGoogleSignInInBrowser()
+                }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "person.crop.circle.badge.plus")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("Sign in to get started")
+                            .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                            .lineLimit(1)
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 7.5, weight: .bold))
+                    }
+                    .foregroundColor(model.theme.textPrimary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.10))
+                    .clipShape(Capsule())
+                    .overlay(
+                        Capsule().stroke(Color.white.opacity(0.20), lineWidth: 0.5)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Sign in with Google in your default browser")
+            } else {
+                HStack(spacing: 4) {
+                    Text(contextualSubtitle)
+                        .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(model.theme.textSecondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(Color.white.opacity(0.06))
+                .clipShape(Capsule())
+                .overlay(
+                    Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                )
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2.5)
-            .background(Color.white.opacity(0.06))
-            .clipShape(Capsule())
-            .overlay(
-                Capsule().stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-            )
         }
     }
     

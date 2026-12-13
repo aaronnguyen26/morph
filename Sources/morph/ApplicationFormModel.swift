@@ -8383,7 +8383,7 @@ public final class ApplicationFormModel: ObservableObject {
     @Published public var isTracking: Bool = false
     @Published public var isAutoCaptureEnabled: Bool = true
     public var isFormFeatureEnabled: Bool = true
-    public static let defaultRecipientEmail = "aaronn.nguyen.work@gmail.com"
+    public static let defaultRecipientEmail = ""
     @Published public var recipientEmail: String = defaultRecipientEmail
     @Published public var deliveryToastMessage: String? = nil
     @Published public var historySessions: [ApplicationFormSession] = [] {
@@ -9931,8 +9931,8 @@ public final class ApplicationFormModel: ObservableObject {
                        DefaultApplicationFormDetector.isNonFormApplication(bundleID: "", appName: session.sourceAppName)
             }
             for sessionIdx in loaded.indices {
-                if loaded[sessionIdx].recipientEmail.isEmpty || loaded[sessionIdx].recipientEmail == "user@example.com" || loaded[sessionIdx].recipientEmail.contains("minh7898888") {
-                    loaded[sessionIdx].recipientEmail = Self.defaultRecipientEmail
+                if loaded[sessionIdx].recipientEmail == "user@example.com" || loaded[sessionIdx].recipientEmail.contains("minh7898888") {
+                    loaded[sessionIdx].recipientEmail = self.recipientEmail
                 }
                 loaded[sessionIdx].fields.removeAll { field in
                     guard field.entryKey == nil else { return false }
@@ -10510,7 +10510,7 @@ public final class ApplicationFormModel: ObservableObject {
         } else if !recipientEmail.isEmpty && recipientEmail != "user@example.com" && !recipientEmail.contains("minh7898888") {
             emailToUse = recipientEmail
         } else {
-            emailToUse = Self.defaultRecipientEmail
+            emailToUse = SupabaseService.shared.currentUser.email
         }
         
         self.recipientEmail = emailToUse
