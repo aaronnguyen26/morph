@@ -77,6 +77,13 @@ cd morph
 
 The build script compiles the binary and installs `Morph.app` to `/Applications/Morph.app`.
 
+### Zero-Setup Gmail Sign-In
+
+Morph works **out of the box** with no `.env`, `secrets.plist`, or OAuth client files required:
+- **Sign in once with Gmail** in Morph (Calendar or YouTube Music) — Morph shares a persistent WebKit Google session across Calendar, YouTube Music, Profile, and Form Receipts.
+- **Local-First Persistence:** Focus sessions, profile data, form receipts, and memories are stored locally in `UserDefaults` with zero network errors when Supabase is unconfigured.
+- **Optional Cloud / REST Sync:** If you want optional Supabase cloud backup or Google OAuth2 REST API sync (Calendar/Tasks/Gmail API), see [`.env.example`](.env.example) or place credentials in `~/.config/morph/.env`, `~/.config/morph/secrets.plist`, or `~/.config/morph/oauth_client.json`.
+
 For SwiftPM development and targeted test execution:
 
 ```bash

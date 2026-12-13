@@ -208,8 +208,35 @@ public final class CalendarModel: ObservableObject {
         engine.$configuredUserEmail
             .sink { [weak self] newEmail in
                 guard let self = self else { return }
-                guard self.accounts.count <= 1 else { return }
-                self.configuredUserEmail = newEmail
+                if let clean = newEmail?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                   !clean.isEmpty, clean.contains("@") {
+                    if self.accounts.count <= 1 {
+                        self.configuredUserEmail = clean
+                    }
+                    if self.engine.isSignedIn {
+                        self.isSignedIn = true
+                        self.addAccount(
+                            email: clean,
+                            displayName: self.engine.accountDisplayName,
+                            avatarURL: self.engine.accountAvatarURL,
+                            isVisible: true,
+                            isAuthenticated: true
+                        )
+                        if !Self.isTestingEnvironment {
+                            YTMProfileManager.shared.handleDetectedEmail(
+                                clean,
+                                avatarURL: self.engine.accountAvatarURL,
+                                displayName: self.engine.accountDisplayName
+                            )
+                            SupabaseService.shared.syncFromGoogleAccount(
+                                email: clean,
+                                displayName: self.engine.accountDisplayName
+                            )
+                        }
+                    }
+                } else if self.accounts.count <= 1 {
+                    self.configuredUserEmail = newEmail
+                }
             }
             .store(in: &cancellables)
             
@@ -577,8 +604,18 @@ public final class CalendarModel: ObservableObject {
     
     @discardableResult
     public func beginAddGoogleAccountOAuth(hintEmail: String? = nil) async -> CalendarAccount? {
-        isAddingAccountOAuth = true
         accountAuthError = nil
+        
+        // Zero-setup fallback: when no OAuth client JSON/env is configured,
+        // use Morph's built-in WebKit Google Calendar session directly instead of failing.
+        if !apiBridge.hasOAuthClientConfig {
+            if !Self.isTestingEnvironment {
+                engine.loadGoogleSignIn(hintEmail: hintEmail)
+            }
+            return nil
+        }
+        
+        isAddingAccountOAuth = true
         defer { isAddingAccountOAuth = false }
         
         guard let authed = await apiBridge.authenticateNewAccount(hintEmail: hintEmail) else {
@@ -599,25 +636,40 @@ public final class CalendarModel: ObservableObject {
         if !Self.isTestingEnvironment {
             NSApp.activate(ignoringOtherApps: true)
             MorphController.shared?.panel?.makeKeyAndOrderFront(nil)
+            YTMProfileManager.shared.handleDetectedEmail(
+                authed.email,
+                avatarURL: authed.avatarURL,
+                displayName: authed.displayName
+            )
+            SupabaseService.shared.syncFromGoogleAccount(
+                email: authed.email,
+                displayName: authed.displayName
+            )
         }
         await syncGoogleCalendarAndApiAsync()
         return stored
     }
     
-    /// Opens Google Sign-In in the user's system browser via loopback OAuth2,
-    /// returning focus to Morph once authentication completes.
+    /// Opens Google Sign-In via loopback OAuth2 (when configured) or Morph's built-in WebKit Google session
+    /// so any user cloning from GitHub can sign in with one click without external config files.
     public func openInlineSignIn(hintEmail: String? = nil) {
         guard !isAddingAccountOAuth else { return }
         isAccountSwitcherOpen = false
         accountAuthError = nil
         isAuthSuccessShowing = false
         isInlineSignInActive = false
-        isAddingAccountOAuth = true
         
         if Self.isTestingEnvironment {
+            isAddingAccountOAuth = true
             return
         }
         
+        if !apiBridge.hasOAuthClientConfig {
+            engine.loadGoogleSignIn(hintEmail: hintEmail)
+            return
+        }
+        
+        isAddingAccountOAuth = true
         Task { @MainActor [weak self] in
             guard let self = self else { return }
             _ = await self.beginAddGoogleAccountOAuth(hintEmail: hintEmail)
@@ -805,35 +857,33 @@ public final class CalendarModel: ObservableObject {
     
     private func scheduleUpcomingSystemNotifications() {
         guard Self.canUseUserNotifications else { return }
-        let center = UNUserNotificationCenter.current()
-        center.getPendingNotificationRequests { [weak self] pending in
+        Task { @MainActor [weak self] in
+            let center = UNUserNotificationCenter.current()
+            let pending = await center.pendingNotificationRequests()
             let staleIds = pending.map(\.identifier).filter { $0.hasPrefix("morph_cal_") }
             if !staleIds.isEmpty {
                 center.removePendingNotificationRequests(withIdentifiers: staleIds)
             }
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                guard self.notificationsEnabled else { return }
-                let now = Date()
-                let horizon = now.addingTimeInterval(86400)
-                for evt in self.events {
-                    guard !evt.isCompleted && !evt.isAllDay,
-                          !self.sentNotificationEventIDs.contains(evt.id),
-                          !self.dismissedAlertEventIDs.contains(evt.id),
-                          evt.startTime > now && evt.startTime <= horizon else { continue }
-                    let leadSeconds = Double(max(1, evt.reminderMinutes ?? self.notificationLeadMinutes) * 60)
-                    let fireDate = evt.startTime.addingTimeInterval(-leadSeconds)
-                    let interval = fireDate.timeIntervalSince(now)
-                    // Only schedule future triggers (>= 5s out); nearer ones are handled by evaluateUpcomingAlerts immediate dispatch
-                    guard interval >= 5 else { continue }
-                    let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
-                    let request = UNNotificationRequest(
-                        identifier: "morph_cal_\(evt.id)",
-                        content: self.buildNotificationContent(for: evt),
-                        trigger: trigger
-                    )
-                    center.add(request) { _ in }
-                }
+            guard let self = self, self.notificationsEnabled else { return }
+            let now = Date()
+            let horizon = now.addingTimeInterval(86400)
+            for evt in self.events {
+                guard !evt.isCompleted && !evt.isAllDay,
+                      !self.sentNotificationEventIDs.contains(evt.id),
+                      !self.dismissedAlertEventIDs.contains(evt.id),
+                      evt.startTime > now && evt.startTime <= horizon else { continue }
+                let leadSeconds = Double(max(1, evt.reminderMinutes ?? self.notificationLeadMinutes) * 60)
+                let fireDate = evt.startTime.addingTimeInterval(-leadSeconds)
+                let interval = fireDate.timeIntervalSince(now)
+                // Only schedule future triggers (>= 5s out); nearer ones are handled by evaluateUpcomingAlerts immediate dispatch
+                guard interval >= 5 else { continue }
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+                let request = UNNotificationRequest(
+                    identifier: "morph_cal_\(evt.id)",
+                    content: self.buildNotificationContent(for: evt),
+                    trigger: trigger
+                )
+                try? await center.add(request)
             }
         }
     }

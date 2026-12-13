@@ -4,6 +4,7 @@ import Combine
 public enum SupabaseConnectionState: String, Equatable {
     case connected = "Connected"
     case connecting = "Connecting..."
+    case local = "Local"
     case offline = "Offline"
 }
 
@@ -231,6 +232,11 @@ public final class SupabaseService: ObservableObject {
         return URL(string: "https://localhost.invalid")!
     }
     
+    public var isConfigured: Bool {
+        let host = baseURL.host?.lowercased() ?? ""
+        return !host.isEmpty && host != "localhost.invalid" && !anonKey.isEmpty
+    }
+    
     public var anonKey: String {
         if let env = MorphSecrets.value(env: "MORPH_SUPABASE_ANON_KEY", plistKey: "MORPH_SUPABASE_ANON_KEY") {
             return env
@@ -265,11 +271,15 @@ public final class SupabaseService: ObservableObject {
     }
     
     public func configureSupabase(url: String, anonKey: String) {
-        UserDefaults.standard.set(url, forKey: "com.morph.supabase.custom_url")
-        UserDefaults.standard.set(anonKey, forKey: "com.morph.supabase.custom_anon_key")
-        Task {
-            await self.fetchProfile()
-            await self.flushOfflineQueue()
+        UserDefaults.standard.set(url.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "com.morph.supabase.custom_url")
+        UserDefaults.standard.set(anonKey.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "com.morph.supabase.custom_anon_key")
+        if isConfigured {
+            Task {
+                await self.fetchProfile()
+                await self.flushOfflineQueue()
+            }
+        } else {
+            self.connectionState = .local
         }
     }
     
@@ -317,22 +327,34 @@ public final class SupabaseService: ObservableObject {
             self.deletedMemoryItemIDs = Set(deletedMemories)
         }
         
-        // Initial sync
-        Task {
-            await self.fetchProfile()
-            await self.flushOfflineQueue()
+        // Initial sync (skip remote network calls in tests or unconfigured local-first mode)
+        if isTesting {
+            self.connectionState = .connected
+        } else if !isConfigured {
+            self.connectionState = .local
+        } else {
+            Task {
+                await self.fetchProfile()
+                await self.flushOfflineQueue()
+            }
         }
     }
     
     public func fetchProfile() async {
-        isSyncing = true
-        connectionState = .connecting
-        
         guard !isTesting else {
             connectionState = .connected
             isSyncing = false
             return
         }
+        
+        guard isConfigured else {
+            connectionState = .local
+            isSyncing = false
+            return
+        }
+        
+        isSyncing = true
+        connectionState = .connecting
         
         guard let url = URL(string: "\(baseURL.absoluteString)/rest/v1/profiles?select=*&limit=1") else {
             connectionState = .offline
@@ -407,6 +429,12 @@ public final class SupabaseService: ObservableObject {
             return
         }
         
+        guard isConfigured else {
+            connectionState = .local
+            lastSyncTime = Date()
+            return
+        }
+        
         guard let url = URL(string: "\(baseURL.absoluteString)/rest/v1/profiles?id=eq.\(currentUser.id)") else { return }
         
         var request = URLRequest(url: url)
@@ -470,6 +498,12 @@ public final class SupabaseService: ObservableObject {
             return
         }
         
+        guard isConfigured else {
+            connectionState = .local
+            lastSyncTime = Date()
+            return
+        }
+        
         // Post directly to Supabase PostgREST table: focus_sessions
         guard let url = URL(string: "\(baseURL.absoluteString)/rest/v1/focus_sessions") else { return }
         
@@ -509,7 +543,10 @@ public final class SupabaseService: ObservableObject {
     }
     
     public func fetchFocusSessions(limit: Int = 20) async -> [FocusSessionRecord] {
-        guard !isTesting else {
+        guard !isTesting, isConfigured else {
+            if !isTesting && !isConfigured {
+                connectionState = .local
+            }
             return Array(focusSessions.prefix(limit))
         }
         
@@ -567,6 +604,12 @@ public final class SupabaseService: ObservableObject {
         
         guard !isTesting else {
             connectionState = .connected
+            lastSyncTime = Date()
+            return
+        }
+        
+        guard isConfigured else {
+            connectionState = .local
             lastSyncTime = Date()
             return
         }
@@ -654,7 +697,10 @@ public final class SupabaseService: ObservableObject {
     }
     
     public func fetchFormReceipts(limit: Int = 50) async -> [FormReceiptRecord] {
-        guard !isTesting else {
+        guard !isTesting, isConfigured else {
+            if !isTesting && !isConfigured {
+                connectionState = .local
+            }
             return Array(formReceipts.prefix(limit))
         }
         
@@ -721,6 +767,12 @@ public final class SupabaseService: ObservableObject {
             return
         }
         
+        guard isConfigured else {
+            connectionState = .local
+            lastSyncTime = Date()
+            return
+        }
+        
         let encodedId = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
         guard let url = URL(string: "\(baseURL.absoluteString)/rest/v1/form_receipts?id=eq.\(encodedId)") else { return }
         
@@ -757,6 +809,12 @@ public final class SupabaseService: ObservableObject {
         
         guard !isTesting else {
             connectionState = .connected
+            lastSyncTime = Date()
+            return
+        }
+        
+        guard isConfigured else {
+            connectionState = .local
             lastSyncTime = Date()
             return
         }
@@ -803,7 +861,10 @@ public final class SupabaseService: ObservableObject {
     }
     
     public func fetchMemoryItems(kind: String? = nil, limit: Int = 100) async -> [GlassMemoryItem] {
-        guard !isTesting else {
+        guard !isTesting, isConfigured else {
+            if !isTesting && !isConfigured {
+                connectionState = .local
+            }
             if let k = kind {
                 return memoryItems.filter { $0.kind == k }
             }
@@ -949,6 +1010,12 @@ public final class SupabaseService: ObservableObject {
             return
         }
         
+        guard isConfigured else {
+            connectionState = .local
+            lastSyncTime = Date()
+            return
+        }
+        
         let encodedId = id.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? id
         guard let url = URL(string: "\(baseURL.absoluteString)/rest/v1/memories?id=eq.\(encodedId)") else { return }
         
@@ -998,13 +1065,13 @@ public final class SupabaseService: ObservableObject {
             totalSessionsCount: focusSessions.count,
             streakDays: max(1, currentUser.streakDays),
             recentSessions: Array(focusSessions.prefix(10)),
-            isConnected: connectionState == .connected,
+            isConnected: connectionState == .connected || connectionState == .local,
             lastSyncTime: lastSyncTime
         )
     }
     
     public func flushOfflineQueue() async {
-        guard !isTesting else { return }
+        guard !isTesting, isConfigured else { return }
         guard let data = UserDefaults.standard.data(forKey: offlineQueueKey),
               let queue = try? JSONDecoder().decode([FocusSessionRecord].self, from: data),
               !queue.isEmpty else {
@@ -1196,13 +1263,61 @@ public final class SupabaseService: ObservableObject {
         self.currentUser = profile
         self.saveToLocalCache(profile)
         self.saveUserToRegistry(profile)
-        self.connectionState = .connected
+        self.connectionState = isConfigured ? .connected : .local
         self.lastSyncTime = Date()
         
-        // Attempt cloud profile fetch/sync
-        await fetchProfile()
+        // Attempt cloud profile fetch/sync only when Supabase is configured
+        if isConfigured {
+            await fetchProfile()
+        }
         
         return (profile, isFirstTime)
+    }
+    
+    /// Automatically populates or updates the local profile when a user signs in via Google/Gmail
+    /// so Profile, Form Receipts, Calendar, and Music stay in sync without extra setup.
+    public func syncFromGoogleAccount(email: String, displayName: String? = nil) {
+        let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanEmail.isEmpty, cleanEmail.contains("@") else { return }
+        
+        if let existing = getRegisteredProfile(identifier: cleanEmail),
+           currentUser.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.currentUser = existing
+            saveToLocalCache(existing)
+            self.connectionState = isConfigured ? .connected : .local
+            self.lastSyncTime = Date()
+            return
+        }
+        
+        var updated = currentUser
+        var changed = false
+        if updated.email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.email = cleanEmail
+            changed = true
+        }
+        if let rawName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty,
+           (updated.firstName.isEmpty || updated.firstName == "Local" || updated.firstName == "User" || updated.firstName == "Guest") {
+            let parts = rawName.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+            if let first = parts.first {
+                updated.firstName = first
+                updated.lastName = parts.dropFirst().joined(separator: " ")
+                updated.avatarInitials = "\(first.prefix(1))\(updated.lastName.prefix(1))".uppercased()
+                changed = true
+            }
+        } else if updated.firstName.isEmpty || updated.firstName == "Guest" {
+            let handle = cleanEmail.components(separatedBy: "@").first ?? "User"
+            updated.firstName = handle.capitalized
+            updated.avatarInitials = String(handle.prefix(2)).uppercased()
+            changed = true
+        }
+        
+        if changed {
+            self.currentUser = updated
+            saveToLocalCache(updated)
+            saveUserToRegistry(updated)
+            self.connectionState = isConfigured ? .connected : .local
+            self.lastSyncTime = Date()
+        }
     }
     
     // Convenience backward-compatible signIn with email
