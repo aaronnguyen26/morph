@@ -9326,6 +9326,9 @@ public final class ApplicationFormModel: ObservableObject {
             resolvedInputCacheFingerprint = currentFP
         }
         let computed = computeResolvedSavedInput(forQuestionLabel: label)
+        if resolvedInputCache.count >= 512 {
+            resolvedInputCache.removeAll(keepingCapacity: true)
+        }
         resolvedInputCache[label] = computed
         return computed
     }

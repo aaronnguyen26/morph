@@ -596,7 +596,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         self.trackData = data
     }
     
-    public private(set) var webView: WKWebView!
+    private var _webView: WKWebView?
+    public var hasActiveWebView: Bool { _webView != nil }
+    public var webView: WKWebView {
+        ensureWebView()
+    }
     private var playerWindow: NSWindow?
     private var windowDelegate: PlayerWindowDelegate?
     private var resumeRetryWorkItems: [DispatchWorkItem] = []
@@ -625,7 +629,6 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         if !stored.isEmpty && !MorphEnvironment.isTestingEnvironment {
             self.userPlaylists = stored
         }
-        setupWebView(for: self.activeProfile)
     }
     
     // MARK: - Declarative WebKit Content Blocking (Zero Ad Guarantee)
@@ -676,7 +679,22 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         }
     }
     
+    @discardableResult
+    public func ensureWebView(for profile: YTMProfile? = nil) -> WKWebView {
+        if let existing = _webView {
+            return existing
+        }
+        setupWebView(for: profile ?? self.activeProfile)
+        return _webView!
+    }
+
     public func setupWebView(for profile: YTMProfile? = nil) {
+        if let existing = _webView {
+            existing.stopLoading()
+            existing.configuration.userContentController.removeScriptMessageHandler(forName: kHandlerName)
+            existing.removeFromSuperview()
+            _webView = nil
+        }
         let contentController = WKUserContentController()
         contentController.add(self, name: kHandlerName)
         
@@ -716,10 +734,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         
         // Initialize web view with standard desktop dimensions
         let rect = NSRect(x: 0, y: 0, width: 1080, height: 720)
-        self.webView = WKWebView(frame: rect, configuration: config)
-        self.webView.customUserAgent = kCustomUserAgent
-        self.webView.navigationDelegate = self
-        self.webView.uiDelegate = self
+        let wv = WKWebView(frame: rect, configuration: config)
+        wv.customUserAgent = kCustomUserAgent
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        self._webView = wv
         
         // In modern Morph architecture, webView is hosted directly within Morph's active notch panel (attachToHostingView),
         // completely eliminating any ghost/invisible NSWindow on the user's desktop screen.
@@ -727,7 +746,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
 
     public func ensureHomeLoadedIfNeeded() {
-        if self.webView.url == nil && !MorphEnvironment.isTestingEnvironment {
+        if self._webView?.url == nil && !MorphEnvironment.isTestingEnvironment {
             loadHome(for: self.activeProfile)
         }
     }
@@ -960,7 +979,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             } catch(e) {}
         })();
         """
-        evaluate(script)
+        if _webView != nil {
+            evaluate(script)
+        }
         
         let dataStore = WKWebsiteDataStore.default()
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -972,7 +993,9 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
             }
             await dataStore.removeData(ofTypes: types, modifiedSince: dateFrom)
             guard let self = self, !self.isSignedIn else { return }
-            self.loadHome()
+            if self._webView != nil {
+                self.loadHome()
+            }
         }
     }
     
@@ -2641,7 +2664,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func scrapeAccountInfoFromDOM() async -> (email: String, displayName: String, avatarURL: String?, tier: YTMAccountTier)? {
-        guard let wv = self.webView else { return nil }
+        guard let wv = self._webView else { return nil }
         return await withCheckedContinuation { continuation in
             let js = """
             (function() {
@@ -3099,7 +3122,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     /// Scrapes playlists directly from the YouTube Music DOM if the engine's WKWebView has loaded the guide or library page.
     public func scrapePlaylistsFromDOM() async -> [YTMPlaylist] {
-        guard let wv = self.webView else { return [] }
+        guard let wv = self._webView else { return [] }
         return await withCheckedContinuation { continuation in
             let js = """
             (function() {
@@ -3310,7 +3333,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// Scrapes real Home quick picks / recommendations directly from the YouTube Music web page DOM.
     /// This reflects the exact recommendations and songs visible on the user's web browser home page!
     public func scrapeQuickPicksFromDOM() async -> [YTMPlaylistItem] {
-        guard let wv = self.webView else { return [] }
+        guard let wv = self._webView else { return [] }
         let js = """
         (function() {
             var out = [];

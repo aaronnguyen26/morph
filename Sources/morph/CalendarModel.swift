@@ -805,35 +805,33 @@ public final class CalendarModel: ObservableObject {
     
     private func scheduleUpcomingSystemNotifications() {
         guard Self.canUseUserNotifications else { return }
-        let center = UNUserNotificationCenter.current()
-        center.getPendingNotificationRequests { [weak self] pending in
+        Task { @MainActor [weak self] in
+            let center = UNUserNotificationCenter.current()
+            let pending = await center.pendingNotificationRequests()
             let staleIds = pending.map(\.identifier).filter { $0.hasPrefix("morph_cal_") }
             if !staleIds.isEmpty {
                 center.removePendingNotificationRequests(withIdentifiers: staleIds)
             }
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                guard self.notificationsEnabled else { return }
-                let now = Date()
-                let horizon = now.addingTimeInterval(86400)
-                for evt in self.events {
-                    guard !evt.isCompleted && !evt.isAllDay,
-                          !self.sentNotificationEventIDs.contains(evt.id),
-                          !self.dismissedAlertEventIDs.contains(evt.id),
-                          evt.startTime > now && evt.startTime <= horizon else { continue }
-                    let leadSeconds = Double(max(1, evt.reminderMinutes ?? self.notificationLeadMinutes) * 60)
-                    let fireDate = evt.startTime.addingTimeInterval(-leadSeconds)
-                    let interval = fireDate.timeIntervalSince(now)
-                    // Only schedule future triggers (>= 5s out); nearer ones are handled by evaluateUpcomingAlerts immediate dispatch
-                    guard interval >= 5 else { continue }
-                    let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
-                    let request = UNNotificationRequest(
-                        identifier: "morph_cal_\(evt.id)",
-                        content: self.buildNotificationContent(for: evt),
-                        trigger: trigger
-                    )
-                    center.add(request) { _ in }
-                }
+            guard let self = self, self.notificationsEnabled else { return }
+            let now = Date()
+            let horizon = now.addingTimeInterval(86400)
+            for evt in self.events {
+                guard !evt.isCompleted && !evt.isAllDay,
+                      !self.sentNotificationEventIDs.contains(evt.id),
+                      !self.dismissedAlertEventIDs.contains(evt.id),
+                      evt.startTime > now && evt.startTime <= horizon else { continue }
+                let leadSeconds = Double(max(1, evt.reminderMinutes ?? self.notificationLeadMinutes) * 60)
+                let fireDate = evt.startTime.addingTimeInterval(-leadSeconds)
+                let interval = fireDate.timeIntervalSince(now)
+                // Only schedule future triggers (>= 5s out); nearer ones are handled by evaluateUpcomingAlerts immediate dispatch
+                guard interval >= 5 else { continue }
+                let trigger = UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)
+                let request = UNNotificationRequest(
+                    identifier: "morph_cal_\(evt.id)",
+                    content: self.buildNotificationContent(for: evt),
+                    trigger: trigger
+                )
+                try? await center.add(request)
             }
         }
     }

@@ -82,14 +82,20 @@ public struct MorphAvatarView: View {
 /// In-memory cached remote avatar loader so Google / YouTube profile pictures render reliably without flickering.
 private final class MorphAvatarImageCache: @unchecked Sendable {
     static let shared = MorphAvatarImageCache()
-    private let cache = NSCache<NSString, NSImage>()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 40
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
     
     func image(for url: URL) -> NSImage? {
         cache.object(forKey: url.absoluteString as NSString)
     }
     
     func setImage(_ img: NSImage, for url: URL) {
-        cache.setObject(img, forKey: url.absoluteString as NSString)
+        let cost = Int(img.size.width * img.size.height * 4)
+        cache.setObject(img, forKey: url.absoluteString as NSString, cost: max(1, cost))
     }
 }
 

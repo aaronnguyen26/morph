@@ -4,23 +4,40 @@ set -e
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
 cd "$DIR"
 
+# If running with Apple Command Line Tools only (no Xcode) on macOS 27.2 SDK where SwiftUIMacros
+# is absent, automatically fall back to the bundled MacOSX26.5.sdk so SwiftUI @State builds cleanly.
+if [ -z "${SDKROOT:-}" ]; then
+    if ! xcodebuild -version >/dev/null 2>&1; then
+        CLT_26_5_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+        if [ -d "$CLT_26_5_SDK" ] && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+            export SDKROOT="$CLT_26_5_SDK"
+            echo "ℹ️ Using SDKROOT=$SDKROOT (Xcode not installed; avoiding missing SwiftUIMacros in 27.2 CLT)"
+        fi
+    fi
+fi
+
+EXTRA_BUILD_FLAGS=()
+if [ -n "${MORPH_SWIFT_MODULE_CACHE_PATH:-}" ]; then
+    EXTRA_BUILD_FLAGS+=(-Xswiftc -module-cache-path -Xswiftc "$MORPH_SWIFT_MODULE_CACHE_PATH" -Xbuild-tools-swiftc -module-cache-path -Xbuild-tools-swiftc "$MORPH_SWIFT_MODULE_CACHE_PATH")
+fi
+
 if [ "$1" = "--skip-build" ]; then
     echo "⏭️ Skipping build as requested..."
     BUILD_MODE="release"
 elif [ "$1" = "--debug" ]; then
     echo "🔨 Building Morph binary (debug)..."
-    swift build -j 1
+    swift build -j 1 "${EXTRA_BUILD_FLAGS[@]}"
     BUILD_MODE="debug"
 else
     echo "🔨 Building Morph binary..."
     BUILD_MODE="release"
     set +e
-    swift build -c release -j 1
+    swift build -c release -j 1 "${EXTRA_BUILD_FLAGS[@]}"
     STATUS=$?
     set -e
     if [ $STATUS -ne 0 ]; then
         echo "⚠️ Release build failed or ran out of memory, falling back to debug build..."
-        swift build -j 1
+        swift build -j 1 "${EXTRA_BUILD_FLAGS[@]}"
         BUILD_MODE="debug"
     fi
 fi
@@ -37,24 +54,52 @@ mkdir -p "$MACOS_DIR"
 mkdir -p "$RESOURCES_DIR"
 
 # Copy binary
+BINARY_PATH=""
 if [ "$BUILD_MODE" = "release" ]; then
-    if [ -f "$DIR/.build/arm64-apple-macosx/release/morph" ]; then
-        cp "$DIR/.build/arm64-apple-macosx/release/morph" "$MACOS_DIR/morph"
-    else
-        cp "$DIR/.build/release/morph" "$MACOS_DIR/morph"
-    fi
+    for candidate in \
+        "$DIR/.build/arm64-apple-macosx/release/morph" \
+        "$DIR/.build/release/morph" \
+        "$DIR/.build/out/Products/Release/morph"; do
+        if [ -f "$candidate" ]; then
+            BINARY_PATH="$candidate"
+            break
+        fi
+    done
 else
-    if [ -f "$DIR/.build/arm64-apple-macosx/debug/morph" ]; then
-        cp "$DIR/.build/arm64-apple-macosx/debug/morph" "$MACOS_DIR/morph"
-    else
-        cp "$DIR/.build/debug/morph" "$MACOS_DIR/morph"
-    fi
+    for candidate in \
+        "$DIR/.build/arm64-apple-macosx/debug/morph" \
+        "$DIR/.build/debug/morph" \
+        "$DIR/.build/out/Products/Debug/morph"; do
+        if [ -f "$candidate" ]; then
+            BINARY_PATH="$candidate"
+            break
+        fi
+    done
 fi
-chmod +x "$MACOS_DIR/morph"
 
-# Copy resources
+if [ -z "$BINARY_PATH" ]; then
+    echo "❌ Could not locate built morph binary for mode '$BUILD_MODE'"
+    exit 1
+fi
+cp "$BINARY_PATH" "$MACOS_DIR/morph"
+chmod +x "$MACOS_DIR/morph"
+if [ "$BUILD_MODE" = "release" ] && command -v strip >/dev/null 2>&1; then
+    strip -x "$MACOS_DIR/morph" 2>/dev/null || true
+fi
+
+# Copy only runtime-required resources (excludes unused prototype assets in Resources/Mascot)
 if [ -d "$DIR/Resources" ]; then
-    cp -R "$DIR/Resources/"* "$RESOURCES_DIR/" 2>/dev/null || true
+    if [ -f "$DIR/Resources/morph_bg.jpg" ]; then
+        cp "$DIR/Resources/morph_bg.jpg" "$RESOURCES_DIR/"
+    fi
+    if [ -d "$DIR/Resources/Mascot" ]; then
+        mkdir -p "$RESOURCES_DIR/Mascot"
+        for asset in official_morph_mascot_full.png official_morph_mascot_body.png official_morph_mascot_halo.png; do
+            if [ -f "$DIR/Resources/Mascot/$asset" ]; then
+                cp "$DIR/Resources/Mascot/$asset" "$RESOURCES_DIR/Mascot/"
+            fi
+        done
+    fi
 fi
 
 # Write Info.plist
@@ -91,6 +136,10 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
     <string>Morph interacts with web browsers to detect active forms and applications.</string>
     <key>NSAccessibilityUsageDescription</key>
     <string>Morph uses accessibility to track and detect forms across desktop applications.</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Morph uses the camera for in-app Google Meet and Zoom video meetings.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Morph uses the microphone for in-app Google Meet and Zoom voice meetings.</string>
 </dict>
 </plist>
 EOF

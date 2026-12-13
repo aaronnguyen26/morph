@@ -72,10 +72,15 @@ public final class InAppMeetingEngine: NSObject, ObservableObject, WKNavigationD
     @Published public var isMeetingWindowVisible: Bool = false
     @Published public var showInCallScratchpadDrawer: Bool = true
     
-    public private(set) var webView: WKWebView!
+    private var _webView: WKWebView?
+    public var hasActiveWebView: Bool { _webView != nil }
+    public var webView: WKWebView {
+        ensureWebView()
+    }
     private var meetingWindow: NSWindow?
     private var windowDelegate: MeetingWindowDelegate?
     private var callTimer: AnyCancellable?
+    private var teardownWorkItem: DispatchWorkItem?
     
     public var onCallEnded: (() -> Void)?
     public var onCallStarted: ((String?, MeetingService) -> Void)?
@@ -85,11 +90,14 @@ public final class InAppMeetingEngine: NSObject, ObservableObject, WKNavigationD
     
     public override init() {
         super.init()
-        setupWebView()
     }
     
     // MARK: - WebKit Setup with WebRTC Permissions
-    private func setupWebView() {
+    @discardableResult
+    public func ensureWebView() -> WKWebView {
+        if let existing = _webView {
+            return existing
+        }
         let contentController = WKUserContentController()
         contentController.add(self, name: kScriptBridgeHandler)
         
@@ -105,10 +113,24 @@ public final class InAppMeetingEngine: NSObject, ObservableObject, WKNavigationD
         prefs.javaScriptCanOpenWindowsAutomatically = true
         config.preferences = prefs
         
-        self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 640), configuration: config)
-        self.webView.customUserAgent = kChromeUserAgent
-        self.webView.navigationDelegate = self
-        self.webView.uiDelegate = self
+        let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 900, height: 640), configuration: config)
+        wv.customUserAgent = kChromeUserAgent
+        wv.navigationDelegate = self
+        wv.uiDelegate = self
+        self._webView = wv
+        return wv
+    }
+
+    public func teardownWebView() {
+        teardownWorkItem?.cancel()
+        teardownWorkItem = nil
+        guard let wv = _webView else { return }
+        wv.stopLoading()
+        wv.navigationDelegate = nil
+        wv.uiDelegate = nil
+        wv.configuration.userContentController.removeScriptMessageHandler(forName: kScriptBridgeHandler)
+        wv.removeFromSuperview()
+        _webView = nil
     }
     
     // MARK: - URL Normalization (Zoom Web Client & Google Meet)
@@ -157,6 +179,8 @@ public final class InAppMeetingEngine: NSObject, ObservableObject, WKNavigationD
     
     @discardableResult
     public func startCall(url: URL, title: String? = nil, scratchpadModel: ScratchpadModel? = nil) -> Bool {
+        teardownWorkItem?.cancel()
+        teardownWorkItem = nil
         let (normalizedURL, detectedService) = Self.normalizeMeetingURL(url)
         
         self.isInCall = true
@@ -206,11 +230,23 @@ public final class InAppMeetingEngine: NSObject, ObservableObject, WKNavigationD
             }
         })();
         """
-        webView.evaluateJavaScript(leaveScript) { _, _ in }
-        
-        // 2. Navigate away to about:blank to immediately release camera, microphone, and memory
-        if let blankURL = URL(string: "about:blank") {
-            webView.load(URLRequest(url: blankURL))
+        if let activeWV = _webView {
+            activeWV.evaluateJavaScript(leaveScript) { _, _ in }
+            
+            // 2. Navigate away to about:blank to immediately release camera, microphone, and memory
+            if let blankURL = URL(string: "about:blank") {
+                activeWV.load(URLRequest(url: blankURL))
+            }
+            
+            if !MorphEnvironment.isTestingEnvironment {
+                teardownWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, !self.isInCall else { return }
+                    self.teardownWebView()
+                }
+                teardownWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
+            }
         }
         
         // 3. Hide in-app meeting window

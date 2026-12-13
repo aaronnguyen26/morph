@@ -104,9 +104,18 @@ public final class MenuBarManager: NSObject {
         
         menu.addItem(NSMenuItem.separator())
         
-        // Suite Submenu 1: Pomodoro
+        // Suite Submenu 1: Pomodoro / Glass Focus Timer
+        let timerStatusLabel: String
+        if model.isGlassIslandEnabled {
+            let mins = model.glassTimerLeft / 60
+            let secs = model.glassTimerLeft % 60
+            let formatted = String(format: "%02d:%02d", mins, secs)
+            timerStatusLabel = model.glassTimerStatus == .running ? "Running (\(formatted))" : "Paused"
+        } else {
+            timerStatusLabel = model.pomodoro.isRunning ? "Running (\(model.pomodoro.formattedTime))" : "Paused"
+        }
         let pomodoroItem = NSMenuItem(
-            title: "Focus Timer: \(model.pomodoro.isRunning ? "Running (\(model.pomodoro.formattedTime))" : "Paused")",
+            title: "Focus Timer: \(timerStatusLabel)",
             action: #selector(togglePomodoro),
             keyEquivalent: ""
         )
@@ -181,7 +190,11 @@ public final class MenuBarManager: NSObject {
     }
     
     @objc private func togglePomodoro() {
-        model.pomodoro.toggle()
+        if model.isGlassIslandEnabled {
+            model.toggleGlassTimer()
+        } else {
+            model.pomodoro.toggle()
+        }
     }
     
     @objc private func toggleMedia() {

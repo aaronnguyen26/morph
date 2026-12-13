@@ -11,6 +11,8 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
     private let userPlaylistsBaseKey = "com.morph.ytm_user_library_playlists"
     private let queue = DispatchQueue(label: "com.morph.ytm.offline_store", qos: .utility)
     private let maxCachedTracks = 100
+    private let maxStoredPlaylists = 40
+    private let maxTracksPerPlaylist = 100
     
     public init() {}
     
@@ -198,12 +200,20 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
             
             // Base on newly fetched cleanPlaylists, enriching with any existing tracks/counts
             var combined: [YTMPlaylist] = []
-            for pl in cleanPlaylists {
+            for pl in cleanPlaylists.prefix(maxStoredPlaylists) {
                 let normPlId = Self.normalizedPlaylistId(pl.id)
                 if let old = existing.first(where: { Self.normalizedPlaylistId($0.id) == normPlId || $0.id == pl.id }) {
-                    combined.append(Self.mergedPlaylist(pl, with: old))
+                    var merged = Self.mergedPlaylist(pl, with: old)
+                    if merged.tracks.count > maxTracksPerPlaylist {
+                        merged.tracks = Array(merged.tracks.prefix(maxTracksPerPlaylist))
+                    }
+                    combined.append(merged)
                 } else {
-                    combined.append(pl)
+                    var capped = pl
+                    if capped.tracks.count > maxTracksPerPlaylist {
+                        capped.tracks = Array(capped.tracks.prefix(maxTracksPerPlaylist))
+                    }
+                    combined.append(capped)
                 }
             }
             
@@ -381,7 +391,7 @@ public final class YTMUserOfflineStore: @unchecked Sendable {
                 let c = Self.normalizedPlaylistId($0.id)
                 return c == cleanId || $0.id == playlistId
             }) {
-                existing[idx].tracks = tracks
+                existing[idx].tracks = Array(tracks.prefix(maxTracksPerPlaylist))
                 existing[idx].trackCount = tracks.count
                 if let data = try? JSONEncoder().encode(existing) {
                     UserDefaults.standard.set(data, forKey: key)

@@ -2390,7 +2390,11 @@ public final class MediaControllerModel: ObservableObject {
     
     // MARK: - Track Normalization and Active Track Resolution
     
-    private nonisolated(unsafe) static let titleNormalizationCache = NSCache<NSString, NSString>()
+    private nonisolated(unsafe) static let titleNormalizationCache: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 500
+        return c
+    }()
     
     private nonisolated static let clutterRegex: NSRegularExpression = {
         let pattern = #"\((?:official\s+(?:music\s+|lyric\s+)?video|official\s+audio|visualizer|lyrics?|audio)\)|\[(?:official\s+(?:music\s+|lyric\s+)?video|official\s+audio|visualizer|lyrics?|audio)\]|official\s+(?:music\s+)?video|official\s+audio|lyric\s+video"#
@@ -3803,8 +3807,9 @@ public final class MediaControllerModel: ObservableObject {
         browserAuthStatusMessage = "Syncing session from browser tab..."
         engine.syncSessionFromBrowser()
         engine.checkAuthCookies()
-        Task {
-            await pollBrowserState()
+        Task { [weak self] in
+            guard let self = self else { return }
+            await self.pollBrowserState()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
                 guard let self = self else { return }
                 if self.isBrowserConnected || self.engine.isSignedIn || self.isSignedIn {

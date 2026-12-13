@@ -30,6 +30,8 @@ public final class NowPlayingManager: NSObject, ObservableObject {
     
     public override init() {
         super.init()
+        artworkCache.countLimit = 24
+        artworkCache.totalCostLimit = 16 * 1024 * 1024
     }
     
     public func configure(media: MediaControllerModel) {
@@ -362,7 +364,7 @@ public final class NowPlayingManager: NSObject, ObservableObject {
                     self.failedArtworkURLs.insert(expectedURLString)
                     return
                 }
-                self.artworkCache.setObject(cached, forKey: url as NSURL)
+                self.artworkCache.setObject(cached, forKey: url as NSURL, cost: cached.data.count)
                 guard self.media?.albumArtURL == expectedURLString,
                       self.pendingArtworkURLString == expectedURLString else { return }
                 self.updateNowPlayingInfo()

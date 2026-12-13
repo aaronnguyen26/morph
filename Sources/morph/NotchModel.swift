@@ -3225,7 +3225,7 @@ public final class NotchModel: ObservableObject {
         glassTimerStatus = .running
         glassTimerEndTime = Date().addingTimeInterval(TimeInterval(glassTimerLeft))
         glassTimerTimer?.invalidate()
-        let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 if let end = self.glassTimerEndTime {
@@ -3235,11 +3235,16 @@ public final class NotchModel: ObservableObject {
                         self.glassTimerTimer = nil
                         self.glassTimerStatus = .done
                         self.glassTimerDoneCount = min(4, self.glassTimerDoneCount + 1)
+                        if !MorphEnvironment.isTestingEnvironment {
+                            MorphHaptics.levelChange()
+                            NSSound(named: "Glass")?.play()
+                        }
                     }
                 }
             }
         }
         timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
         glassTimerTimer = timer
     }
     

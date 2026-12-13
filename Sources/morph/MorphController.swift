@@ -27,6 +27,7 @@ public final class MorphController: NSObject {
     private var lastUnderlyingScrollTimestamp: TimeInterval = 0
     private var lastGlobalMouseCheckTimestamp: TimeInterval = 0
     private var lastDragMonitorTimestamp: TimeInterval = 0
+    private var lastActiveSyncTimestamp: TimeInterval = 0
     public private(set) var lastUnderlyingInteractionTimestamp: TimeInterval = 0
     public private(set) var isExplicitlyDismissed: Bool = false
     public private(set) var lastDismissalTimestamp: TimeInterval = 0
@@ -60,7 +61,10 @@ public final class MorphController: NSObject {
     public func targetScreen() -> NSScreen {
         // Morph UI is strictly kept anchored under the physical notch of the user's primary/laptop screen.
         // It never renders or jumps to external/bigger displays.
-        return NSScreen.screens.first(where: { $0.auxiliaryTopLeftArea != nil }) ?? NSScreen.main ?? NSScreen.screens[0]
+        if let screen = NSScreen.screens.first(where: { $0.auxiliaryTopLeftArea != nil }) ?? NSScreen.main ?? NSScreen.screens.first ?? currentTargetScreen {
+            return screen
+        }
+        return NSScreen.screens[0]
     }
     
     private func setupPanel() {
@@ -195,7 +199,6 @@ public final class MorphController: NSObject {
             ShortcutManager.shared.handleKeyEvent(event)
         }
         if !MorphEnvironment.isTestingEnvironment {
-            YouTubeMusicEngine.shared.attachToHostingView(self.hostingView)
             self.panel.orderFrontRegardless()
         }
     }
@@ -209,14 +212,24 @@ public final class MorphController: NSObject {
             }
             .store(in: &cancellables)
         
-        // Auto-sync calendar (Google) and YouTube Music whenever the user returns to Morph from an external app (e.g. browser sign-in)
+        // Auto-sync calendar (Google) and YouTube Music when returning from an external app,
+        // rate-limited so hovering/activating Morph does not trigger redundant syncs.
         NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self = self else { return }
-                    self.model.calendar.syncWithGoogle()
-                    if !self.model.media.isSignedIn {
-                        YouTubeMusicEngine.shared.syncSessionFromBrowser()
+                    let now = ProcessInfo.processInfo.systemUptime
+                    let ytm = YouTubeMusicEngine.shared
+                    if ytm.didOpenBrowserForSignIn && !self.model.media.isSignedIn {
+                        ytm.syncSessionFromBrowser()
+                    }
+                    guard now - self.lastActiveSyncTimestamp >= 30.0 else { return }
+                    self.lastActiveSyncTimestamp = now
+                    if self.model.calendar.engine.isSignedIn || GoogleCalendarAPIBridge.shared.isAuthenticated || self.model.calendar.icsEngine.feedURL != nil {
+                        self.model.calendar.syncWithGoogle()
+                    }
+                    if !self.model.media.isSignedIn && ytm.hasActiveWebView {
+                        ytm.syncSessionFromBrowser()
                     }
                 }
             }
@@ -254,9 +267,8 @@ public final class MorphController: NSObject {
         // Explicitly observe formTracker detection state to guarantee immediate panel resizing
         model.formTracker.$isFormDetected
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] detected in
+            .sink { [weak self] _ in
                 guard let self = self else { return }
-                NSLog("[MORPH-FORM] $isFormDetected sink: detected=%d, isExpanded=%d, currentWidth=%.1f, compactHUDMode=%@", detected ? 1 : 0, self.model.isExpanded ? 1 : 0, self.model.currentWidth, self.model.compactHUDMode.rawValue)
                 guard !self.model.isExpanded else { return }
                 self.resizePanelToRestingState()
             }
