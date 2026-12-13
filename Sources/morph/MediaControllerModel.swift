@@ -3601,7 +3601,7 @@ public final class MediaControllerModel: ObservableObject {
     
     // MARK: - Direct & Browser-Based Authentication & Tab Management
     public func openSignIn() {
-        beginBrowserSignIn(isSwitchingAccount: false)
+        beginBrowserSignIn(isSwitchingAccount: isSignedIn || engine.isSignedIn)
     }
 
     private func beginBrowserSignIn(isSwitchingAccount: Bool) {
@@ -3818,7 +3818,7 @@ public final class MediaControllerModel: ObservableObject {
                     self.refreshPlaylists()
                     self.refreshQuickPicks()
                 } else {
-                    self.browserAuthStatusMessage = "No active session detected. Please sign in via the Morph window or open YouTube Music in your browser."
+                    self.browserAuthStatusMessage = "No active session detected. Please sign in to YouTube Music in your browser, then try again."
                 }
             }
         }

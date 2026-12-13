@@ -3347,10 +3347,7 @@ public struct MorphIslandView: View {
     private var glassCalendarView: some View {
         ZStack(alignment: .topTrailing) {
             Group {
-                if model.calendar.isInlineSignInActive {
-                    glassCalendarInlineSignInView
-                        .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                } else if isAddingGlassEvent {
+                if isAddingGlassEvent {
                     design2FullSpaceAddView
                         .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 } else {
@@ -3392,134 +3389,6 @@ public struct MorphIslandView: View {
         }
     }
     
-    // MARK: - Direct In-Morph Google Calendar Sign-In View (Matches YT Music Inline Sign-In)
-    private var glassCalendarInlineSignInView: some View {
-        VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    if GoogleCalendarEngine.shared.authWebView.canGoBack {
-                        GoogleCalendarEngine.shared.authWebView.goBack()
-                    } else {
-                        model.calendar.cancelInlineSignIn()
-                    }
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
-                }
-                .buttonStyle(.plain)
-                .help("Back")
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    GoogleCalendarEngine.shared.authWebView.reload()
-                }) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.75))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
-                .help("Reload")
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    model.calendar.openCurrentOAuthInBrowser()
-                }) {
-                    Image(systemName: "safari")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.80))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
-                .help("Open in Safari / Default Browser")
-                
-                Spacer()
-                
-                HStack(spacing: 5) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color(hex: "#4285f4"))
-                    Text("Connect Google Calendar")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.90))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule()
-                        .fill(Color.white.opacity(0.10))
-                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
-                )
-                
-                Spacer()
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    model.calendar.cancelInlineSignIn()
-                }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.14)))
-                }
-                .buttonStyle(.plain)
-                .help("Cancel")
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 2)
-            .frame(height: 28)
-            
-            ZStack {
-                MorphYTMInlineWebViewRepresentable(webView: GoogleCalendarEngine.shared.authWebView)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                            .allowsHitTesting(false)
-                    )
-                
-                if model.calendar.isAuthSuccessShowing {
-                    VStack(spacing: 10) {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 36, weight: .semibold))
-                            .foregroundColor(Color(hex: "#34a853"))
-                        Text("Calendar Connected")
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
-                            .foregroundColor(.white)
-                        if let email = model.calendar.lastAuthenticatedEmail {
-                            Text(email)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(.white.opacity(0.75))
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(hex: "#121318").opacity(0.92))
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
-        .onAppear {
-            NSApp.activate(ignoringOtherApps: true)
-            if let ctrl = MorphController.shared {
-                ctrl.panel?.ignoresMouseEvents = false
-                ctrl.panel?.makeKeyAndOrderFront(nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    ctrl.panel?.makeFirstResponder(GoogleCalendarEngine.shared.authWebView)
-                }
-            }
-        }
-    }
-
     // MARK: - Design 2: Calendar View (1D / 3D / W / M, Zero Shared Add Form, Zero Sync Badge)
     private var design2CalendarBentoView: some View {
         let selectedDate = model.glassSelectedDate
@@ -6387,12 +6256,10 @@ public struct MorphIslandView: View {
         .padding(.vertical, 14)
     }
     
-    // MARK: - Music Panel View (460 x 384 pt / 480 pt during inline sign-in)
+    // MARK: - Music Panel View (460 x 384 pt)
     private var glassMusicView: some View {
         ZStack(alignment: .topTrailing) {
-            if model.media.isInlineSignInActive {
-                glassMusicInlineSignInView
-            } else if model.media.isSignedIn {
+            if model.media.isSignedIn {
                 VStack(spacing: 8) {
                     glassMusicHeaderView
                     
@@ -6485,7 +6352,7 @@ public struct MorphIslandView: View {
             
             Button(action: {
                 MorphHaptics.levelChange()
-                model.media.engine.showPlayerWindow()
+                model.media.openInBrowser()
             }) {
                 Image(systemName: "arrow.up.right.square")
                     .font(.system(size: 11, weight: .semibold))
@@ -6499,7 +6366,7 @@ public struct MorphIslandView: View {
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .help("Open YouTube Music Window")
+            .help("Open YouTube Music in Browser")
             
             glassMusicProfileButton
         }
@@ -7416,136 +7283,6 @@ public struct MorphIslandView: View {
             .padding(.bottom, 14)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-    
-    // MARK: - Direct In-Morph Google Sign-In View (No separate external window)
-    private var glassMusicInlineSignInView: some View {
-        VStack(spacing: 6) {
-            // Sleek Top Nav Bar
-            HStack(spacing: 8) {
-                // Back button
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    if YouTubeMusicEngine.shared.effectiveAuthWebView.canGoBack {
-                        YouTubeMusicEngine.shared.effectiveAuthWebView.goBack()
-                    } else {
-                        withAnimation(MorphUniversalAnimation.stateExpansion) {
-                            model.media.isInlineSignInActive = false
-                        }
-                    }
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
-                }
-                .buttonStyle(.plain)
-                .help("Back")
-                
-                // Reload button
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    YouTubeMusicEngine.shared.effectiveAuthWebView.reload()
-                }) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.75))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
-                .help("Reload")
-                
-                // Open in default browser (Safari / Chrome) handoff
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    model.media.openInBrowser()
-                }) {
-                    Image(systemName: "safari")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.80))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.10)))
-                }
-                .buttonStyle(.plain)
-                .help("Open in Safari / Default Browser")
-                
-                Spacer()
-                
-                // Status / Brand badge
-                HStack(spacing: 5) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(Color(hex: "#10b981"))
-                    Text("Sign in with Google")
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
-                        .foregroundColor(.white.opacity(0.90))
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 3.5)
-                .background(
-                    Capsule()
-                        .fill(Color.white.opacity(0.10))
-                        .overlay(Capsule().stroke(Color.white.opacity(0.18), lineWidth: 0.8))
-                )
-                
-                Spacer()
-                
-                // Close button (cancels inline sign in and returns to prompt)
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    withAnimation(MorphUniversalAnimation.stateExpansion) {
-                        model.media.isInlineSignInActive = false
-                    }
-                }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundColor(.white.opacity(0.85))
-                        .frame(width: 24, height: 24)
-                        .background(Circle().fill(Color.white.opacity(0.14)))
-                }
-                .buttonStyle(.plain)
-                .help("Cancel")
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 2)
-            .frame(height: 28)
-            
-            // Web View Container
-            ZStack {
-                MorphYTMInlineWebViewRepresentable(webView: YouTubeMusicEngine.shared.effectiveAuthWebView)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(Color.white.opacity(0.15), lineWidth: 1)
-                            .allowsHitTesting(false)
-                    )
-                
-                if YouTubeMusicEngine.shared.isAuthSuccessShowing {
-                    MorphAuthSuccessView(engine: YouTubeMusicEngine.shared) {
-                        withAnimation(MorphUniversalAnimation.stateExpansion) {
-                            model.media.isInlineSignInActive = false
-                        }
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .transition(.opacity)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .padding(.horizontal, 8)
-        .padding(.bottom, 8)
-        .onAppear {
-            NSApp.activate(ignoringOtherApps: true)
-            if let ctrl = MorphController.shared {
-                ctrl.panel?.ignoresMouseEvents = false
-                ctrl.panel?.makeKeyAndOrderFront(nil)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                    let wv = YouTubeMusicEngine.shared.effectiveAuthWebView
-                    ctrl.panel?.makeFirstResponder(wv)
-                }
-            }
-        }
     }
 }
 

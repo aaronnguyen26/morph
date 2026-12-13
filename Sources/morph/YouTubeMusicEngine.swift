@@ -879,33 +879,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func loadGoogleSignInInline(for email: String? = nil) {
-        self.isWaitingForSignInCompletion = true
-        self.isAuthSuccessShowing = false
-        guard !MorphEnvironment.isTestingEnvironment else { return }
-        let wv = ensureAuthWebView()
-        
-        var signInURLString = "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F&prompt=login"
-        if let explicitEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicitEmail.isEmpty,
-           explicitEmail.contains("@") {
-            let encoded = explicitEmail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? explicitEmail
-            signInURLString += "&Email=\(encoded)"
-        }
-        guard let url = URL(string: signInURLString) else { return }
-        
-        // Purge accounts.google.com cookies before loading to prevent automated account bypass
-        let store = wv.configuration.websiteDataStore.httpCookieStore
-        Task { @MainActor in
-            let cookies = await store.allCookies()
-            for cookie in cookies where cookie.domain.contains("accounts.google.com") {
-                await store.deleteCookie(cookie)
-            }
-            wv.load(URLRequest(url: url))
-        }
+        openSignInInBrowser(for: email)
     }
     
     public func loadGoogleSignIn(for email: String? = nil) {
-        loadGoogleSignInInline(for: email)
+        openSignInInBrowser(for: email)
     }
     
     public func goBack() {
@@ -4092,11 +4070,17 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     
     /// Opens the Google / YouTube Music sign-in page in the user's external web browser.
     /// Once signed in, the user can close the browser tab, and Morph will wire YouTube Music directly.
-    public func openSignInInBrowser() {
-        let signInURLString = "https://accounts.google.com/ServiceLogin?service=youtube&passive=true&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+    public func openSignInInBrowser(for email: String? = nil) {
+        var signInURLString = "https://accounts.google.com/AccountChooser?service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F"
+        if let explicitEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicitEmail.isEmpty,
+           explicitEmail.contains("@") {
+            let encoded = explicitEmail.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? explicitEmail
+            signInURLString += "&Email=\(encoded)"
+        }
         guard let url = URL(string: signInURLString) else { return }
         didOpenBrowserForSignIn = true
-        openInSystemBrowser(url: url)
+        openInSystemBrowser(url: url, activate: true)
     }
     
     /// Closes any `music.youtube.com` or `accounts.google.com` tab in a running browser
@@ -4156,10 +4140,10 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     /// Opens YouTube Music directly in the external web browser.
     public func openYouTubeMusicInBrowser() {
         guard let url = URL(string: kYTMURL) else { return }
-        openInSystemBrowser(url: url)
+        openInSystemBrowser(url: url, activate: true)
     }
     
-    private func openInSystemBrowser(url: URL) {
+    private func openInSystemBrowser(url: URL, activate: Bool = true) {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         
         // Reuse existing browser tab if one is already open to decrease tab clutter
@@ -4169,7 +4153,7 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
         
         if let defaultBrowserAppURL = NSWorkspace.shared.urlForApplication(toOpen: url) {
             let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
+            config.activates = activate
             NSWorkspace.shared.open([url], withApplicationAt: defaultBrowserAppURL, configuration: config, completionHandler: nil)
         } else {
             NSWorkspace.shared.open(url)
@@ -4464,22 +4448,11 @@ public final class YouTubeMusicEngine: NSObject, ObservableObject, WKScriptMessa
     }
     
     public func showPlayerWindow() {
+        // Embedded YouTube Music sign-in/player NSWindow is disabled;
+        // always open YouTube Music in the user's default browser instead.
+        self.isPlayerWindowVisible = false
         guard !MorphEnvironment.isTestingEnvironment else { return }
-        self.isAuthSuccessShowing = false
-        self.webView.alphaValue = 1.0
-        self.webView.isHidden = false
-        let win = ensurePlayerWindow()
-        // Ensure frontmost z-order above Morph Island
-        win.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 2)
-        win.center()
-        win.ignoresMouseEvents = false
-        win.alphaValue = 1.0
-        win.makeKeyAndOrderFront(nil)
-        win.orderFrontRegardless()
-        NSApp.activate(ignoringOtherApps: true)
-        self.isPlayerWindowVisible = true
-        // Smoothly collapse Morph Island so the user's attention is focused on the login window
-        MorphController.shared?.model.setGlassIslandState(.idle)
+        openYouTubeMusicInBrowser()
     }
     
     public func hidePlayerWindow() {
