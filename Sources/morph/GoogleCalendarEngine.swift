@@ -187,19 +187,7 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     }
     
     public func loadGoogleSignIn(hintEmail: String? = nil) {
-        let effectiveEmail = (hintEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-            ? hintEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
-            : configuredUserEmail
-        var signInURL = "https://accounts.google.com/ServiceLogin?service=cl&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
-        if let email = effectiveEmail, !email.isEmpty {
-            let escaped = email.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? email
-            signInURL = "https://accounts.google.com/AccountChooser?Email=\(escaped)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
-        }
-        if let url = URL(string: signInURL) {
-            currentURLString = url.absoluteString
-            webView.load(URLRequest(url: url))
-        }
-        showCalendarWindow()
+        openGoogleSignInInBrowser(hintEmail: hintEmail)
     }
     
     public func goBack() {
@@ -229,16 +217,19 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         }
     }
     
-    public func openGoogleSignInInBrowser() {
+    public func openGoogleSignInInBrowser(hintEmail: String? = nil) {
+        let effectiveEmail = (hintEmail?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? hintEmail?.trimmingCharacters(in: .whitespacesAndNewlines)
+            : configuredUserEmail
         let signInURL: String
-        if let email = configuredUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+        if let email = effectiveEmail, !email.isEmpty {
             let escaped = email.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? email
             signInURL = "https://accounts.google.com/AccountChooser?Email=\(escaped)&continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
         } else {
             signInURL = "https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fcalendar.google.com%2Fcalendar%2Fr"
         }
         guard let url = URL(string: signInURL) else { return }
-        openInSystemBrowser(url: url)
+        openInSystemBrowser(url: url, activate: true)
     }
     
     public func openGoogleCalendarInBrowser() {
@@ -250,14 +241,14 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
             targetURLString = "https://calendar.google.com/calendar/r"
         }
         guard let url = URL(string: targetURLString) else { return }
-        openInSystemBrowser(url: url)
+        openInSystemBrowser(url: url, activate: true)
     }
     
     private static var isTestingEnvironment: Bool {
         return MorphEnvironment.isTestingEnvironment
     }
     
-    private func openInSystemBrowser(url: URL) {
+    private func openInSystemBrowser(url: URL, activate: Bool = true) {
         // Never trigger external browser launches or AppleScripts during unit tests!
         guard !Self.isTestingEnvironment else { return }
         
@@ -268,7 +259,7 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
         
         if let defaultBrowserAppURL = NSWorkspace.shared.urlForApplication(toOpen: url) {
             let config = NSWorkspace.OpenConfiguration()
-            config.activates = false
+            config.activates = activate
             NSWorkspace.shared.open([url], withApplicationAt: defaultBrowserAppURL, configuration: config, completionHandler: nil)
         } else {
             NSWorkspace.shared.open(url)
@@ -381,29 +372,11 @@ public final class GoogleCalendarEngine: NSObject, ObservableObject, WKNavigatio
     }
     
     public func showCalendarWindow() {
-        let win = ensureCalendarWindow()
-        if let email = configuredUserEmail, !email.isEmpty {
-            win.title = "Google Calendar — Morph (\(email))"
-        } else {
-            win.title = "Google Calendar — Morph Engine"
-        }
-        
-        // Re-attach webView to popout window container if needed
-        if let container = win.contentView, webView.superview != container {
-            let toolbarHeight: CGFloat = 42
-            webView.removeFromSuperview()
-            webView.frame = NSRect(x: 0, y: 0, width: container.bounds.width, height: container.bounds.height - toolbarHeight)
-            webView.autoresizingMask = [.width, .height]
-            container.addSubview(webView, positioned: .below, relativeTo: nil)
-        }
-        
+        // Embedded "Google Calendar — Morph Engine" window is disabled;
+        // always open Google Calendar in the user's default browser instead.
+        self.isCalendarWindowVisible = false
         if !Self.isTestingEnvironment {
-            win.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: false)
-        }
-        self.isCalendarWindowVisible = true
-        if webView.url == nil && !Self.isTestingEnvironment {
-            refresh()
+            openGoogleCalendarInBrowser()
         }
     }
     

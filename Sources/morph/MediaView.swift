@@ -94,14 +94,6 @@ public struct MediaView: View {
                 ))
                 .zIndex(999)
             }
-            
-            if media.isInlineSignInActive {
-                classicInlineSignInOverlay
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 4)
-                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
-                    .zIndex(1000)
-            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { media.isVisualizerActive = true }
@@ -114,163 +106,6 @@ public struct MediaView: View {
             isScrubbingVolume = false
             volumeDragValue = nil
         }
-    }
-    
-    // MARK: - Classic Mode Inline Sign-In Overlay
-    private var classicInlineSignInOverlay: some View {
-        VStack(spacing: 4) {
-            HStack(spacing: 6) {
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    if media.engine.effectiveAuthWebView.canGoBack {
-                        media.engine.effectiveAuthWebView.goBack()
-                    } else {
-                        dismissInlineSignIn()
-                    }
-                }) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .frame(width: 20, height: 20)
-                        .background(theme.cardBackgroundElevated)
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .help("Back")
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    media.engine.effectiveAuthWebView.reload()
-                }) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 8.5, weight: .semibold))
-                        .foregroundColor(theme.textSecondary)
-                        .frame(width: 20, height: 20)
-                        .background(theme.cardBackground)
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .help("Reload")
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    media.openInBrowser()
-                }) {
-                    Image(systemName: "safari")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(theme.textSecondary)
-                        .frame(width: 20, height: 20)
-                        .background(theme.cardBackground)
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .help("Open in Safari / Default Browser")
-                
-                Spacer()
-                
-                HStack(spacing: 4) {
-                    Image(systemName: "lock.shield.fill")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(Color(hex: "#10b981"))
-                    Text("Sign in with Google")
-                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                        .foregroundColor(theme.textPrimary)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background(theme.cardBackgroundElevated)
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
-                
-                Spacer()
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    dismissInlineSignIn()
-                    media.engine.showPlayerWindow()
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "macwindow")
-                            .font(.system(size: 8, weight: .semibold))
-                        Text("Window")
-                            .font(.system(size: 8, weight: .semibold))
-                    }
-                    .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(theme.cardBackgroundElevated)
-                    .clipShape(Capsule())
-                    .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .help("Open YouTube Music Window")
-                
-                Button(action: {
-                    MorphHaptics.levelChange()
-                    dismissInlineSignIn()
-                }) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(theme.textPrimary)
-                        .frame(width: 20, height: 20)
-                        .background(theme.cardBackgroundElevated)
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(theme.hairlineBorder, lineWidth: 0.5))
-                }
-                .buttonStyle(.plain)
-                .help("Cancel")
-            }
-            .padding(.horizontal, 8)
-            .padding(.top, 4)
-            
-            ZStack {
-                MorphYTMInlineWebViewRepresentable(webView: media.engine.effectiveAuthWebView)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(theme.hairlineBorder, lineWidth: 0.8)
-                            .allowsHitTesting(false)
-                    )
-                
-                if media.engine.isAuthSuccessShowing {
-                    MorphAuthSuccessView(engine: media.engine) {
-                        dismissInlineSignIn()
-                    }
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .transition(.opacity)
-                }
-            }
-            .padding(.horizontal, 6)
-            .padding(.bottom, 6)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(theme.liquidGlassCard)
-                .background(.ultraThinMaterial)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(theme.liquidGlassSpecularBorder, lineWidth: 1)
-        )
-        .onAppear {
-            activatePanelFocus()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                MorphController.shared?.panel?.makeFirstResponder(media.engine.effectiveAuthWebView)
-            }
-        }
-    }
-    
-    private func dismissInlineSignIn() {
-        withAnimation(MorphUniversalAnimation.stateExpansion) {
-            media.isInlineSignInActive = false
-        }
-        media.isWaitingForBrowserSignIn = false
-        media.engine.isWaitingForSignInCompletion = false
     }
     
     // MARK: - Left Deck (Now Playing Engine)
@@ -921,7 +756,7 @@ public struct MediaView: View {
             if media.isSignedIn {
                 HStack(spacing: 3) {
                     Button(action: {
-                        media.engine.showPlayerWindow()
+                        media.openInBrowser()
                     }) {
                         HStack(spacing: 2) {
                             Image(systemName: "checkmark.circle.fill")
@@ -937,7 +772,7 @@ public struct MediaView: View {
                         .overlay(Capsule().stroke(theme.hairlineBorder, lineWidth: 0.5))
                     }
                     .buttonStyle(.plain)
-                    .help("Open YouTube Music Engine Window")
+                    .help("Open YouTube Music in Browser")
                     
                     Button(action: {
                         withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {

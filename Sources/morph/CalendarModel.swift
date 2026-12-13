@@ -607,10 +607,10 @@ public final class CalendarModel: ObservableObject {
         accountAuthError = nil
         
         // Zero-setup fallback: when no OAuth client JSON/env is configured,
-        // use Morph's built-in WebKit Google Calendar session directly instead of failing.
+        // open Google Calendar sign-in in the user's default browser.
         if !apiBridge.hasOAuthClientConfig {
             if !Self.isTestingEnvironment {
-                engine.loadGoogleSignIn(hintEmail: hintEmail)
+                engine.openGoogleSignInInBrowser(hintEmail: hintEmail)
             }
             return nil
         }
@@ -665,7 +665,23 @@ public final class CalendarModel: ObservableObject {
         }
         
         if !apiBridge.hasOAuthClientConfig {
-            engine.loadGoogleSignIn(hintEmail: hintEmail)
+            engine.openGoogleSignInInBrowser(hintEmail: hintEmail)
+            isAddingAccountOAuth = true
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                let initialAccountCount = self.accounts.count
+                let wasSignedIn = self.isSignedIn
+                for _ in 0..<60 {
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, self.isAddingAccountOAuth else { return }
+                    await self.syncGoogleCalendarAndApiAsync()
+                    if (!wasSignedIn && self.isSignedIn) || self.accounts.count > initialAccountCount {
+                        self.isAddingAccountOAuth = false
+                        return
+                    }
+                }
+                self.isAddingAccountOAuth = false
+            }
             return
         }
         
@@ -1204,8 +1220,7 @@ public final class CalendarModel: ObservableObject {
     }
     
     public func signInWithGoogle() {
-        // 1. Open Google sign-in directly in Morph's Calendar Engine window and browser fallback
-        engine.loadGoogleSignIn()
+        // 1. Open Google sign-in directly in the user's default browser
         engine.openGoogleSignInInBrowser()
         
         // 2. Automatically sync Google API bridge and Chrome accounts without touching Mac Calendar
