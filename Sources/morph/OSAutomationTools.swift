@@ -729,7 +729,7 @@ public enum OSAutomationTools {
 
     // MARK: - Apps, Browser & Email
 
-    /// Opens a macOS application by name (e.g. `"Safari"`, `"Notes"`).
+    /// Opens a macOS application by name (e.g. `"Notes"`, `"Terminal"`, `"Google Chrome"`).
     public static func openApp(name: String) -> AgentToolResult {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1124,91 +1124,319 @@ public enum OSAutomationTools {
 
     // MARK: - Browser Page Reader & Silent Screen Vision (No Accessibility Required)
 
-    private static let supportedBrowsers: [(appName: String, aliases: [String])] = [
-        ("Safari", ["safari", "com.apple.safari"]),
-        ("Google Chrome", ["google chrome", "chrome", "com.google.chrome"]),
-        ("Arc", ["arc", "company.thebrowser.browser"]),
-        ("Brave Browser", ["brave browser", "brave", "com.brave.browser"]),
-        ("Microsoft Edge", ["microsoft edge", "edge", "com.microsoft.edgemac"])
+    public enum BrowserAutomationKind: String, Sendable, Equatable {
+        case safari
+        case chromium
+        case fallbackOnly
+    }
+
+    public struct BrowserCandidate: Sendable, Equatable {
+        public let appName: String
+        public let bundleIdentifier: String?
+
+        public init(appName: String, bundleIdentifier: String? = nil) {
+            self.appName = appName
+            self.bundleIdentifier = bundleIdentifier
+        }
+    }
+
+    public struct BrowserTarget: Sendable, Equatable {
+        public let appName: String
+        public let bundleIdentifier: String?
+        public let kind: BrowserAutomationKind
+
+        public init(appName: String, bundleIdentifier: String?, kind: BrowserAutomationKind) {
+            self.appName = appName
+            self.bundleIdentifier = bundleIdentifier
+            self.kind = kind
+        }
+    }
+
+    public enum BrowserResolutionError: Error, Sendable, Equatable {
+        case unsupportedBrowser(requested: String)
+        case noRunningBrowser(defaultBrowserName: String?)
+
+        public var message: String {
+            switch self {
+            case .unsupportedBrowser(let requested):
+                return "Unsupported browser '\(requested)'. Supported browsers: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox, Zen."
+            case .noRunningBrowser(let defaultBrowserName):
+                if let defaultBrowserName, !defaultBrowserName.isEmpty {
+                    return "No supported browser is currently running (configured default browser: \(defaultBrowserName))."
+                }
+                return "No supported browser is currently running."
+            }
+        }
+    }
+
+    private struct BrowserDescriptor: Sendable {
+        let appName: String
+        let bundleIdentifiers: [String]
+        let aliases: [String]
+        let kind: BrowserAutomationKind
+    }
+
+    private static let knownBrowsers: [BrowserDescriptor] = [
+        BrowserDescriptor(
+            appName: "Google Chrome",
+            bundleIdentifiers: ["com.google.chrome"],
+            aliases: ["google chrome", "chrome"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Google Chrome Canary",
+            bundleIdentifiers: ["com.google.chrome.canary"],
+            aliases: ["google chrome canary", "chrome canary"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Arc",
+            bundleIdentifiers: ["company.thebrowser.browser"],
+            aliases: ["arc"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Dia",
+            bundleIdentifiers: ["company.thebrowser.dia"],
+            aliases: ["dia"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Brave Browser",
+            bundleIdentifiers: ["com.brave.browser"],
+            aliases: ["brave browser", "brave"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Microsoft Edge",
+            bundleIdentifiers: ["com.microsoft.edgemac"],
+            aliases: ["microsoft edge", "edge"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Vivaldi",
+            bundleIdentifiers: ["com.vivaldi.vivaldi"],
+            aliases: ["vivaldi"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Opera",
+            bundleIdentifiers: ["com.operasoftware.opera"],
+            aliases: ["opera"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Chromium",
+            bundleIdentifiers: ["org.chromium.chromium"],
+            aliases: ["chromium"],
+            kind: .chromium
+        ),
+        BrowserDescriptor(
+            appName: "Safari",
+            bundleIdentifiers: ["com.apple.safari"],
+            aliases: ["safari"],
+            kind: .safari
+        ),
+        BrowserDescriptor(
+            appName: "Safari Technology Preview",
+            bundleIdentifiers: ["com.apple.safaritechnologypreview"],
+            aliases: ["safari technology preview"],
+            kind: .safari
+        ),
+        BrowserDescriptor(
+            appName: "Firefox",
+            bundleIdentifiers: ["org.mozilla.firefox"],
+            aliases: ["firefox"],
+            kind: .fallbackOnly
+        ),
+        BrowserDescriptor(
+            appName: "Firefox Developer Edition",
+            bundleIdentifiers: ["org.mozilla.firefoxdeveloperedition"],
+            aliases: ["firefox developer edition"],
+            kind: .fallbackOnly
+        ),
+        BrowserDescriptor(
+            appName: "Zen",
+            bundleIdentifiers: ["app.zen-browser.zen"],
+            aliases: ["zen", "zen browser"],
+            kind: .fallbackOnly
+        ),
+        BrowserDescriptor(
+            appName: "Orion",
+            bundleIdentifiers: ["com.kagi.kagimacos"],
+            aliases: ["orion"],
+            kind: .fallbackOnly
+        )
     ]
 
-    private static func resolveSupportedBrowser(named name: String?) -> String? {
+    /// Extracts a `BrowserCandidate` from an application bundle URL returned by `NSWorkspace.urlForApplication(toOpen:)`.
+    public static func browserCandidate(fromApplicationURL appURL: URL) -> BrowserCandidate? {
+        let bundle = Bundle(url: appURL)
+        let bundleID = bundle?.bundleIdentifier
+        let infoName = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+        let fallbackName = appURL.deletingPathExtension().lastPathComponent
+        let rawName = (infoName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? infoName!
+            : fallbackName
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return BrowserCandidate(appName: trimmed, bundleIdentifier: bundleID)
+    }
+
+    /// Resolves the user's configured default web browser via `NSWorkspace.shared.urlForApplication(toOpen:)`.
+    public static func defaultBrowserCandidate(
+        appURLProvider: () -> URL? = {
+            guard let probeURL = URL(string: "https://example.com") else { return nil }
+            return NSWorkspace.shared.urlForApplication(toOpen: probeURL)
+        }
+    ) -> BrowserCandidate? {
+        guard let appURL = appURLProvider() else { return nil }
+        return browserCandidate(fromApplicationURL: appURL)
+    }
+
+    private static func matchKnownBrowser(named name: String?) -> BrowserDescriptor? {
         guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return nil
         }
         let lower = raw.lowercased()
-        for browser in supportedBrowsers {
-            if browser.appName.lowercased() == lower || browser.aliases.contains(lower) {
-                return browser.appName
+        for browser in knownBrowsers {
+            if browser.appName.lowercased() == lower
+                || browser.bundleIdentifiers.contains(lower)
+                || browser.aliases.contains(lower) {
+                return browser
             }
         }
-        for browser in supportedBrowsers {
-            if browser.aliases.contains(where: { lower.contains($0) }) || lower.contains(browser.appName.lowercased()) {
-                return browser.appName
+        for browser in knownBrowsers {
+            if browser.bundleIdentifiers.contains(where: { lower.contains($0) })
+                || browser.aliases.contains(where: { lower.contains($0) })
+                || lower.contains(browser.appName.lowercased()) {
+                return browser
             }
         }
         return nil
     }
 
-    private static func activeOrRunningBrowserName() async -> (frontmostBrowser: String?, runningBrowser: String?) {
-        await MainActor.run {
-            let front = NSWorkspace.shared.frontmostApplication
-            let frontMatch = resolveSupportedBrowser(named: front?.localizedName)
-                ?? resolveSupportedBrowser(named: front?.bundleIdentifier)
-
-            var runningMatch: String? = frontMatch
-            if runningMatch == nil {
-                let runningApps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
-                for browser in supportedBrowsers {
-                    if runningApps.contains(where: {
-                        resolveSupportedBrowser(named: $0.localizedName) == browser.appName ||
-                        resolveSupportedBrowser(named: $0.bundleIdentifier) == browser.appName
-                    }) {
-                        runningMatch = browser.appName
-                        break
-                    }
-                }
-            }
-            return (frontMatch, runningMatch)
+    private static func matchKnownBrowser(candidate: BrowserCandidate) -> BrowserDescriptor? {
+        if let bundleID = candidate.bundleIdentifier,
+           let byBundle = matchKnownBrowser(named: bundleID) {
+            return byBundle
         }
+        return matchKnownBrowser(named: candidate.appName)
     }
 
-    /// Reads the active tab's URL, title, and visible page text from Safari, Google Chrome,
-    /// Arc, Brave Browser, or Microsoft Edge using AppleScript (zero Accessibility permission required).
-    public static func readBrowserPage(appName: String? = nil) async -> AgentToolResult {
-        if MorphEnvironment.isTestingEnvironment {
-            let target = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return AgentToolResult(
-                success: true,
-                output: "[TestMode] Read browser page for \(target?.isEmpty == false ? target! : "active browser")."
+    private static func candidatesMatch(_ lhs: BrowserCandidate, _ rhs: BrowserCandidate) -> Bool {
+        if let lBundle = lhs.bundleIdentifier?.lowercased(),
+           let rBundle = rhs.bundleIdentifier?.lowercased(),
+           !lBundle.isEmpty, lBundle == rBundle {
+            return true
+        }
+        return lhs.appName.compare(rhs.appName, options: .caseInsensitive) == .orderedSame
+    }
+
+    private static func target(from candidate: BrowserCandidate) -> BrowserTarget {
+        if let known = matchKnownBrowser(candidate: candidate) {
+            return BrowserTarget(
+                appName: known.appName,
+                bundleIdentifier: candidate.bundleIdentifier ?? known.bundleIdentifiers.first,
+                kind: known.kind
             )
         }
+        return BrowserTarget(
+            appName: candidate.appName,
+            bundleIdentifier: candidate.bundleIdentifier,
+            kind: .fallbackOnly
+        )
+    }
 
-        let targetBrowser: String
+    /// Resolves which browser `read_browser_page` should target:
+    /// 1) Explicit `appName` if provided,
+    /// 2) Frontmost application if it is a known browser or the user's configured default browser,
+    /// 3) The user's configured default browser if it is currently running,
+    /// 4) Any other currently running known browser.
+    public static func resolveBrowserTarget(
+        appName: String? = nil,
+        frontmostApp: BrowserCandidate?,
+        defaultBrowser: BrowserCandidate?,
+        runningApps: [BrowserCandidate]
+    ) -> Result<BrowserTarget, BrowserResolutionError> {
         if let requested = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
-            guard let resolved = resolveSupportedBrowser(named: requested) else {
-                return AgentToolResult(
-                    success: false,
-                    output: "Unsupported browser '\(requested)'. Supported browsers: Safari, Google Chrome, Arc, Brave Browser, Microsoft Edge."
-                )
+            if let known = matchKnownBrowser(named: requested) {
+                return .success(BrowserTarget(
+                    appName: known.appName,
+                    bundleIdentifier: known.bundleIdentifiers.first,
+                    kind: known.kind
+                ))
             }
-            targetBrowser = resolved
-        } else {
-            let detected = await activeOrRunningBrowserName()
-            guard let resolved = detected.frontmostBrowser ?? detected.runningBrowser else {
-                return AgentToolResult(
-                    success: false,
-                    output: "No supported browser (Safari, Google Chrome, Arc, Brave Browser, Microsoft Edge) is currently running."
-                )
+            if let defaultBrowser,
+               (defaultBrowser.appName.compare(requested, options: .caseInsensitive) == .orderedSame
+                || defaultBrowser.bundleIdentifier?.compare(requested, options: .caseInsensitive) == .orderedSame) {
+                return .success(target(from: defaultBrowser))
             }
-            targetBrowser = resolved
+            return .failure(.unsupportedBrowser(requested: requested))
         }
 
-        let separator = "---MORPH_PAGE_FIELD---"
-        let script: String
-        if targetBrowser == "Safari" {
-            script = """
-            tell application "Safari"
+        if let frontmostApp {
+            if let knownFront = matchKnownBrowser(candidate: frontmostApp) {
+                return .success(BrowserTarget(
+                    appName: knownFront.appName,
+                    bundleIdentifier: frontmostApp.bundleIdentifier ?? knownFront.bundleIdentifiers.first,
+                    kind: knownFront.kind
+                ))
+            }
+            if let defaultBrowser, candidatesMatch(frontmostApp, defaultBrowser) {
+                return .success(target(from: frontmostApp))
+            }
+        }
+
+        if let defaultBrowser,
+           runningApps.contains(where: { candidatesMatch($0, defaultBrowser) }) {
+            return .success(target(from: defaultBrowser))
+        }
+
+        for running in runningApps {
+            if let known = matchKnownBrowser(candidate: running) {
+                return .success(BrowserTarget(
+                    appName: known.appName,
+                    bundleIdentifier: running.bundleIdentifier ?? known.bundleIdentifiers.first,
+                    kind: known.kind
+                ))
+            }
+        }
+
+        return .failure(.noRunningBrowser(defaultBrowserName: defaultBrowser?.appName))
+    }
+
+    @MainActor
+    private static func liveBrowserEnvironment() -> (
+        frontmostApp: BrowserCandidate?,
+        defaultBrowser: BrowserCandidate?,
+        runningApps: [BrowserCandidate]
+    ) {
+        let front = NSWorkspace.shared.frontmostApplication.flatMap { app -> BrowserCandidate? in
+            let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !name.isEmpty || app.bundleIdentifier != nil else { return nil }
+            return BrowserCandidate(appName: name.isEmpty ? (app.bundleIdentifier ?? "") : name, bundleIdentifier: app.bundleIdentifier)
+        }
+        let defaultCandidate = defaultBrowserCandidate()
+        let running = NSWorkspace.shared.runningApplications
+            .filter { !$0.isTerminated }
+            .compactMap { app -> BrowserCandidate? in
+                let name = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                guard !name.isEmpty || app.bundleIdentifier != nil else { return nil }
+                return BrowserCandidate(appName: name.isEmpty ? (app.bundleIdentifier ?? "") : name, bundleIdentifier: app.bundleIdentifier)
+            }
+        return (front, defaultCandidate, running)
+    }
+
+    private static let browserPageFieldSeparator = "---MORPH_PAGE_FIELD---"
+
+    /// Builds the AppleScript used to read the active tab for Safari or Chromium-based browsers.
+    public static func browserReadAppleScript(for target: BrowserTarget) -> String? {
+        switch target.kind {
+        case .safari:
+            return """
+            tell application "\(target.appName)"
                 if (count of windows) = 0 then return "__NO_WINDOW__"
                 set tabURL to ""
                 set tabTitle to ""
@@ -1222,12 +1450,12 @@ public enum OSAutomationTools {
                 try
                     set tabText to text of current tab of front window
                 end try
-                return tabURL & linefeed & "\(separator)" & linefeed & tabTitle & linefeed & "\(separator)" & linefeed & tabText
+                return tabURL & linefeed & "\(browserPageFieldSeparator)" & linefeed & tabTitle & linefeed & "\(browserPageFieldSeparator)" & linefeed & tabText
             end tell
             """
-        } else {
-            script = """
-            tell application "\(targetBrowser)"
+        case .chromium:
+            return """
+            tell application "\(target.appName)"
                 if (count of windows) = 0 then return "__NO_WINDOW__"
                 set tabURL to ""
                 set tabTitle to ""
@@ -1241,34 +1469,95 @@ public enum OSAutomationTools {
                 try
                     set tabText to execute active tab of front window javascript "document.body ? document.body.innerText : ''"
                 end try
-                return tabURL & linefeed & "\(separator)" & linefeed & tabTitle & linefeed & "\(separator)" & linefeed & tabText
+                return tabURL & linefeed & "\(browserPageFieldSeparator)" & linefeed & tabTitle & linefeed & "\(browserPageFieldSeparator)" & linefeed & tabText
             end tell
             """
+        case .fallbackOnly:
+            return nil
+        }
+    }
+
+    /// Reads the active tab's URL, title, and visible page text from the frontmost or default main browser
+    /// (Chrome, Arc, Brave, Edge, Dia, Vivaldi, Opera, Safari, Firefox, etc.), falling back to Accessibility
+    /// and screen reading when AppleScript JS is unsupported or unavailable.
+    public static func readBrowserPage(appName: String? = nil) async -> AgentToolResult {
+        if MorphEnvironment.isTestingEnvironment {
+            let target = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Read browser page for \(target?.isEmpty == false ? target! : "active browser")."
+            )
         }
 
-        let rawOutput = await Task.detached(priority: .userInitiated) {
-            MorphAppleScriptRunner.run(script, timeout: 4.0)
-        }.value
+        let env = await MainActor.run { liveBrowserEnvironment() }
+        return await readBrowserPage(
+            appName: appName,
+            frontmostApp: env.frontmostApp,
+            defaultBrowser: env.defaultBrowser,
+            runningApps: env.runningApps,
+            appleScriptRunner: { script in
+                await Task.detached(priority: .userInitiated) {
+                    MorphAppleScriptRunner.run(script, timeout: 4.0)
+                }.value
+            },
+            fallbackReader: { browserName in
+                await fallbackReadBrowserWithoutAppleScript(browserName: browserName)
+            }
+        )
+    }
 
-        guard let output = rawOutput else {
+    /// Testable core implementation of `readBrowserPage` with injectable browser environment,
+    /// AppleScript runner, and AX/screen-reading fallback.
+    public static func readBrowserPage(
+        appName: String? = nil,
+        frontmostApp: BrowserCandidate?,
+        defaultBrowser: BrowserCandidate?,
+        runningApps: [BrowserCandidate],
+        appleScriptRunner: @Sendable (String) async -> String?,
+        fallbackReader: @Sendable (String) async -> AgentToolResult
+    ) async -> AgentToolResult {
+        let resolution = resolveBrowserTarget(
+            appName: appName,
+            frontmostApp: frontmostApp,
+            defaultBrowser: defaultBrowser,
+            runningApps: runningApps
+        )
+
+        let target: BrowserTarget
+        switch resolution {
+        case .success(let resolved):
+            target = resolved
+        case .failure(let error):
+            return AgentToolResult(success: false, output: error.message)
+        }
+
+        guard let script = browserReadAppleScript(for: target) else {
+            return await fallbackReader(target.appName)
+        }
+
+        guard let output = await appleScriptRunner(script) else {
+            let fallback = await fallbackReader(target.appName)
+            if fallback.success {
+                return fallback
+            }
             return AgentToolResult(
                 success: false,
-                output: "Failed to read active tab from \(targetBrowser) via AppleScript."
+                output: "Failed to read active tab from \(target.appName) via AppleScript."
             )
         }
 
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed == "__NO_WINDOW__" {
-            return AgentToolResult(success: false, output: "\(targetBrowser) has no open windows.")
+            return AgentToolResult(success: false, output: "\(target.appName) has no open windows.")
         }
 
-        let parts = output.components(separatedBy: "\n\(separator)\n")
+        let parts = output.components(separatedBy: "\n\(browserPageFieldSeparator)\n")
         let url = (parts.indices.contains(0) ? parts[0] : "").trimmingCharacters(in: .whitespacesAndNewlines)
         let title = (parts.indices.contains(1) ? parts[1] : "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawText = (parts.indices.contains(2) ? parts[2] : "").trimmingCharacters(in: .whitespacesAndNewlines)
         let textSection: String
         if rawText.isEmpty {
-            if targetBrowser == "Safari" {
+            if target.kind == .safari {
                 textSection = "(no visible text returned)"
             } else {
                 textSection = "(visible text unavailable — enable View > Developer > Allow JavaScript from Apple Events for full DOM text)"
@@ -1280,11 +1569,47 @@ public enum OSAutomationTools {
         return AgentToolResult(
             success: true,
             output: """
-            browser: \(targetBrowser)
+            browser: \(target.appName)
             url: \(url.isEmpty ? "(unknown)" : url)
             title: \(title.isEmpty ? "(untitled)" : title)
             text:
             \(textSection)
+            """
+        )
+    }
+
+    private static func fallbackReadBrowserWithoutAppleScript(browserName: String) async -> AgentToolResult {
+        var sections: [String] = []
+        if MorphPermissionCoordinator.shared.isAccessibilityTrusted() {
+            let axRes = await MainActor.run {
+                inspectUIElementsWithAccessibility(appName: browserName, maxElements: 40)
+            }
+            if axRes.success {
+                sections.append("[Accessibility]\n\(axRes.output)")
+            }
+        }
+
+        let visionRes = await readScreenVision(
+            question: "Read the active URL, page title, and visible page content for \(browserName).",
+            includeVision: false
+        )
+        if visionRes.success {
+            sections.append("[Screen Reading]\n\(visionRes.output)")
+        }
+
+        guard !sections.isEmpty else {
+            return AgentToolResult(
+                success: false,
+                output: "Could not read \(browserName) via Accessibility or screen reading: \(visionRes.output)"
+            )
+        }
+
+        return AgentToolResult(
+            success: true,
+            output: """
+            browser: \(browserName)
+            method: fallback (accessibility/screen reading)
+            \(sections.joined(separator: "\n\n"))
             """
         )
     }
@@ -1614,14 +1939,40 @@ public enum OSAutomationTools {
     }
 
     private static func fallbackInspectWithoutAccessibility(appName: String?) async -> AgentToolResult {
-        let requestedBrowser = resolveSupportedBrowser(named: appName)
-        let detected = await activeOrRunningBrowserName()
-        let browserToRead: String? = requestedBrowser ?? (appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false ? detected.frontmostBrowser : nil)
+        let env = await MainActor.run { liveBrowserEnvironment() }
+        let requestedTarget: BrowserTarget? = {
+            guard let requested = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty else {
+                return nil
+            }
+            if case .success(let resolved) = resolveBrowserTarget(
+                appName: requested,
+                frontmostApp: env.frontmostApp,
+                defaultBrowser: env.defaultBrowser,
+                runningApps: env.runningApps
+            ) {
+                return resolved
+            }
+            return nil
+        }()
+
+        let frontmostBrowserTarget: BrowserTarget? = {
+            guard appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false,
+                  let frontmost = env.frontmostApp else {
+                return nil
+            }
+            if matchKnownBrowser(candidate: frontmost) != nil
+                || (env.defaultBrowser != nil && candidatesMatch(frontmost, env.defaultBrowser!)) {
+                return target(from: frontmost)
+            }
+            return nil
+        }()
+
+        let browserTarget = requestedTarget ?? frontmostBrowserTarget
 
         let visionQuestion = "List the visible content, profile details, and interactive UI elements with approximate positions"
 
-        if let browser = browserToRead {
-            async let browserResult = readBrowserPage(appName: browser)
+        if let browser = browserTarget, browser.kind != .fallbackOnly {
+            async let browserResult = readBrowserPage(appName: browser.appName)
             async let visionResult = readScreenVision(question: visionQuestion)
             let (bRes, vRes) = await (browserResult, visionResult)
 
