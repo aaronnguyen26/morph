@@ -124,6 +124,7 @@ public final class AgentRunner: ObservableObject {
 
     private let client: OllamaClient
     private let maxSteps: Int
+    private let brainStore: SecondBrainStore
     private let toolDefinitionsProvider: ToolDefinitionsProvider
     private let irreversibleChecker: IrreversibleChecker
     private let toolExecutor: ToolExecutor
@@ -137,19 +138,21 @@ public final class AgentRunner: ObservableObject {
     public init(
         client: OllamaClient = OllamaClient(),
         maxSteps: Int = 12,
+        brainStore: SecondBrainStore = .shared,
         toolDefinitionsProvider: @escaping ToolDefinitionsProvider = { AgentToolRegistry.ollamaTools() },
         irreversibleChecker: @escaping IrreversibleChecker = { name, args in
             AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
         },
-        toolExecutor: @escaping ToolExecutor = { name, args in
-            await AgentToolRegistry.execute(toolName: name, arguments: args)
-        }
+        toolExecutor: ToolExecutor? = nil
     ) {
         self.client = client
         self.maxSteps = max(1, maxSteps)
+        self.brainStore = brainStore
         self.toolDefinitionsProvider = toolDefinitionsProvider
         self.irreversibleChecker = irreversibleChecker
-        self.toolExecutor = toolExecutor
+        self.toolExecutor = toolExecutor ?? { name, args in
+            await AgentToolRegistry.execute(toolName: name, arguments: args, brainStore: brainStore)
+        }
     }
 
     // MARK: - Model Discovery
@@ -334,12 +337,15 @@ public final class AgentRunner: ObservableObject {
         let tools = depth >= Self.maxDelegationDepth
             ? allTools.filter { $0.function.name != "delegate_subtask" }
             : allTools
+        let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 5)
+        let systemContent = memoryContext.map { "\(Self.systemPrompt)\n\n\($0)" } ?? Self.systemPrompt
         var messages: [OllamaChatMessage] = [
-            OllamaChatMessage(role: "system", content: Self.systemPrompt),
+            OllamaChatMessage(role: "system", content: systemContent),
             OllamaChatMessage(role: "user", content: goal)
         ]
 
         var stepCounter = 0
+        var toolsUsed: [String] = []
         var needsVerification = false
         var didInjectVerificationReminder = false
         var unverifiedMutationIndices: [Int] = []
@@ -370,7 +376,18 @@ public final class AgentRunner: ObservableObject {
                     isOllamaReachable = false
                 }
                 let msg = error.localizedDescription
-                if isCurrentRootRun() { errorMessage = msg }
+                if isCurrentRootRun() {
+                    errorMessage = msg
+                    if stepCounter > 0 {
+                        brainStore.recordTaskOutcome(
+                            goal: goal,
+                            outcome: msg,
+                            success: false,
+                            stepCount: stepCounter,
+                            toolsUsed: toolsUsed
+                        )
+                    }
+                }
                 return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: stepCounter, verified: false, hitStepLimit: false)
             }
 
@@ -392,6 +409,13 @@ public final class AgentRunner: ObservableObject {
                 let answer = text.isEmpty ? "Completed." : text
                 if isCurrentRootRun() {
                     finalAnswer = answer
+                    brainStore.recordTaskOutcome(
+                        goal: goal,
+                        outcome: answer,
+                        success: true,
+                        stepCount: stepCounter,
+                        toolsUsed: toolsUsed
+                    )
                 }
                 return LoopOutcome(
                     finalAnswer: answer,
@@ -410,6 +434,7 @@ public final class AgentRunner: ObservableObject {
 
                 stepCounter += 1
                 let toolName = toolCall.function.name
+                toolsUsed.append(toolName)
                 let args = toolCall.function.arguments
                 let argSummary = Self.formatArgumentsSummary(args)
                 let stepSummary = Self.formatStepSummary(toolName: toolName, arguments: args)
@@ -571,6 +596,13 @@ public final class AgentRunner: ObservableObject {
         let limitMsg = "Stopped after reaching the \(stepLimit)-turn step limit. Review the tool steps above for observed results."
         if isCurrentRootRun() {
             finalAnswer = limitMsg
+            brainStore.recordTaskOutcome(
+                goal: goal,
+                outcome: limitMsg,
+                success: false,
+                stepCount: stepCounter,
+                toolsUsed: toolsUsed
+            )
         }
         return LoopOutcome(
             finalAnswer: limitMsg,
@@ -642,7 +674,7 @@ public final class AgentRunner: ObservableObject {
 
     public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
         switch toolName {
-        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read":
+        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "find_files":
             return true
         case "run_shell":
             guard let command = arguments["command"]?.stringValue else { return false }
@@ -866,6 +898,16 @@ public final class AgentRunner: ObservableObject {
             return "Scroll browser (\(num(["delta_y", "deltaY"]) ?? "0"))"
         case "browser_back":
             return "Go back in sandbox browser"
+        case "brain_remember":
+            return "Remember \"\(truncate(str(["topic", "key"]) ?? "note", limit: 42))\""
+        case "brain_recall":
+            return "Recall \"\(truncate(str(["query", "q"]) ?? "", limit: 42))\""
+        case "brain_list":
+            return "List Second Brain memories"
+        case "brain_forget":
+            return "Forget memory \(truncate(str(["id", "memory_id"]) ?? "", limit: 16))"
+        case "find_files":
+            return "Find files matching \"\(truncate(str(["query", "q"]) ?? "", limit: 40))\""
         case "delegate_subtask":
             return "Delegate: \(truncate(str(["goal"]) ?? "", limit: 50))"
         default:
@@ -890,16 +932,18 @@ public final class AgentRunner: ObservableObject {
     You are Morph, a local macOS automation agent running via Ollama with your own isolated background virtual computer.
 
     Tools:
+    - Persistent Second Brain (~/.morph/brain/): brain_remember, brain_recall, brain_list, brain_forget
     - Isolated Background Browser (offscreen, never interrupts the user): browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back
-    - Isolated Local Workspace: run_shell (runs in ~/.morph/sandbox by default)
+    - Isolated Local Workspace & File Search: run_shell (runs in ~/.morph/sandbox by default), find_files
     - Live Desktop Inspection & Clipboard: get_screen_context, read_browser_page, read_screen_vision, inspect_ui_elements, clipboard_read, clipboard_write
     - Live Desktop Mouse & Keyboard (only when explicitly asked): mouse_move, mouse_click, mouse_drag, scroll, type_text, press_key
     - Live Desktop Apps, URLs & Email: open_app, open_url, compose_email
     - Subtasks: delegate_subtask (for independent multi-step branches)
 
     Smart Routing:
-    1. Isolated Background Computer First: ALWAYS use `browser_*` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`) for web browsing, opening URLs, reading profiles/pages, and clicking/typing on websites so the user's own browser, mouse, and screen are NEVER interrupted! Use `run_shell` (which defaults to `~/.morph/sandbox`) for local file/script work.
+    1. Isolated Background Computer First: ALWAYS use `browser_*` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`) for web browsing, opening URLs, reading profiles/pages, and clicking/typing on websites so the user's own browser, mouse, and screen are NEVER interrupted! Use `run_shell` (which defaults to `~/.morph/sandbox`) and `find_files` for local file/script work.
     2. Live Desktop Only When Requested: Only use `open_app`, `open_url`, `mouse_click`, `type_text`, `press_key`, or `scroll` if the user explicitly asks to open or control an app on their live desktop. When reading what is already open on the user's live desktop, use `read_browser_page`, `read_screen_vision`, or `inspect_ui_elements`.
+    3. Second Brain Memory: Use `brain_recall` / `brain_list` when prior context, preferences, or project notes might help, and use `brain_remember` to persist durable facts, user preferences, or project notes across tasks.
 
     Rules:
     1. After any mutating action (browser click/type, UI input, app/URL launch, shell write, email), verify the result with `browser_read`, `read_browser_page`, `read_screen_vision`, `get_screen_context`, `inspect_ui_elements`, `clipboard_read`, or a read-only check before concluding.

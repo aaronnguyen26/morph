@@ -275,6 +275,80 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "brain_remember",
+            description: "Save a persistent fact, user preference, project note, or insight into Morph's local Second Brain (~/.morph/brain/) so it is remembered across future tasks.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "topic": .object(["type": .string("string"), "description": .string("Short key or topic name (e.g. 'preferred_editor', 'repo_path').")]),
+                    "content": .object(["type": .string("string"), "description": .string("The fact, preference, or project note to remember.")]),
+                    "tags": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("Optional tags for categorization and search.")
+                    ]),
+                    "kind": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("fact"), .string("preference"), .string("project_note")]),
+                        "description": .string("Category of memory (default: fact).")
+                    ]),
+                    "source": .object(["type": .string("string"), "description": .string("Optional origin/source of the memory (default: agent).")])
+                ]),
+                "required": .array([.string("topic"), .string("content")])
+            ])
+        ),
+        ToolSpec(
+            name: "brain_recall",
+            description: "Search Morph's persistent Second Brain for relevant facts, preferences, project notes, and past task outcomes.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Keywords, topic, or tag to search for.")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of memories to return (default: 5).")])
+                ]),
+                "required": .array([.string("query")])
+            ])
+        ),
+        ToolSpec(
+            name: "brain_list",
+            description: "List recent memories stored in Morph's persistent Second Brain, optionally filtered by kind.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "kind": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("fact"), .string("preference"), .string("project_note"), .string("episodic")]),
+                        "description": .string("Optional memory kind filter.")
+                    ]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of memories to list (default: 20).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "brain_forget",
+            description: "Delete a specific memory from Morph's Second Brain by its UUID.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "id": .object(["type": .string("string"), "description": .string("UUID of the memory to delete (from brain_recall or brain_list).")])
+                ]),
+                "required": .array([.string("id")])
+            ])
+        ),
+        ToolSpec(
+            name: "find_files",
+            description: "Search local files and folders on this Mac by name, path, or extension using Morph Smart Finder.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Filename, keyword, extension, or path fragment to search for.")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of matching files to return (default: 10).")])
+                ]),
+                "required": .array([.string("query")])
+            ])
+        ),
+        ToolSpec(
             name: "delegate_subtask",
             description: "Delegate an independent multi-step subtask to a fresh isolated sub-agent and return its concise verified summary.",
             parameters: .object([
@@ -382,13 +456,21 @@ public enum AgentToolRegistry {
     // MARK: - Execution Dispatch
 
     /// Executes a tool by name with untyped dictionary arguments.
-    public static func execute(toolName: String, arguments: [String: Any]) async -> AgentToolResult {
+    public static func execute(
+        toolName: String,
+        arguments: [String: Any],
+        brainStore: SecondBrainStore = .shared
+    ) async -> AgentToolResult {
         let jsonArgs = arguments.mapValues { JSONValue.fromAny($0) }
-        return await execute(toolName: toolName, arguments: jsonArgs)
+        return await execute(toolName: toolName, arguments: jsonArgs, brainStore: brainStore)
     }
 
     /// Executes a tool by name with `Sendable` `JSONValue` arguments.
-    public static func execute(toolName: String, arguments: [String: JSONValue]) async -> AgentToolResult {
+    public static func execute(
+        toolName: String,
+        arguments: [String: JSONValue],
+        brainStore: SecondBrainStore = .shared
+    ) async -> AgentToolResult {
         switch toolName {
         case "mouse_move":
             guard let x = doubleArg(arguments, keys: ["x"]),
@@ -531,6 +613,79 @@ public enum AgentToolRegistry {
         case "browser_back":
             let (ok, summary) = await MorphSandboxBrowser.shared.goBack()
             return AgentToolResult(success: ok, output: summary)
+
+        case "brain_remember":
+            guard let topic = stringArg(arguments, keys: ["topic", "key"]),
+                  let content = stringArg(arguments, keys: ["content", "value", "note"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('topic', 'content') for brain_remember.")
+            }
+            let tags = stringArrayArg(arguments, keys: ["tags"]) ?? []
+            let rawKind = stringArg(arguments, keys: ["kind"]) ?? "fact"
+            let kind = BrainMemoryKind(rawValue: rawKind) ?? .fact
+            let source = stringArg(arguments, keys: ["source"]) ?? "agent"
+            let entry = brainStore.remember(topic: topic, content: content, tags: tags, source: source, kind: kind)
+            return AgentToolResult(
+                success: true,
+                output: "Saved memory [\(entry.id.uuidString)] (\(entry.kind.rawValue)) '\(entry.topic)': \(entry.content)"
+            )
+
+        case "brain_recall":
+            guard let query = stringArg(arguments, keys: ["query", "q"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'query' for brain_recall.")
+            }
+            let limit = max(1, min(intArg(arguments, keys: ["limit"]) ?? 5, 25))
+            let matches = brainStore.recall(query: query, limit: limit)
+            if matches.isEmpty {
+                return AgentToolResult(success: true, output: "No matching memories found in Second Brain for '\(query)'.")
+            }
+            let lines = matches.map { match -> String in
+                let e = match.entry
+                let tagText = e.tags.isEmpty ? "" : " | tags: \(e.tags.joined(separator: ", "))"
+                return "- [\(e.id.uuidString)] (\(e.kind.rawValue), score: \(String(format: "%.2f", match.score))) \(e.topic): \(e.content)\(tagText)"
+            }
+            return AgentToolResult(success: true, output: lines.joined(separator: "\n"))
+
+        case "brain_list":
+            let rawKind = stringArg(arguments, keys: ["kind"])
+            let kind = rawKind.flatMap { BrainMemoryKind(rawValue: $0) }
+            let limit = max(1, min(intArg(arguments, keys: ["limit"]) ?? 20, 50))
+            let entries = brainStore.listMemories(kind: kind, limit: limit)
+            if entries.isEmpty {
+                return AgentToolResult(success: true, output: "Second Brain has no stored memories.")
+            }
+            let lines = entries.map { e -> String in
+                let tagText = e.tags.isEmpty ? "" : " | tags: \(e.tags.joined(separator: ", "))"
+                return "- [\(e.id.uuidString)] (\(e.kind.rawValue)) \(e.topic): \(e.content)\(tagText)"
+            }
+            return AgentToolResult(success: true, output: lines.joined(separator: "\n"))
+
+        case "brain_forget":
+            guard let idString = stringArg(arguments, keys: ["id", "memory_id"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'id' for brain_forget.")
+            }
+            if brainStore.forgetMemory(idString: idString) {
+                return AgentToolResult(success: true, output: "Forgot memory \(idString).")
+            }
+            return AgentToolResult(success: false, output: "No memory found with id '\(idString)'.")
+
+        case "find_files":
+            guard let query = stringArg(arguments, keys: ["query", "q"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'query' for find_files.")
+            }
+            let limit = max(1, min(intArg(arguments, keys: ["limit"]) ?? 10, 30))
+            do {
+                let results = try await SpotlightSmartFinderProvider.shared.search(query: query, limit: limit)
+                if results.isEmpty {
+                    return AgentToolResult(success: true, output: "No files found matching '\(query)'.")
+                }
+                let lines = results.map { file in
+                    "- \(file.name) (\(file.path)) — \(file.metadataSummary)"
+                }
+                return AgentToolResult(success: true, output: lines.joined(separator: "\n"))
+            } catch {
+                return AgentToolResult(success: false, output: "File search failed: \(error.localizedDescription)")
+            }
+
         case "delegate_subtask":
             return AgentToolResult(success: false, output: "delegate_subtask requires an active AgentRunner loop.")
 
