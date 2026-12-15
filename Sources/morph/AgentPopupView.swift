@@ -12,6 +12,7 @@ public struct AgentPopupView: View {
     @State private var expandedStepIDs: Set<UUID> = []
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
+    @State private var isBrowserScreenExpanded: Bool = true
     @State private var copiedAnswer: Bool = false
     @FocusState private var isPromptFocused: Bool
 
@@ -246,7 +247,7 @@ public struct AgentPopupView: View {
             }
 
             if shouldShowMiniBrowserBar {
-                miniBrowserStatusRow
+                miniBrowserCard
                 Divider().overlay(borderHairline)
             }
 
@@ -320,67 +321,139 @@ public struct AgentPopupView: View {
         .padding(.bottom, 4)
     }
 
-    private var shouldShowMiniBrowserBar: Bool {
-        let usedSandboxBrowser = agentRunner.steps.contains { $0.toolName.hasPrefix("browser_") }
-        guard usedSandboxBrowser else { return false }
-        if let url = sandboxBrowser.currentURL, !url.isEmpty, url != "about:blank" {
-            return true
-        }
-        return sandboxBrowser.isBusy || sandboxBrowser.lastSnapshotImage != nil
+    private var hasActiveBrowserStep: Bool {
+        agentRunner.steps.contains { $0.toolName.hasPrefix("browser_") }
     }
 
-    private var miniBrowserStatusRow: some View {
-        HStack(spacing: 8) {
-            if let snapshot = sandboxBrowser.lastSnapshotImage {
-                Image(nsImage: snapshot)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 36, height: 22)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .strokeBorder(borderHairline, lineWidth: 1)
-                    )
-            } else {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(secondaryText)
-                    .frame(width: 18, height: 18)
-            }
+    private var shouldShowMiniBrowserBar: Bool {
+        if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy {
+            return true
+        }
+        if hasActiveBrowserStep, let url = sandboxBrowser.currentURL, !url.isEmpty, url != "about:blank" {
+            return true
+        }
+        return false
+    }
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(sandboxBrowser.pageTitle?.isEmpty == false ? (sandboxBrowser.pageTitle ?? "") : "Morph Local Browser")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(primaryText)
-                    .lineLimit(1)
-                if let url = sandboxBrowser.currentURL, !url.isEmpty {
-                    Text(url)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundColor(tertiaryText)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+    private var miniBrowserCard: some View {
+        let titleText: String = {
+            if let title = sandboxBrowser.pageTitle, !title.isEmpty {
+                return title
+            }
+            return "Morph Local Browser"
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(secondaryText)
+                    .frame(width: 16, height: 16)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text(titleText)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(primaryText)
+                            .lineLimit(1)
+
+                        Text("Mini-Computer")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(tertiaryText)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(Color.white.opacity(0.06))
+                            )
+                    }
+
+                    if let url = sandboxBrowser.currentURL, !url.isEmpty {
+                        Text(url)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(tertiaryText)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if sandboxBrowser.isBusy {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            isBrowserScreenExpanded.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: isBrowserScreenExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 9, weight: .semibold))
+                            Text(isBrowserScreenExpanded ? "Hide Screen" : "Show Screen")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .foregroundColor(secondaryText)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(subtleHoverFill)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(borderHairline, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
                 }
             }
 
-            Spacer(minLength: 8)
+            if isBrowserScreenExpanded {
+                if let snapshot = sandboxBrowser.lastSnapshotImage {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.black.opacity(0.35))
 
-            if sandboxBrowser.isBusy {
-                ProgressView()
-                    .controlSize(.mini)
-            } else {
-                Text("Isolated")
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(tertiaryText)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(Color.white.opacity(0.06))
+                        Image(nsImage: snapshot)
+                            .resizable()
+                            .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 240)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(borderHairline, lineWidth: 1)
                     )
+                } else if sandboxBrowser.isBusy {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.black.opacity(0.28))
+
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Loading Morph Local Browser...")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(secondaryText)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 240)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .strokeBorder(borderHairline, lineWidth: 1)
+                    )
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .background(Color.white.opacity(0.03))
     }
 

@@ -10,6 +10,7 @@ public final class MorphController: NSObject {
     public static let agentPopupWidth: CGFloat = 640
     public static let agentPopupCompactHeight: CGFloat = 68
     public static let agentPopupExpandedHeight: CGFloat = 440
+    public static let agentPopupBrowserExpandedHeight: CGFloat = 732
 
     public let model: NotchModel
     public private(set) var panel: NotchPanel!
@@ -37,8 +38,26 @@ public final class MorphController: NSObject {
         model.isAgentPopupIdle
     }
 
+    public var hasLiveBrowserPreview: Bool {
+        let sandbox = MorphSandboxBrowser.shared
+        if sandbox.lastSnapshotImage != nil || sandbox.isBusy {
+            return true
+        }
+        let usedSandboxBrowser = model.agentRunner.steps.contains { $0.toolName.hasPrefix("browser_") }
+        if usedSandboxBrowser, let url = sandbox.currentURL, !url.isEmpty, url != "about:blank" {
+            return true
+        }
+        return false
+    }
+
     public var currentAgentPopupHeight: CGFloat {
-        min(Self.agentPopupExpandedHeight, max(Self.agentPopupCompactHeight, model.agentPopupHeight))
+        guard !isAgentPopupIdle else {
+            return Self.agentPopupCompactHeight
+        }
+        let targetHeight = hasLiveBrowserPreview
+            ? Self.agentPopupBrowserExpandedHeight
+            : max(Self.agentPopupCompactHeight, model.agentPopupHeight)
+        return min(Self.agentPopupBrowserExpandedHeight, max(Self.agentPopupCompactHeight, targetHeight))
     }
 
     public func targetScreen() -> NSScreen? {
@@ -103,7 +122,10 @@ public final class MorphController: NSObject {
             model.agentRunner.$pendingApproval.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$finalAnswer.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$errorMessage.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher()
+            model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$lastSnapshotImage.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$isBusy.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$currentURL.map { _ in () }.eraseToAnyPublisher()
         ])
         .receive(on: RunLoop.main)
         .sink { [weak self] in
