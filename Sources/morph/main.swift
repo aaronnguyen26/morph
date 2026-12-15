@@ -7,32 +7,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarManager: MenuBarManager?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Set as accessory so it doesn't show in the Dock and seamlessly overlays the notch
         NSApplication.shared.setActivationPolicy(.accessory)
-        
-        // Check accessibility permissions safely without repeated nagging prompts
-        if !MorphEnvironment.isTestingEnvironment {
-            if !AXIsProcessTrusted() {
-                let promptedKey = "Morph_HasPromptedAccessibility"
-                if !UserDefaults.standard.bool(forKey: promptedKey) {
-                    UserDefaults.standard.set(true, forKey: promptedKey)
-                    let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-                    _ = AXIsProcessTrustedWithOptions(options)
-                }
-            }
-        }
-        
+
+        let axTrusted = MorphEnvironment.isTestingEnvironment ? false : AXIsProcessTrusted()
+
         let model = NotchModel()
-        model.interactionMode = .glassIsland
         let controller = MorphController(model: model)
         self.controller = controller
         self.menuBarManager = MenuBarManager(model: model, controller: controller)
         ShortcutManager.shared.configure(model: model, controller: controller)
-        
-        print("Morph launched successfully. Tracking notch at: \(model.idleWidth) x \(model.idleHeight) pt")
+
+        print("Morph Spotlight agent launched silently in menu bar (accessibilityTrusted: \(axTrusted)).")
     }
-    
+
     func applicationWillTerminate(_ notification: Notification) {
+        controller?.teardown()
+        ShortcutManager.shared.removeMonitors()
         print("Morph terminating.")
     }
 }

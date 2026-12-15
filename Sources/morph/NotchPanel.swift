@@ -1,6 +1,10 @@
 import Cocoa
 
+/// Non-focus-stealing Spotlight-style floating panel centered horizontally near the top of the screen.
+/// Remains hidden when dismissed (no resting notch pill, no hover expansion).
 public final class NotchPanel: NSPanel {
+    public var onKeyEquivalent: ((NSEvent) -> Bool)?
+
     public init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
@@ -8,134 +12,103 @@ public final class NotchPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        
+
         self.isOpaque = false
         self.backgroundColor = .clear
-        self.hasShadow = false
-        self.level = .popUpMenu
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        self.hasShadow = true
+        self.level = .floating
+        self.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         self.isMovable = false
         self.isMovableByWindowBackground = false
         self.acceptsMouseMovedEvents = true
-        self.becomesKeyOnlyIfNeeded = false
+        self.becomesKeyOnlyIfNeeded = true
         self.hidesOnDeactivate = false
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
         self.standardWindowButton(.closeButton)?.isHidden = true
         self.standardWindowButton(.miniaturizeButton)?.isHidden = true
         self.standardWindowButton(.zoomButton)?.isHidden = true
-        self.registerForDraggedTypes([.fileURL, .URL, .string])
-        
-        // Dynamic Island default: click-through while resting/idle
         self.ignoresMouseEvents = true
-        
+
         if MorphEnvironment.isTestingEnvironment {
             self.alphaValue = 0.0
         }
     }
-    
+
     public override func orderFrontRegardless() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         super.orderFrontRegardless()
     }
-    
+
     public override func orderFront(_ sender: Any?) {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         super.orderFront(sender)
     }
-    
+
     public override func makeKeyAndOrderFront(_ sender: Any?) {
         guard !MorphEnvironment.isTestingEnvironment else { return }
-        NSApp.activate(ignoringOtherApps: true)
         super.makeKeyAndOrderFront(sender)
     }
-    
+
     public override func makeKey() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
-        NSApp.activate(ignoringOtherApps: true)
         super.makeKey()
     }
-    
+
     public override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         super.order(place, relativeTo: otherWin)
     }
-    
-    public override var canBecomeKey: Bool {
-        return true
-    }
-    
-    public override var acceptsFirstResponder: Bool {
-        return true
-    }
-    
-    public override var canBecomeMain: Bool {
-        return true
-    }
-    
-    public var onKeyEquivalent: ((NSEvent) -> Bool)?
-    
-    public var onDraggingEntered: ((NSDraggingInfo) -> NSDragOperation)?
-    public var onDraggingUpdated: ((NSDraggingInfo) -> NSDragOperation)?
-    public var onDraggingExited: ((NSDraggingInfo) -> Void)?
-    public var onPerformDragOperation: ((NSDraggingInfo) -> Bool)?
-    
-    // MARK: - NSDraggingDestination
-    public func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if let custom = onDraggingEntered?(sender) {
-            return custom
-        }
-        return .copy
-    }
-    
-    public func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        if let custom = onDraggingUpdated?(sender) {
-            return custom
-        }
-        return .copy
-    }
-    
-    public func draggingExited(_ sender: NSDraggingInfo?) {
-        if let sender = sender {
-            onDraggingExited?(sender)
-        }
-    }
-    
-    public func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        if let custom = onPerformDragOperation?(sender) {
-            return custom
-        }
-        return false
-    }
-    
+
+    public override var canBecomeKey: Bool { true }
+    public override var acceptsFirstResponder: Bool { true }
+    public override var canBecomeMain: Bool { true }
+
     public override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if let handled = onKeyEquivalent?(event), handled {
             return true
         }
         return super.performKeyEquivalent(with: event)
     }
-    
-    public func updatePosition(screen: NSScreen, width: CGFloat, height: CGFloat, animate: Bool = false) {
-        let x = floor(screen.frame.midX - (width / 2))
-        let y = floor(screen.frame.maxY - height)
+
+    /// Positions the Spotlight floating bar centered horizontally near the top of the screen's visible frame.
+    public func updateSpotlightPosition(screen: NSScreen, width: CGFloat, height: CGFloat, animate: Bool = false) {
+        let visible = screen.visibleFrame
+        let x = floor(visible.midX - (width / 2))
+        let topOffset = min(140, max(48, floor(visible.height * 0.14)))
+        let y = max(visible.minY + 16, floor(visible.maxY - topOffset - height))
         let newFrame = NSRect(x: x, y: y, width: width.rounded(), height: height.rounded())
-        
+
         if self.frame != newFrame {
             if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.28
+                    context.duration = 0.18
                     context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                     context.allowsImplicitAnimation = true
-                    self.animator().setFrame(newFrame, display: false)
+                    self.animator().setFrame(newFrame, display: true)
                 }
             } else {
-                self.setFrame(newFrame, display: false)
+                self.setFrame(newFrame, display: true)
             }
-            if !MorphEnvironment.isTestingEnvironment {
-                self.orderFrontRegardless()
-            }
-        } else if !MorphEnvironment.isTestingEnvironment && !self.isVisible {
-            self.orderFrontRegardless()
         }
+    }
+
+    public func presentForTyping() {
+        self.becomesKeyOnlyIfNeeded = false
+        self.ignoresMouseEvents = false
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        NSRunningApplication.current.activate(options: [.activateAllWindows])
+        self.makeKeyAndOrderFront(nil)
+        self.orderFrontRegardless()
+        if let contentView = self.contentView,
+           !(self.firstResponder is NSTextView || self.firstResponder is NSTextField) {
+            self.makeFirstResponder(contentView)
+        }
+    }
+
+    public func dismissToBackground() {
+        self.becomesKeyOnlyIfNeeded = true
+        self.ignoresMouseEvents = true
+        self.orderOut(nil)
     }
 }

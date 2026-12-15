@@ -86,29 +86,4 @@ final class MorphThemeTests: XCTestCase {
         XCTAssertNotEqual(darkActivePill, lightActivePill)
         XCTAssertNotEqual(darkActivePillText, lightActivePillText)
     }
-    
-    func testModeAccentColors() {
-        let theme = MorphTheme.shared
-        theme.setMode(.dark)
-        let workAccent = theme.accentColor(for: .work)
-        let shortAccent = theme.accentColor(for: .shortBreak)
-        let longAccent = theme.accentColor(for: .longBreak)
-        
-        XCTAssertEqual(workAccent, theme.focusAccent)
-        XCTAssertEqual(shortAccent, theme.shortBreakAccent)
-        XCTAssertEqual(longAccent, theme.longBreakAccent)
-    }
-    
-    func testPomodoroViewInitializationWithTheme() {
-        let pomodoro = PomodoroModel()
-        let theme = MorphTheme.shared
-        theme.setMode(.light)
-        
-        let view = PomodoroView(pomodoro: pomodoro, theme: theme)
-        XCTAssertNotNil(view)
-        XCTAssertFalse(view.theme.isDark)
-        
-        theme.setMode(.dark)
-        XCTAssertTrue(view.theme.isDark)
-    }
 }

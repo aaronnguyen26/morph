@@ -257,15 +257,6 @@ public final class MorphTheme: ObservableObject {
         isDark ? Color(white: 0.72) : Color(white: 0.38)
     }
     
-    /// Mode accent dynamic resolver
-    public func accentColor(for pomodoroMode: PomodoroMode) -> Color {
-        switch pomodoroMode {
-        case .work: return focusAccent
-        case .shortBreak: return shortBreakAccent
-        case .longBreak: return longBreakAccent
-        }
-    }
-    
     /// Ambient window shadow color
     public var windowShadow: Color {
         isDark ? Color.black.opacity(0.65)

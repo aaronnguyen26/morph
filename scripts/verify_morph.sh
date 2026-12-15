@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )/.." && pwd )"
+cd "$DIR"
+
+# Auto-detect SDKROOT for Command Line Tools without Xcode (matches scripts/build_app.sh)
+if [ -z "${SDKROOT:-}" ]; then
+    if ! xcodebuild -version >/dev/null 2>&1; then
+        CLT_26_5_SDK="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
+        if [ -d "$CLT_26_5_SDK" ] && [ ! -f "/Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/libSwiftUIMacros.dylib" ]; then
+            export SDKROOT="$CLT_26_5_SDK"
+            echo "ℹ️ Using SDKROOT=$SDKROOT (Xcode not installed; avoiding missing SwiftUIMacros in 27.2 CLT)"
+        fi
+    fi
+fi
+
+LINT_ONLY=0
+if [ "${1:-}" = "--lint-only" ]; then
+    LINT_ONLY=1
+fi
+
+echo "🔍 Running Morph structural lint gates..."
+LINT_FAILURES=0
+
+check_absent() {
+    local pattern="$1"
+    local file="$2"
+    local reason="$3"
+
+    if [ ! -f "$file" ]; then
+        echo "❌ Missing expected file: $file"
+        LINT_FAILURES=$((LINT_FAILURES + 1))
+        return
+    fi
+
+    if grep -nF "$pattern" "$file" >/dev/null 2>&1; then
+        echo "❌ Structural lint failed in $file: found forbidden pattern '$pattern' ($reason)"
+        grep -nF "$pattern" "$file" || true
+        LINT_FAILURES=$((LINT_FAILURES + 1))
+    else
+        echo "✅ $file: clean ($reason)"
+    fi
+}
+
+check_absent "NSApp.activate(ignoringOtherApps: true)" "Sources/morph/NotchPanel.swift" "prevent focus stealing on panel presentation"
+check_absent "NSScreen.screens[0]" "Sources/morph/MorphController.swift" "use safe NSScreen.screens.first fallback"
+check_absent "AXIsProcessTrustedWithOptions" "Sources/morph/main.swift" "no eager Accessibility modal prompt on launch"
+check_absent "\"✓\"" "Sources/morph/MenuBarManager.swift" "use native NSMenuItem.state instead of checkmark prefix"
+
+if [ "$LINT_FAILURES" -ne 0 ]; then
+    echo "❌ Structural lint failed with $LINT_FAILURES violation(s)."
+    exit 1
+fi
+
+echo "✅ All structural lint gates passed."
+
+if [ "$LINT_ONLY" -eq 1 ]; then
+    exit 0
+fi
+
+EXTRA_BUILD_FLAGS=()
+if [ -n "${MORPH_SWIFT_MODULE_CACHE_PATH:-}" ]; then
+    EXTRA_BUILD_FLAGS+=(-Xswiftc -module-cache-path -Xswiftc "$MORPH_SWIFT_MODULE_CACHE_PATH" -Xbuild-tools-swiftc -module-cache-path -Xbuild-tools-swiftc "$MORPH_SWIFT_MODULE_CACHE_PATH")
+fi
+
+echo "🔨 Building Morph (swift build -j 1)..."
+swift build -j 1 ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
+
+TEST_SUITES=(
+    "AgentAutomationTests"
+    "MorphThemeTests"
+    "SpotlightBarTests"
+)
+
+echo "🧪 Running targeted SwiftPM test suites sequentially..."
+for suite in "${TEST_SUITES[@]}"; do
+    echo "➡️  swift test --filter $suite"
+    swift test -j 1 ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"} --filter "$suite"
+done
+
+echo "✅ Morph verification completed successfully."
