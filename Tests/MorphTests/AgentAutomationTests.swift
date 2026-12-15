@@ -519,6 +519,123 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(runner.pendingApproval)
     }
 
+    func testAgentRunnerExecutesMoreThanTwelveSequentialStepsCleanly() async {
+        let totalSteps = 15
+        var handlers: [@Sendable (URLRequest) throws -> (Data, URLResponse)] = []
+
+        for step in 1...totalSteps {
+            let chatJSON = """
+            {
+              "model": "qwen3.8:27b",
+              "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                  { "function": { "name": "run_shell", "arguments": { "command": "echo step_\(step)" } } }
+                ]
+              },
+              "done": true
+            }
+            """
+            handlers.append { req in (Data(chatJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
+        }
+
+        let finalChatJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "Completed all 15 steps."
+          },
+          "done": true
+        }
+        """
+        handlers.append { req in (Data(finalChatJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
+
+        let queue = MockTransportQueue(handlers: handlers)
+        let client = OllamaClient { request in
+            try queue.next(for: request)
+        }
+
+        let runner = AgentRunner(
+            client: client,
+            toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
+            irreversibleChecker: { _, _ in nil },
+            toolExecutor: { name, args in
+                XCTAssertEqual(name, "run_shell")
+                let cmd = args["command"]?.stringValue ?? ""
+                return AgentToolResult(success: true, output: "exit_code: 0\nstdout:\n\(cmd)")
+            }
+        )
+        runner.selectedModel = "qwen3.8:27b"
+
+        await runner.submit(goal: "Run 15 sequential steps").value
+
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(runner.finalAnswer, "Completed all 15 steps.")
+        XCTAssertEqual(runner.steps.count, totalSteps)
+        XCTAssertTrue(runner.steps.allSatisfy { $0.status == .succeeded })
+        XCTAssertEqual(runner.steps.last?.stepNumber, totalSteps)
+    }
+
+    func testAgentRunnerIdenticalCallLoopGuardNudgesAndStopsCleanly() async {
+        let repeatedCallJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "browser_read", "arguments": {} } }
+            ]
+          },
+          "done": true
+        }
+        """
+
+        final class RequestRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private(set) var requestBodies: [String] = []
+            func append(_ body: String) {
+                lock.lock()
+                requestBodies.append(body)
+                lock.unlock()
+            }
+            var all: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return requestBodies
+            }
+        }
+
+        let recorder = RequestRecorder()
+        let client = OllamaClient { request in
+            if let body = request.httpBody, let text = String(data: body, encoding: .utf8) {
+                recorder.append(text)
+            }
+            return (Data(repeatedCallJSON.utf8), Self.okHTTPResponse(url: request.url!))
+        }
+
+        let runner = AgentRunner(
+            client: client,
+            toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
+            irreversibleChecker: { _, _ in nil },
+            toolExecutor: { _, _ in
+                AgentToolResult(success: false, output: "No active sandbox browser page.")
+            }
+        )
+        runner.selectedModel = "qwen3.8:27b"
+
+        await runner.submit(goal: "Keep reading browser").value
+
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(runner.steps.count, 4)
+        XCTAssertTrue(runner.finalAnswer?.contains("browser_read") == true)
+        XCTAssertTrue(recorder.all.last?.contains("4 times consecutively") == true)
+    }
+
     func testScreenVisionOCRExtractsTextFromSyntheticImage() throws {
         let width = 800
         let height = 240

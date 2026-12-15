@@ -106,6 +106,8 @@ public final class AgentRunner: ObservableObject {
     public static let maxDelegationDepth = 2
     private static let maxToolOutputChars = 4000
     private static let maxConversationMessages = 28
+    private static let identicalCallNudgeThreshold = 4
+    private static let identicalCallStopThreshold = 5
     private static let verificationReminderPrompt = "Verify the effect of your last action with one read-only check before concluding."
 
     @Published public var availableModels: [String] = []
@@ -118,7 +120,7 @@ public final class AgentRunner: ObservableObject {
     @Published public var errorMessage: String?
 
     private let client: OllamaClient
-    private let maxSteps: Int
+    private let maxSteps: Int?
     private let brainStore: SecondBrainStore
     private let toolDefinitionsProvider: ToolDefinitionsProvider
     private let irreversibleChecker: IrreversibleChecker
@@ -132,7 +134,7 @@ public final class AgentRunner: ObservableObject {
 
     public init(
         client: OllamaClient = OllamaClient(),
-        maxSteps: Int = 12,
+        maxSteps: Int? = nil,
         brainStore: SecondBrainStore = .shared,
         toolDefinitionsProvider: @escaping ToolDefinitionsProvider = { AgentToolRegistry.ollamaTools() },
         irreversibleChecker: @escaping IrreversibleChecker = { name, args in
@@ -141,7 +143,7 @@ public final class AgentRunner: ObservableObject {
         toolExecutor: ToolExecutor? = nil
     ) {
         self.client = client
-        self.maxSteps = max(1, maxSteps)
+        self.maxSteps = maxSteps.map { max(1, $0) }
         self.brainStore = brainStore
         self.toolDefinitionsProvider = toolDefinitionsProvider
         self.irreversibleChecker = irreversibleChecker
@@ -277,7 +279,7 @@ public final class AgentRunner: ObservableObject {
         expectedTaskID: UUID? = nil
     ) async -> LoopOutcome {
         let isRoot = (depth == 0)
-        let stepLimit = max(1, maxSteps ?? self.maxSteps)
+        let stepLimit = maxSteps.map { max(1, $0) } ?? self.maxSteps
         let isCurrentRootRun: () -> Bool = {
             isRoot && (expectedTaskID == nil || self.runTaskID == expectedTaskID)
         }
@@ -344,8 +346,13 @@ public final class AgentRunner: ObservableObject {
         var needsVerification = false
         var didInjectVerificationReminder = false
         var unverifiedMutationIndices: [Int] = []
+        var lastToolCallName: String?
+        var lastToolCallArgs: [String: JSONValue]?
+        var consecutiveIdenticalCalls = 0
+        var turnCount = 0
 
-        for _ in 0..<stepLimit {
+        while stepLimit.map({ turnCount < $0 }) ?? true {
+            turnCount += 1
             guard !Task.isCancelled else {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
@@ -431,10 +438,40 @@ public final class AgentRunner: ObservableObject {
                     return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
                 }
 
-                stepCounter += 1
                 let toolName = toolCall.function.name
-                toolsUsed.append(toolName)
                 let args = toolCall.function.arguments
+
+                if toolName == lastToolCallName && args == lastToolCallArgs {
+                    consecutiveIdenticalCalls += 1
+                } else {
+                    lastToolCallName = toolName
+                    lastToolCallArgs = args
+                    consecutiveIdenticalCalls = 1
+                }
+
+                if consecutiveIdenticalCalls >= Self.identicalCallStopThreshold {
+                    let loopMsg = "Stopped after repeating identical tool call `\(toolName)` \(consecutiveIdenticalCalls) times consecutively without progress. Review the tool steps above for observed results."
+                    if isCurrentRootRun() {
+                        finalAnswer = loopMsg
+                        brainStore.recordTaskOutcome(
+                            goal: goal,
+                            outcome: loopMsg,
+                            success: false,
+                            stepCount: stepCounter,
+                            toolsUsed: toolsUsed
+                        )
+                    }
+                    return LoopOutcome(
+                        finalAnswer: loopMsg,
+                        errorMessage: nil,
+                        stepCount: stepCounter,
+                        verified: !needsVerification,
+                        hitStepLimit: false
+                    )
+                }
+
+                stepCounter += 1
+                toolsUsed.append(toolName)
                 let argSummary = Self.formatArgumentsSummary(args)
                 let stepSummary = Self.formatStepSummary(toolName: toolName, arguments: args)
 
@@ -508,7 +545,7 @@ public final class AgentRunner: ObservableObject {
                         )
                     } else if let subGoal = args["goal"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                               !subGoal.isEmpty {
-                        let outcome = await executeLoop(goal: subGoal, maxSteps: 6, depth: depth + 1, expectedTaskID: expectedTaskID)
+                        let outcome = await executeLoop(goal: subGoal, maxSteps: nil, depth: depth + 1, expectedTaskID: expectedTaskID)
                         subOutcome = outcome
                         if let err = outcome.errorMessage {
                             result = AgentToolResult(
@@ -589,10 +626,19 @@ public final class AgentRunner: ObservableObject {
                         toolName: toolName
                     )
                 )
+
+                if consecutiveIdenticalCalls == Self.identicalCallNudgeThreshold {
+                    messages.append(
+                        OllamaChatMessage(
+                            role: "user",
+                            content: "You have called `\(toolName)` with identical arguments \(consecutiveIdenticalCalls) times consecutively. Try a different tool or arguments, or summarize what you have observed and conclude."
+                        )
+                    )
+                }
             }
         }
 
-        let limitMsg = "Stopped after reaching the \(stepLimit)-turn step limit. Review the tool steps above for observed results."
+        let limitMsg = "Stopped after reaching the \(stepLimit ?? turnCount)-turn step limit. Review the tool steps above for observed results."
         if isCurrentRootRun() {
             finalAnswer = limitMsg
             brainStore.recordTaskOutcome(
@@ -944,16 +990,17 @@ public final class AgentRunner: ObservableObject {
     }
 
     private static let systemPrompt = """
-    You are Morph, a fast local macOS automation agent running via Ollama.
+    You are Polar, an autonomous local macOS automation agent running via Ollama.
 
-    Routing:
-    - Web tasks: use `browser_*` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) offscreen so the user's desktop is never interrupted.
-    - Local files/commands: use `run_shell` (defaults to `~/.morph/sandbox`) and `find_files`.
-    - Live desktop (only when requested or reading open apps): pick ONE inspection tool per check—`read_browser_page` for browsers, `inspect_ui_elements` for native controls, `read_screen_vision` for visual/media content, or `get_screen_context` for frontmost app/window. Do not chain multiple inspection tools when one suffices.
-    - Memory: use `brain_recall` / `brain_remember` for durable user preferences or project notes.
+    Choose the right tools autonomously for each step—no mode-switching is needed:
+    - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for web research, navigation, and web interactions without interrupting the user's desktop.
+    - User's default browser (`open_url`, `read_browser_page`): use when opening a URL for the user in their own browser or reading a page already open there.
+    - Screen reading & live desktop (`read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use `read_screen_vision` for visual/media content on screen, `inspect_ui_elements` for native app controls, and `get_screen_context` for frontmost app/window context. Pick one inspection tool per check rather than chaining redundant checks.
+    - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`): recall or store durable user preferences, context, and project notes.
+    - Files & shell (`find_files`, `run_shell`): search local files and run commands (defaults to `~/.morph/sandbox`).
 
     Rules:
-    1. Execute steps directly and concisely. Do not repeat unnecessary read calls.
+    1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
     2. After any mutating action, verify once with a single read-only check before concluding.
     3. Never invent output; cite only observed tool results and keep your final answer terse.
     """
