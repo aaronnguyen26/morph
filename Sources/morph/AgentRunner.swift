@@ -122,6 +122,7 @@ public final class AgentRunner: ObservableObject {
     private let client: OllamaClient
     private let maxSteps: Int?
     private let brainStore: SecondBrainStore
+    private let allowUserDesktop: Bool
     private let toolDefinitionsProvider: ToolDefinitionsProvider
     private let irreversibleChecker: IrreversibleChecker
     private let toolExecutor: ToolExecutor
@@ -136,7 +137,8 @@ public final class AgentRunner: ObservableObject {
         client: OllamaClient = OllamaClient(),
         maxSteps: Int? = nil,
         brainStore: SecondBrainStore = .shared,
-        toolDefinitionsProvider: @escaping ToolDefinitionsProvider = { AgentToolRegistry.ollamaTools() },
+        allowUserDesktop: Bool = false,
+        toolDefinitionsProvider: ToolDefinitionsProvider? = nil,
         irreversibleChecker: @escaping IrreversibleChecker = { name, args in
             AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
         },
@@ -145,10 +147,18 @@ public final class AgentRunner: ObservableObject {
         self.client = client
         self.maxSteps = maxSteps.map { max(1, $0) }
         self.brainStore = brainStore
-        self.toolDefinitionsProvider = toolDefinitionsProvider
+        self.allowUserDesktop = allowUserDesktop
+        self.toolDefinitionsProvider = toolDefinitionsProvider ?? {
+            AgentToolRegistry.ollamaTools(includeUserDesktop: allowUserDesktop)
+        }
         self.irreversibleChecker = irreversibleChecker
         self.toolExecutor = toolExecutor ?? { name, args in
-            await AgentToolRegistry.execute(toolName: name, arguments: args, brainStore: brainStore)
+            await AgentToolRegistry.execute(
+                toolName: name,
+                arguments: args,
+                brainStore: brainStore,
+                allowUserDesktop: allowUserDesktop
+            )
         }
     }
 
@@ -330,12 +340,16 @@ public final class AgentRunner: ObservableObject {
         }
 
         let model = selectedModel
-        let allTools = toolDefinitionsProvider()
+        let rawTools = toolDefinitionsProvider()
+        let scopedTools = allowUserDesktop
+            ? rawTools
+            : rawTools.filter { !AgentToolRegistry.userDesktopToolNames.contains($0.function.name) }
         let tools = depth >= Self.maxDelegationDepth
-            ? allTools.filter { $0.function.name != "delegate_subtask" }
-            : allTools
+            ? scopedTools.filter { $0.function.name != "delegate_subtask" }
+            : scopedTools
         let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
-        let systemContent = memoryContext.map { "\(Self.systemPrompt)\n\n\($0)" } ?? Self.systemPrompt
+        let basePrompt = Self.systemPrompt(allowUserDesktop: allowUserDesktop)
+        let systemContent = memoryContext.map { "\(basePrompt)\n\n\($0)" } ?? basePrompt
         var messages: [OllamaChatMessage] = [
             OllamaChatMessage(role: "system", content: systemContent),
             OllamaChatMessage(role: "user", content: goal)
@@ -493,7 +507,9 @@ public final class AgentRunner: ObservableObject {
                     receiptIndex = nil
                 }
 
-                if toolName != "delegate_subtask", let reason = irreversibleChecker(toolName, args) {
+                if toolName != "delegate_subtask",
+                   !(!allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName)),
+                   let reason = irreversibleChecker(toolName, args) {
                     if let idx = receiptIndex {
                         steps[idx].status = .pendingApproval
                     }
@@ -569,6 +585,11 @@ public final class AgentRunner: ObservableObject {
                             output: "Missing required string parameter 'goal' for delegate_subtask."
                         )
                     }
+                } else if !allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName) {
+                    result = AgentToolResult(
+                        success: false,
+                        output: "Tool '\(toolName)' is disabled in Polar's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
+                    )
                 } else {
                     if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName) {
                         yieldPanelForGUIInteraction()
@@ -719,7 +740,7 @@ public final class AgentRunner: ObservableObject {
 
     public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
         switch toolName {
-        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "find_files":
+        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "browser_snapshot", "find_files":
             return true
         case "run_shell":
             guard let command = arguments["command"]?.stringValue else { return false }
@@ -734,7 +755,7 @@ public final class AgentRunner: ObservableObject {
             return true
         }
         switch toolName {
-        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type":
+        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type", "browser_press_key":
             return true
         case "run_shell":
             guard let command = arguments["command"]?.stringValue else { return true }
@@ -943,6 +964,12 @@ public final class AgentRunner: ObservableObject {
             return "Scroll browser (\(num(["delta_y", "deltaY"]) ?? "0"))"
         case "browser_back":
             return "Go back in sandbox browser"
+        case "browser_press_key":
+            return "Press \(str(["key"]) ?? "key") in sandbox browser"
+        case "browser_wait":
+            return "Wait in sandbox browser"
+        case "browser_snapshot":
+            return "Capture sandbox browser snapshot"
         case "brain_remember":
             return "Remember \"\(truncate(str(["topic", "key"]) ?? "note", limit: 42))\""
         case "brain_recall":
@@ -989,19 +1016,38 @@ public final class AgentRunner: ObservableObject {
         }
     }
 
-    private static let systemPrompt = """
-    You are Polar, an autonomous local macOS automation agent running via Ollama.
+    private static func systemPrompt(allowUserDesktop: Bool) -> String {
+        if allowUserDesktop {
+            return """
+            You are Polar, an autonomous local macOS automation agent running via Ollama.
 
-    Choose the right tools autonomously for each step—no mode-switching is needed:
-    - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for web research, navigation, and web interactions without interrupting the user's desktop.
-    - User's default browser (`open_url`, `read_browser_page`): use when opening a URL for the user in their own browser or reading a page already open there.
-    - Screen reading & live desktop (`read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use `read_screen_vision` for visual/media content on screen, `inspect_ui_elements` for native app controls, and `get_screen_context` for frontmost app/window context. Pick one inspection tool per check rather than chaining redundant checks.
-    - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`): recall or store durable user preferences, context, and project notes.
-    - Files & shell (`find_files`, `run_shell`): search local files and run commands (defaults to `~/.morph/sandbox`).
+            Choose the right tools autonomously for each step—no mode-switching is needed:
+            - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for web research, navigation, and web interactions without interrupting the user's desktop.
+            - User's default browser (`open_url`, `read_browser_page`): use when opening a URL for the user in their own browser or reading a page already open there.
+            - Screen reading & live desktop (`read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use `read_screen_vision` for visual/media content on screen, `inspect_ui_elements` for native app controls, and `get_screen_context` for frontmost app/window context. Pick one inspection tool per check rather than chaining redundant checks.
+            - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`): recall or store durable user preferences, context, and project notes.
+            - Files & shell (`find_files`, `run_shell`): search local files and run commands (defaults to `~/.morph/sandbox`).
 
-    Rules:
-    1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
-    2. After any mutating action, verify once with a single read-only check before concluding.
-    3. Never invent output; cite only observed tool results and keep your final answer terse.
-    """
+            Rules:
+            1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
+            2. After any mutating action, verify once with a single read-only check before concluding.
+            3. Never invent output; cite only observed tool results and keep your final answer terse.
+            """
+        }
+
+        return """
+        You are Polar, an autonomous local macOS agent operating strictly inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`).
+        NEVER touch, click, type into, or open windows on the user's visible desktop, mouse, keyboard, or main browser.
+
+        Tool routing:
+        - Web & browser tasks ("open a browser", "search ...", "go to ...", "check website ...", reading/clicking/typing/scrolling on pages): use ONLY your local offscreen `MorphSandboxBrowser` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`).
+        - Files, scripts & local compute: use `run_shell` (defaults to `~/.morph/sandbox`), `find_files`, and Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`).
+        - Subtasks: use `delegate_subtask` for independent multi-step subtasks.
+
+        Rules:
+        1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
+        2. After any mutating action, verify once with a single read-only check before concluding.
+        3. Never invent output; cite only observed tool results and keep your final answer terse.
+        """
+    }
 }
