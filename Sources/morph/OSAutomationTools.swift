@@ -59,6 +59,174 @@ public struct ScreenContextInfo: Sendable, Equatable {
     }
 }
 
+/// Abstraction for macOS TCC Accessibility & Screen Recording checks/prompts so unit tests
+/// can verify one-time prompt and probe-caching behavior without touching live system TCC.
+public protocol PermissionProbeBackend: Sendable {
+    func isAccessibilityTrusted() -> Bool
+    @discardableResult
+    func requestAccessibilityPrompt() -> Bool
+    func preflightScreenCapture() -> Bool
+    @discardableResult
+    func requestScreenCapturePrompt() -> Bool
+    func probeShareableContent() async -> Bool
+}
+
+/// Live macOS TCC backend using Accessibility and ScreenCaptureKit APIs.
+public struct LivePermissionProbeBackend: PermissionProbeBackend {
+    public init() {}
+
+    public func isAccessibilityTrusted() -> Bool {
+        guard !MorphEnvironment.isTestingEnvironment else { return false }
+        return AXIsProcessTrusted()
+    }
+
+    @discardableResult
+    public func requestAccessibilityPrompt() -> Bool {
+        guard !MorphEnvironment.isTestingEnvironment else { return false }
+        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+        return AXIsProcessTrustedWithOptions(options)
+    }
+
+    public func preflightScreenCapture() -> Bool {
+        guard !MorphEnvironment.isTestingEnvironment else { return false }
+        return CGPreflightScreenCaptureAccess()
+    }
+
+    @discardableResult
+    public func requestScreenCapturePrompt() -> Bool {
+        guard !MorphEnvironment.isTestingEnvironment else { return false }
+        return CGRequestScreenCaptureAccess()
+    }
+
+    public func probeShareableContent() async -> Bool {
+        guard !MorphEnvironment.isTestingEnvironment else { return false }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            return !content.displays.isEmpty
+        } catch {
+            return false
+        }
+    }
+}
+
+/// Coordinates Accessibility and Screen Recording permission detection, cached ScreenCaptureKit
+/// probing, and one-time prompt gating so Morph never repeatedly prompts once granted.
+public final class MorphPermissionCoordinator: @unchecked Sendable {
+    public static let shared = MorphPermissionCoordinator()
+
+    private static let screenCapturePromptedKey = "morph.permissions.didPromptScreenCapture"
+    private static let accessibilityPromptedKey = "morph.permissions.didPromptAccessibility"
+
+    private let backend: PermissionProbeBackend
+    private let defaults: UserDefaults?
+    private let lock = NSLock()
+    private var cachedScreenCaptureTrusted: Bool?
+    private var didPromptScreenCaptureInMemory = false
+    private var didPromptAccessibilityInMemory = false
+
+    public init(
+        backend: PermissionProbeBackend = LivePermissionProbeBackend(),
+        defaults: UserDefaults? = MorphEnvironment.isTestingEnvironment ? nil : .standard
+    ) {
+        self.backend = backend
+        self.defaults = defaults
+    }
+
+    public func isAccessibilityTrusted() -> Bool {
+        backend.isAccessibilityTrusted()
+    }
+
+    /// Triggers the macOS Accessibility prompt at most once when Accessibility is truly ungranted.
+    /// Returns `true` if Accessibility is already trusted, or `false` if still ungranted.
+    @discardableResult
+    public func requestAccessibilityIfNeeded() -> Bool {
+        if backend.isAccessibilityTrusted() {
+            return true
+        }
+
+        let shouldPrompt: Bool = {
+            lock.lock()
+            defer { lock.unlock() }
+            let alreadyPrompted = didPromptAccessibilityInMemory || (defaults?.bool(forKey: Self.accessibilityPromptedKey) ?? false)
+            guard !alreadyPrompted else { return false }
+            didPromptAccessibilityInMemory = true
+            defaults?.set(true, forKey: Self.accessibilityPromptedKey)
+            return true
+        }()
+
+        if shouldPrompt {
+            return backend.requestAccessibilityPrompt()
+        }
+        return false
+    }
+
+    private func getCachedScreenCaptureTrusted() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedScreenCaptureTrusted
+    }
+
+    private func consumeScreenCapturePromptToken() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let alreadyPrompted = didPromptScreenCaptureInMemory || (defaults?.bool(forKey: Self.screenCapturePromptedKey) ?? false)
+        guard !alreadyPrompted else { return false }
+        didPromptScreenCaptureInMemory = true
+        defaults?.set(true, forKey: Self.screenCapturePromptedKey)
+        return true
+    }
+
+    /// Returns the best synchronously known Screen Recording trust state (cached probe or CG preflight).
+    public func currentCachedScreenCaptureTrusted() -> Bool {
+        if let cached = getCachedScreenCaptureTrusted() {
+            return cached
+        }
+        return backend.preflightScreenCapture()
+    }
+
+    /// Updates the cached Screen Recording verification state (e.g. after a real ScreenCaptureKit capture).
+    public func setScreenCaptureVerified(_ trusted: Bool) {
+        lock.lock()
+        cachedScreenCaptureTrusted = trusted
+        lock.unlock()
+    }
+
+    /// Verifies Screen Recording access using a real `SCShareableContent` probe rather than
+    /// trusting `CGPreflightScreenCaptureAccess()` blindly. Caches positive results for the process.
+    public func verifyScreenCaptureAccess(forceRefresh: Bool = false) async -> Bool {
+        if !forceRefresh, getCachedScreenCaptureTrusted() == true {
+            return true
+        }
+
+        if await backend.probeShareableContent() {
+            setScreenCaptureVerified(true)
+            return true
+        }
+
+        if backend.preflightScreenCapture() {
+            setScreenCaptureVerified(true)
+            return true
+        }
+
+        setScreenCaptureVerified(false)
+        return false
+    }
+
+    /// Triggers `CGRequestScreenCaptureAccess()` at most once when Screen Recording is truly ungranted
+    /// (verified via `SCShareableContent` probe). Never prompts once granted.
+    @discardableResult
+    public func requestScreenCaptureIfNeeded() async -> Bool {
+        if await verifyScreenCaptureAccess(forceRefresh: true) {
+            return true
+        }
+
+        if consumeScreenCapturePromptToken() {
+            _ = backend.requestScreenCapturePrompt()
+        }
+        return false
+    }
+}
+
 /// Abstraction for posting CGEvents so unit tests can verify without moving the real cursor.
 public protocol CGEventPosting: Sendable {
     func post(_ event: CGEvent)
@@ -851,15 +1019,17 @@ public enum OSAutomationTools {
         return AgentToolResult(success: false, output: "Failed to write to clipboard.")
     }
 
-    /// Collects current frontmost app, screen bounds, mouse coordinates, and Accessibility trust status.
+    /// Collects current frontmost app, screen bounds, mouse coordinates, and Accessibility/Screen Recording trust status.
     @MainActor
-    public static func currentScreenContext() -> ScreenContextInfo {
+    public static func currentScreenContext(screenCaptureTrusted: Bool? = nil) -> ScreenContextInfo {
         let frontApp = NSWorkspace.shared.frontmostApplication
         let screen = NSScreen.main ?? NSScreen.screens.first
         let bounds = screen?.frame ?? .zero
         let mouseLocation = NSEvent.mouseLocation
-        let trusted = AXIsProcessTrusted()
-        let screenTrusted = MorphEnvironment.isTestingEnvironment ? false : CGPreflightScreenCaptureAccess()
+        let trusted = MorphPermissionCoordinator.shared.isAccessibilityTrusted()
+        let screenTrusted = screenCaptureTrusted ?? (
+            MorphEnvironment.isTestingEnvironment ? false : MorphPermissionCoordinator.shared.currentCachedScreenCaptureTrusted()
+        )
 
         return ScreenContextInfo(
             frontmostAppName: frontApp?.localizedName,
@@ -872,10 +1042,15 @@ public enum OSAutomationTools {
         )
     }
 
-    /// Returns a formatted summary of the current macOS screen context.
-    @MainActor
-    public static func getScreenContext() -> AgentToolResult {
-        let info = currentScreenContext()
+    /// Returns a formatted summary of the current macOS screen context, verifying Screen Recording
+    /// via a real `SCShareableContent` probe (cached once granted) rather than trusting `CGPreflightScreenCaptureAccess()` alone.
+    public static func getScreenContext() async -> AgentToolResult {
+        let screenTrusted = MorphEnvironment.isTestingEnvironment
+            ? false
+            : await MorphPermissionCoordinator.shared.verifyScreenCaptureAccess()
+        let info = await MainActor.run {
+            currentScreenContext(screenCaptureTrusted: screenTrusted)
+        }
         return AgentToolResult(success: true, output: info.formattedSummary)
     }
 
@@ -892,7 +1067,8 @@ public enum OSAutomationTools {
             )
         }
 
-        guard AXIsProcessTrusted() else {
+        guard MorphPermissionCoordinator.shared.isAccessibilityTrusted() else {
+            MorphPermissionCoordinator.shared.requestAccessibilityIfNeeded()
             return await fallbackInspectWithoutAccessibility(appName: appName)
         }
 
@@ -1094,17 +1270,13 @@ public enum OSAutomationTools {
             )
         }
 
-        guard CGPreflightScreenCaptureAccess() else {
-            return AgentToolResult(
-                success: false,
-                output: screenCapturePermissionErrorMessage(detail: "CGPreflightScreenCaptureAccess returned false")
-            )
-        }
-
         let capture: (image: CGImage, windowsSummary: String)
         do {
             capture = try await captureMainDisplayWithScreenCaptureKit()
+            MorphPermissionCoordinator.shared.setScreenCaptureVerified(true)
         } catch {
+            MorphPermissionCoordinator.shared.setScreenCaptureVerified(false)
+            _ = await MorphPermissionCoordinator.shared.requestScreenCaptureIfNeeded()
             return AgentToolResult(
                 success: false,
                 output: screenCapturePermissionErrorMessage(detail: error.localizedDescription)

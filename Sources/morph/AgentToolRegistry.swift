@@ -170,7 +170,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "get_screen_context",
-            description: "Get the frontmost application name/bundle ID, main screen bounds, mouse coordinates, and Accessibility trust status.",
+            description: "Get the frontmost application name/bundle ID, main screen bounds, mouse coordinates, and Accessibility & Screen Recording trust status.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -201,7 +201,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_screen_vision",
-            description: "Capture a silent screenshot via ScreenCaptureKit, extract visible windows and on-device Vision OCR text, and summarize with local vision AI (gemma4:12b) without requiring Accessibility permission.",
+            description: "Capture a silent screenshot via ScreenCaptureKit, extract visible windows and on-device Vision OCR text, and summarize with local vision AI (gemma4:12b) without requiring Accessibility permission. Use this for visual/media apps (such as Photos, Preview, images, or videos) or whenever you need to see what is on screen.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -559,9 +559,7 @@ public enum AgentToolRegistry {
             return OSAutomationTools.writeClipboard(text)
 
         case "get_screen_context":
-            return await MainActor.run {
-                OSAutomationTools.getScreenContext()
-            }
+            return await OSAutomationTools.getScreenContext()
 
         case "inspect_ui_elements":
             let appName = stringArg(arguments, keys: ["app_name", "appName"])
