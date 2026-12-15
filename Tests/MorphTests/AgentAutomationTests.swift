@@ -774,5 +774,4 @@ final class AgentAutomationTests: XCTestCase {
 
         _ = await MorphSandboxBrowser.shared.resetSession()
     }
-    }
 }
