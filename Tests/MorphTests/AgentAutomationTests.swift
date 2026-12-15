@@ -1,0 +1,677 @@
+import XCTest
+import AppKit
+import CoreGraphics
+@testable import morph
+
+@MainActor
+final class AgentAutomationTests: XCTestCase {
+
+    // MARK: - Helpers
+
+    private final class MockCGEventPoster: CGEventPosting, @unchecked Sendable {
+        private let lock = NSLock()
+        private(set) var postedEvents: [CGEvent] = []
+
+        func post(_ event: CGEvent) {
+            lock.lock()
+            postedEvents.append(event)
+            lock.unlock()
+        }
+
+        var count: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return postedEvents.count
+        }
+    }
+
+    private final class MockTransportQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private var handlers: [@Sendable (URLRequest) throws -> (Data, URLResponse)]
+
+        init(handlers: [@Sendable (URLRequest) throws -> (Data, URLResponse)]) {
+            self.handlers = handlers
+        }
+
+        func next(for request: URLRequest) throws -> (Data, URLResponse) {
+            lock.lock()
+            let handler = handlers.isEmpty ? nil : handlers.removeFirst()
+            lock.unlock()
+            guard let handler else {
+                throw OllamaClientError.invalidResponse
+            }
+            return try handler(request)
+        }
+    }
+
+    private static func okHTTPResponse(url: URL) -> HTTPURLResponse {
+        HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
+    }
+
+    // MARK: - 1. OllamaClient Decoding & Transport
+
+    func testOllamaTagsDecodingAndListModels() async throws {
+        let json = """
+        {
+          "models": [
+            { "name": "gemma4:12b", "model": "gemma4:12b", "size": 7700000000 },
+            { "name": "qwen3.8:27b", "model": "qwen3.8:27b", "size": 18000000000 }
+          ]
+        }
+        """
+        let client = OllamaClient { request in
+            XCTAssertEqual(request.httpMethod, "GET")
+            XCTAssertEqual(request.url?.path, "/api/tags")
+            let data = Data(json.utf8)
+            return (data, Self.okHTTPResponse(url: request.url!))
+        }
+
+        let models = try await client.listModels()
+        XCTAssertEqual(models.map(\.name), ["gemma4:12b", "qwen3.8:27b"])
+        XCTAssertEqual(models.last?.size, 18_000_000_000)
+    }
+
+    func testOllamaChatToolCallDecodingSupportsObjectAndStringArguments() throws {
+        let objectArgsJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "run_shell",
+                  "arguments": { "command": "ls -la", "timeout": 10 }
+                }
+              }
+            ]
+          },
+          "done": true
+        }
+        """
+        let objectResponse = try JSONDecoder().decode(OllamaChatResponse.self, from: Data(objectArgsJSON.utf8))
+        let objectCall = try XCTUnwrap(objectResponse.message.toolCalls?.first)
+        XCTAssertEqual(objectCall.function.name, "run_shell")
+        XCTAssertEqual(objectCall.function.arguments["command"]?.stringValue, "ls -la")
+        XCTAssertEqual(objectCall.function.arguments["timeout"]?.intValue, 10)
+
+        let stringArgsJSON = """
+        {
+          "model": "gemma4:12b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              {
+                "function": {
+                  "name": "open_url",
+                  "arguments": "{\\"url\\": \\"https://example.com\\"}"
+                }
+              }
+            ]
+          },
+          "done": true
+        }
+        """
+        let stringResponse = try JSONDecoder().decode(OllamaChatResponse.self, from: Data(stringArgsJSON.utf8))
+        let stringCall = try XCTUnwrap(stringResponse.message.toolCalls?.first)
+        XCTAssertEqual(stringCall.function.name, "open_url")
+        XCTAssertEqual(stringCall.function.arguments["url"]?.stringValue, "https://example.com")
+    }
+
+    func testOllamaClientHandlesHTTPErrorAndConnectionRefused() async {
+        let httpErrorClient = OllamaClient { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (Data("{\"error\":\"model not found\"}".utf8), response)
+        }
+
+        do {
+            _ = try await httpErrorClient.listModels()
+            XCTFail("Expected HTTP error")
+        } catch let error as OllamaClientError {
+            if case .httpError(let status, let message) = error {
+                XCTAssertEqual(status, 500)
+                XCTAssertEqual(message, "model not found")
+            } else {
+                XCTFail("Unexpected OllamaClientError: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+
+        let offlineClient = OllamaClient { _ in
+            throw URLError(.cannotConnectToHost)
+        }
+
+        do {
+            _ = try await offlineClient.listModels()
+            XCTFail("Expected ollamaNotRunning error")
+        } catch let error as OllamaClientError {
+            if case .ollamaNotRunning = error {
+                // expected
+            } else {
+                XCTFail("Unexpected OllamaClientError: \(error)")
+            }
+        } catch {
+            XCTFail("Unexpected error type: \(error)")
+        }
+    }
+
+    // MARK: - 2. AgentToolRegistry Definitions & Safety Gate
+
+    func testAgentToolRegistryDefinitionsContainAllExpectedTools() {
+        let tools = AgentToolRegistry.ollamaTools()
+        let names = Set(tools.map(\.function.name))
+
+        let expected: Set<String> = [
+            "mouse_move",
+            "mouse_click",
+            "mouse_drag",
+            "scroll",
+            "type_text",
+            "press_key",
+            "open_app",
+            "open_url",
+            "compose_email",
+            "run_shell",
+            "clipboard_read",
+            "clipboard_write",
+            "get_screen_context",
+            "inspect_ui_elements",
+            "read_browser_page",
+            "read_screen_vision",
+            "browser_open",
+            "browser_read",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+            "browser_back",
+            "delegate_subtask"
+        ]
+        XCTAssertEqual(names, expected)
+        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expected.count)
+    }
+
+    func testIsIrreversibleSafetyGate() {
+        // Destructive shell commands must be flagged
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("rm -rf /tmp/morph_test")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("sudo dscacheutil -flushcache")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("shutdown -h now")]))
+
+        // Sending email immediately must be flagged
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
+            toolName: "compose_email",
+            arguments: ["to": .string("a@example.com"), "subject": .string("Hi"), "body": .string("Test"), "send": .bool(true)]
+        ))
+
+        // Safe read-only / draft actions must NOT be flagged
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(
+            toolName: "compose_email",
+            arguments: ["to": .string("a@example.com"), "subject": .string("Draft"), "body": .string("Hello"), "send": .bool(false)]
+        ))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(
+            toolName: "compose_email",
+            arguments: ["to": .string("a@example.com"), "subject": .string("Draft"), "body": .string("Hello")]
+        ))
+    }
+
+    func testAgentToolRegistryExecuteUnknownToolReturnsFailure() async {
+        let result = await AgentToolRegistry.execute(toolName: "nonexistent_tool", arguments: [:] as [String: JSONValue])
+        XCTAssertFalse(result.success)
+        XCTAssertTrue(result.output.contains("Unknown tool"))
+    }
+
+    // MARK: - 3. OSAutomationTools Execution & Helpers
+
+    func testRunShellExecutesCommandsAndReportsExitCodes() {
+        let ok = OSAutomationTools.runShell("echo morph_shell_ok")
+        XCTAssertTrue(ok.success)
+        XCTAssertTrue(ok.output.contains("exit_code: 0"))
+        XCTAssertTrue(ok.output.contains("morph_shell_ok"))
+
+        let fail = OSAutomationTools.runShell("exit 7")
+        XCTAssertFalse(fail.success)
+        XCTAssertTrue(fail.output.contains("exit_code: 7"))
+    }
+
+    func testClipboardWriteAndReadRoundTrip() {
+        let previous = NSPasteboard.general.string(forType: .string)
+        defer {
+            if let previous {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(previous, forType: .string)
+            }
+        }
+
+        let marker = "morph-clipboard-test-\(UUID().uuidString)"
+        let writeResult = OSAutomationTools.writeClipboard(marker)
+        XCTAssertTrue(writeResult.success)
+
+        let readResult = OSAutomationTools.readClipboard()
+        XCTAssertTrue(readResult.success)
+        XCTAssertEqual(readResult.output, marker)
+    }
+
+    func testComposeEmailDraftAndHelpers() {
+        let draftResult = OSAutomationTools.composeEmail(
+            to: "lauren@example.com",
+            subject: "Hello",
+            body: "Draft body"
+        )
+        XCTAssertTrue(draftResult.success)
+        XCTAssertTrue(draftResult.output.contains("lauren@example.com"))
+
+        let invalidResult = OSAutomationTools.composeEmail(to: "   ", subject: "S", body: "B")
+        XCTAssertFalse(invalidResult.success)
+
+        let mailto = OSAutomationTools.mailtoURL(to: "lauren@example.com", subject: "Quick Note", body: "Line 1")
+        XCTAssertEqual(mailto?.scheme, "mailto")
+        XCTAssertTrue(mailto?.absoluteString.contains("Quick%20Note") == true)
+
+        let draftScript = OSAutomationTools.appleScriptForEmail(to: "a@b.com", subject: "Sub", body: "Body", send: false)
+        XCTAssertFalse(draftScript.contains("send newMessage"))
+
+        let sendScript = OSAutomationTools.appleScriptForEmail(to: "a@b.com", subject: "Sub", body: "Body", send: true)
+        XCTAssertTrue(sendScript.contains("send newMessage"))
+    }
+
+    func testKeyboardMappingHelpersAndMockPoster() {
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "return"), 0x24)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "tab"), 0x30)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "escape"), 0x35)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "space"), 0x31)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "delete"), 0x33)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "left"), 0x7B)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "a"), 0x00)
+        XCTAssertEqual(OSAutomationTools.keyCode(for: "1"), 0x12)
+        XCTAssertNil(OSAutomationTools.keyCode(for: "unknown_key_xyz"))
+
+        let flags = OSAutomationTools.modifierFlags(for: ["cmd", "shift", "opt", "ctrl"])
+        XCTAssertTrue(flags.contains(.maskCommand))
+        XCTAssertTrue(flags.contains(.maskShift))
+        XCTAssertTrue(flags.contains(.maskAlternate))
+        XCTAssertTrue(flags.contains(.maskControl))
+
+        let poster = MockCGEventPoster()
+        let moveResult = OSAutomationTools.moveMouse(x: 120, y: 240, poster: poster)
+        XCTAssertTrue(moveResult.success)
+        XCTAssertEqual(poster.count, 1)
+
+        let keyResult = OSAutomationTools.pressKey(key: "return", modifiers: ["cmd"], poster: poster)
+        XCTAssertTrue(keyResult.success)
+        XCTAssertEqual(poster.count, 3) // 1 move + keyDown + keyUp
+    }
+
+    // MARK: - 4. AgentRunner State, Tool Loop & Approval Flow (Zero Cloud Keys)
+
+    func testAgentRunnerModelSelectionPrefersQwenThenGemma() async {
+        let tagsJSON = """
+        {
+          "models": [
+            { "name": "gemma4:12b" },
+            { "name": "qwen3.8:27b" }
+          ]
+        }
+        """
+        let client = OllamaClient { request in
+            (Data(tagsJSON.utf8), Self.okHTTPResponse(url: request.url!))
+        }
+        let runner = AgentRunner(client: client)
+        await runner.refreshModels()
+
+        XCTAssertTrue(runner.isOllamaReachable)
+        XCTAssertEqual(runner.availableModels, ["gemma4:12b", "qwen3.8:27b"])
+        XCTAssertEqual(runner.selectedModel, "qwen3.8:27b")
+
+        XCTAssertEqual(
+            AgentRunner.choosePreferredModel(current: "", available: ["llama3:8b", "gemma4:12b"]),
+            "gemma4:12b"
+        )
+    }
+
+    func testAgentRunnerExecutesSafeToolLoopToFinalAnswer() async {
+        let step1Chat = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "run_shell", "arguments": { "command": "echo hi" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let step2Chat = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "Completed shell check: hi"
+          },
+          "done": true
+        }
+        """
+
+        let queue = MockTransportQueue(handlers: [
+            { req in (Data(step1Chat.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(step2Chat.utf8), Self.okHTTPResponse(url: req.url!)) }
+        ])
+
+        let client = OllamaClient { request in
+            try queue.next(for: request)
+        }
+
+        let runner = AgentRunner(
+            client: client,
+            toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
+            irreversibleChecker: { name, args in
+                AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
+            },
+            toolExecutor: { name, args in
+                XCTAssertEqual(name, "run_shell")
+                XCTAssertEqual(args["command"]?.stringValue, "echo hi")
+                return AgentToolResult(success: true, output: "exit_code: 0\nstdout:\nhi")
+            }
+        )
+        runner.selectedModel = "qwen3.8:27b"
+
+        let task = runner.submit(goal: "Run echo hi")
+        await task.value
+
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(runner.finalAnswer, "Completed shell check: hi")
+        XCTAssertEqual(runner.steps.count, 1)
+        XCTAssertEqual(runner.steps.first?.toolName, "run_shell")
+        XCTAssertEqual(runner.steps.first?.status, .succeeded)
+    }
+
+    func testAgentRunnerApprovalAndDenialFlow() async throws {
+        let destructiveCallJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "run_shell", "arguments": { "command": "rm -rf /tmp/morph_dummy" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let afterDenialJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "Skipped destructive command as requested."
+          },
+          "done": true
+        }
+        """
+
+        // 1. Test Denial
+        let denyQueue = MockTransportQueue(handlers: [
+            { req in (Data(destructiveCallJSON.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(afterDenialJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
+        ])
+        let denyClient = OllamaClient { try denyQueue.next(for: $0) }
+        var executedOnDeny = false
+
+        let denyRunner = AgentRunner(
+            client: denyClient,
+            toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
+            irreversibleChecker: { name, args in
+                AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
+            },
+            toolExecutor: { _, _ in
+                executedOnDeny = true
+                return AgentToolResult(success: true, output: "should not run")
+            }
+        )
+        denyRunner.selectedModel = "qwen3.8:27b"
+
+        let denyTask = denyRunner.submit(goal: "Clean dummy dir")
+        for _ in 0..<50 where denyRunner.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(denyRunner.pendingApproval)
+        XCTAssertEqual(denyRunner.steps.first?.status, .pendingApproval)
+
+        denyRunner.denyPending()
+        await denyTask.value
+
+        XCTAssertFalse(executedOnDeny)
+        XCTAssertEqual(denyRunner.steps.first?.status, .denied)
+        XCTAssertEqual(denyRunner.finalAnswer, "Skipped destructive command as requested.")
+
+        // 2. Test Approval + Cancel safety
+        let approveQueue = MockTransportQueue(handlers: [
+            { req in (Data(destructiveCallJSON.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(afterDenialJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
+        ])
+        let approveClient = OllamaClient { try approveQueue.next(for: $0) }
+        let approveRunner = AgentRunner(
+            client: approveClient,
+            toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
+            irreversibleChecker: { name, args in
+                AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
+            },
+            toolExecutor: { _, _ in
+                AgentToolResult(success: true, output: "exit_code: 0")
+            }
+        )
+        approveRunner.selectedModel = "qwen3.8:27b"
+
+        let approveTask = approveRunner.submit(goal: "Clean dummy dir")
+        for _ in 0..<50 where approveRunner.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(approveRunner.pendingApproval)
+        approveRunner.approvePending()
+        await approveTask.value
+
+        XCTAssertEqual(approveRunner.steps.first?.status, .succeeded)
+        XCTAssertFalse(approveRunner.isRunning)
+    }
+
+    func testAgentRunnerCancelStopsPendingApproval() async throws {
+        let destructiveCallJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "run_shell", "arguments": { "command": "sudo ls" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let client = OllamaClient { req in
+            (Data(destructiveCallJSON.utf8), Self.okHTTPResponse(url: req.url!))
+        }
+        let runner = AgentRunner(client: client)
+        runner.selectedModel = "qwen3.8:27b"
+
+        let task = runner.submit(goal: "Run sudo")
+        for _ in 0..<50 where runner.pendingApproval == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotNil(runner.pendingApproval)
+
+        runner.cancel()
+        await task.value
+
+        XCTAssertFalse(runner.isRunning)
+        XCTAssertNil(runner.pendingApproval)
+    }
+
+    // MARK: - 5. MorphSandboxBrowser (Isolated Offscreen Background Browser)
+
+    func testMorphSandboxBrowserUsesIsolatedNonPersistentDataStoreAndOffscreenWebView() async {
+        let browserA = MorphSandboxBrowser()
+        let browserB = MorphSandboxBrowser()
+
+        XCTAssertTrue(browserA.isUsingNonPersistentDataStore)
+        XCTAssertTrue(browserB.isUsingNonPersistentDataStore)
+        XCTAssertFalse(browserA.isAttachedToWindow)
+        XCTAssertFalse(browserB.isAttachedToWindow)
+
+        let htmlA = """
+        <!doctype html>
+        <html>
+          <head><title>Isolation A</title></head>
+          <body>
+            <p id="status">Initial A</p>
+            <script>
+              localStorage.setItem('morph_isolation_key', 'from_A');
+              document.cookie = 'morph_cookie=secret_A; path=/';
+            </script>
+          </body>
+        </html>
+        """
+        let loadA = await browserA.loadHTML(htmlA, baseURL: URL(string: "https://sandbox-a.example.com/"))
+        XCTAssertTrue(loadA.ok, loadA.summary)
+
+        let loadB = await browserB.loadHTML("<html><head><title>Isolation B</title></head><body><p>B</p></body></html>", baseURL: URL(string: "https://sandbox-a.example.com/"))
+        XCTAssertTrue(loadB.ok, loadB.summary)
+
+        let valA = try? await browserA.evaluateJS("localStorage.getItem('morph_isolation_key')") as? String
+        let valB = try? await browserB.evaluateJS("localStorage.getItem('morph_isolation_key')") as? String
+        XCTAssertEqual(valA, "from_A")
+        XCTAssertNil(valB, "Separate MorphSandboxBrowser instances must not share localStorage")
+
+        let resetRes = await browserA.resetSession()
+        XCTAssertTrue(resetRes.ok)
+        XCTAssertEqual(browserA.currentURLString, "about:blank")
+    }
+
+    func testMorphSandboxBrowserNavigationReadClickTypeSelectScrollAndHistoryWithoutFocusSteal() async throws {
+        let frontmostBefore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let browser = MorphSandboxBrowser()
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("morph_sandbox_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let page2URL = tempDir.appendingPathComponent("page2.html")
+        try """
+        <!doctype html>
+        <html>
+          <head><title>Sandbox Page 2</title></head>
+          <body>
+            <h1>Welcome to Page 2</h1>
+            <p>Navigated cleanly in background.</p>
+          </body>
+        </html>
+        """.write(to: page2URL, atomically: true, encoding: .utf8)
+
+        let page1URL = tempDir.appendingPathComponent("page1.html")
+        try """
+        <!doctype html>
+        <html>
+          <head><title>Sandbox Page 1</title></head>
+          <body style="height: 2400px;">
+            <h1>Sandbox Home</h1>
+            <label for="nameInput">Full Name</label>
+            <input id="nameInput" name="fullName" placeholder="Enter name" type="text" />
+            <input id="secretInput" name="secret" type="password" value="hunter2" />
+            <select id="roleSelect" name="role">
+              <option value="viewer">Viewer</option>
+              <option value="editor">Editor</option>
+            </select>
+            <input id="agreeBox" type="checkbox" />
+            <button id="applyBtn" type="button" onclick="document.getElementById('result').innerText = 'Applied:' + document.getElementById('nameInput').value + ':' + document.getElementById('roleSelect').value;">Apply</button>
+            <button id="alertBtn" type="button" onclick="alert('Background alert handled');">Trigger Alert</button>
+            <a id="nextLink" href="page2.html" target="_blank">Next Page</a>
+            <div id="result">Waiting</div>
+            <button id="hiddenBtn" style="display:none;">Hidden Action</button>
+          </body>
+        </html>
+        """.write(to: page1URL, atomically: true, encoding: .utf8)
+
+        let openRes = await browser.open(urlString: page1URL.absoluteString)
+        XCTAssertTrue(openRes.ok, openRes.summary)
+        XCTAssertTrue(openRes.summary.contains("Sandbox Page 1"))
+
+        let readRes = await browser.readPage()
+        XCTAssertTrue(readRes.ok, readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("Interactive Elements:"))
+        XCTAssertTrue(readRes.summary.contains("placeholder=\"Enter name\""))
+        XCTAssertTrue(readRes.summary.contains("value=\"***\""), "Password input value must be masked")
+        XCTAssertFalse(readRes.summary.contains("hunter2"))
+        XCTAssertFalse(readRes.summary.contains("Hidden Action"), "Hidden elements must be excluded")
+
+        let typeRes = await browser.typeText(selector: "Enter name", text: "Polar Agent", submit: false)
+        XCTAssertTrue(typeRes.ok, typeRes.summary)
+
+        let selectRes = await browser.typeText(selector: "#roleSelect", text: "Editor", submit: false)
+        XCTAssertTrue(selectRes.ok, selectRes.summary)
+
+        let checkRes = await browser.click(target: "#agreeBox")
+        XCTAssertTrue(checkRes.ok, checkRes.summary)
+        XCTAssertTrue(checkRes.summary.contains("checked=true"))
+
+        let clickRes = await browser.click(target: "Apply")
+        XCTAssertTrue(clickRes.ok, clickRes.summary)
+
+        let afterClickRead = await browser.readPage()
+        XCTAssertTrue(afterClickRead.summary.contains("Applied:Polar Agent:editor"))
+
+        let alertClick = await browser.click(target: "Trigger Alert")
+        XCTAssertTrue(alertClick.ok, alertClick.summary)
+        let afterAlertRead = await browser.readPage()
+        XCTAssertTrue(afterAlertRead.summary.contains("Last JS Dialog: alert(Background alert handled)"))
+
+        let scrollRes = await browser.scroll(deltaY: 500)
+        XCTAssertTrue(scrollRes.ok, scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("scrollY=500"))
+
+        // target="_blank" link must navigate in-place without opening any window
+        let linkClick = await browser.click(target: "Next Page")
+        XCTAssertTrue(linkClick.ok, linkClick.summary)
+        let page2Read = await browser.readPage()
+        XCTAssertTrue(page2Read.summary.contains("Sandbox Page 2"))
+        XCTAssertTrue(page2Read.summary.contains("Navigated cleanly in background."))
+
+        // Back navigation
+        let backRes = await browser.goBack()
+        XCTAssertTrue(backRes.ok, backRes.summary)
+        XCTAssertTrue(backRes.summary.contains("Sandbox Page 1"))
+
+        XCTAssertFalse(browser.isAttachedToWindow)
+        let frontmostAfter = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        XCTAssertEqual(frontmostBefore, frontmostAfter, "Sandbox browser must never steal focus from the frontmost app")
+    }
+
+    func testAgentToolRegistryExecutesBrowserToolsInBackground() async {
+        let htmlPayload = Data("<title>Data Page</title><h1>Hello Polar</h1><button onclick=\"document.title='Clicked'\">Go</button>".utf8).base64EncodedString()
+        let openResult = await AgentToolRegistry.execute(
+            toolName: "browser_open",
+            arguments: ["url": .string("data:text/html;base64,\(htmlPayload)")]
+        )
+        XCTAssertTrue(openResult.success, openResult.output)
+        XCTAssertTrue(openResult.output.contains("Hello Polar"))
+
+        let readResult = await AgentToolRegistry.execute(toolName: "browser_read", arguments: [:] as [String: JSONValue])
+        XCTAssertTrue(readResult.success, readResult.output)
+        XCTAssertTrue(readResult.output.contains("Go"))
+
+        let clickResult = await AgentToolRegistry.execute(
+            toolName: "browser_click",
+            arguments: ["target": .string("Go")]
+        )
+        XCTAssertTrue(clickResult.success, clickResult.output)
+        XCTAssertTrue(clickResult.output.contains("Title: Clicked"))
+
+        _ = await MorphSandboxBrowser.shared.resetSession()
+    }
+}

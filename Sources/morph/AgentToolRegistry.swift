@@ -1,0 +1,600 @@
+import Foundation
+
+/// Central registry of Morph's macOS desktop automation tools, Ollama schemas,
+/// safety/irreversibility checks, and async execution dispatch.
+public enum AgentToolRegistry {
+    // MARK: - Tool Schemas
+
+    private struct ToolSpec: Sendable {
+        let name: String
+        let description: String
+        let parameters: JSONValue
+    }
+
+    private static let specs: [ToolSpec] = [
+        ToolSpec(
+            name: "mouse_move",
+            description: "Move the macOS mouse cursor to global screen coordinates (x, y).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("number"), "description": .string("Horizontal screen coordinate in points.")]),
+                    "y": .object(["type": .string("number"), "description": .string("Vertical screen coordinate in points.")])
+                ]),
+                "required": .array([.string("x"), .string("y")])
+            ])
+        ),
+        ToolSpec(
+            name: "mouse_click",
+            description: "Click the mouse at (x, y) with left or right button and optional click_count (1 or 2).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("number"), "description": .string("Horizontal screen coordinate in points.")]),
+                    "y": .object(["type": .string("number"), "description": .string("Vertical screen coordinate in points.")]),
+                    "button": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("left"), .string("right")]),
+                        "description": .string("Mouse button to click (default: left).")
+                    ]),
+                    "click_count": .object([
+                        "type": .string("integer"),
+                        "description": .string("Number of clicks: 1 for single click, 2 for double click (default: 1).")
+                    ])
+                ]),
+                "required": .array([.string("x"), .string("y")])
+            ])
+        ),
+        ToolSpec(
+            name: "mouse_drag",
+            description: "Drag the mouse from (from_x, from_y) to (to_x, to_y).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "from_x": .object(["type": .string("number"), "description": .string("Starting X coordinate.")]),
+                    "from_y": .object(["type": .string("number"), "description": .string("Starting Y coordinate.")]),
+                    "to_x": .object(["type": .string("number"), "description": .string("Destination X coordinate.")]),
+                    "to_y": .object(["type": .string("number"), "description": .string("Destination Y coordinate.")])
+                ]),
+                "required": .array([.string("from_x"), .string("from_y"), .string("to_x"), .string("to_y")])
+            ])
+        ),
+        ToolSpec(
+            name: "scroll",
+            description: "Scroll horizontally or vertically by pixel deltas, optionally at (x, y).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "delta_x": .object(["type": .string("integer"), "description": .string("Horizontal scroll delta in pixels (default: 0).")]),
+                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta in pixels (positive scrolls up, negative scrolls down).")]),
+                    "x": .object(["type": .string("number"), "description": .string("Optional X coordinate to move cursor to before scrolling.")]),
+                    "y": .object(["type": .string("number"), "description": .string("Optional Y coordinate to move cursor to before scrolling.")])
+                ]),
+                "required": .array([.string("delta_y")])
+            ])
+        ),
+        ToolSpec(
+            name: "type_text",
+            description: "Type Unicode text into the currently focused application.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "text": .object(["type": .string("string"), "description": .string("The text string to type.")])
+                ]),
+                "required": .array([.string("text")])
+            ])
+        ),
+        ToolSpec(
+            name: "press_key",
+            description: "Press a keyboard key with optional modifiers (cmd, shift, opt/alt, ctrl).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "key": .object(["type": .string("string"), "description": .string("Key name (return, tab, escape, space, delete, up, down, left, right, f1-f12, or a letter/digit).")]),
+                    "modifiers": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("Modifier keys such as cmd, shift, opt, alt, ctrl.")
+                    ])
+                ]),
+                "required": .array([.string("key")])
+            ])
+        ),
+        ToolSpec(
+            name: "open_app",
+            description: "Open or activate a macOS application by name (e.g., Safari, Notes, Terminal).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "name": .object(["type": .string("string"), "description": .string("Application name.")])
+                ]),
+                "required": .array([.string("name")])
+            ])
+        ),
+        ToolSpec(
+            name: "open_url",
+            description: "Open an http, https, mailto, or file URL in the default browser or handler.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object(["type": .string("string"), "description": .string("The URL to open.")])
+                ]),
+                "required": .array([.string("url")])
+            ])
+        ),
+        ToolSpec(
+            name: "compose_email",
+            description: "Compose an email draft in Mail.app (or mailto fallback). Always drafts safely by default; setting send=true requires user approval.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "to": .object(["type": .string("string"), "description": .string("Recipient email address.")]),
+                    "subject": .object(["type": .string("string"), "description": .string("Email subject line.")]),
+                    "body": .object(["type": .string("string"), "description": .string("Email body content.")]),
+                    "send": .object(["type": .string("boolean"), "description": .string("Whether to send immediately (default: false, drafts only).")])
+                ]),
+                "required": .array([.string("to"), .string("subject"), .string("body")])
+            ])
+        ),
+        ToolSpec(
+            name: "run_shell",
+            description: "Run a zsh command locally via /bin/zsh -lc and return exit code, stdout, and stderr.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "command": .object(["type": .string("string"), "description": .string("Shell command to execute.")]),
+                    "timeout": .object(["type": .string("number"), "description": .string("Timeout in seconds (default: 15).")])
+                ]),
+                "required": .array([.string("command")])
+            ])
+        ),
+        ToolSpec(
+            name: "clipboard_read",
+            description: "Read the current plain-text contents of the macOS clipboard.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "clipboard_write",
+            description: "Write plain text to the macOS clipboard.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "text": .object(["type": .string("string"), "description": .string("Text to copy to the clipboard.")])
+                ]),
+                "required": .array([.string("text")])
+            ])
+        ),
+        ToolSpec(
+            name: "get_screen_context",
+            description: "Get the frontmost application name/bundle ID, main screen bounds, mouse coordinates, and Accessibility trust status.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "inspect_ui_elements",
+            description: "Inspect visible interactive UI elements (buttons, text fields, links, menu items) of the frontmost or named app with their screen (x, y) center coordinates. Automatically falls back to browser page reading and screen vision if Accessibility permission is not granted.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "app_name": .object(["type": .string("string"), "description": .string("Optional application name (defaults to frontmost application).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "read_browser_page",
+            description: "Read the active tab's URL, title, and visible page text from Safari, Google Chrome, Arc, Brave Browser, or Microsoft Edge without requiring Accessibility permission.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (Safari, Google Chrome, Arc, Brave Browser, Microsoft Edge). Defaults to frontmost or running browser.")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "read_screen_vision",
+            description: "Capture a silent screenshot and use local vision AI (gemma4:12b) to read visible screen content, profile details, text, and UI elements without requiring Accessibility permission.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "question": .object(["type": .string("string"), "description": .string("Optional question or focus for what to read/describe on screen.")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_open",
+            description: "Open a URL in Morph's isolated offscreen background browser (never interrupts the user's browser or screen) and return the page title, final URL, and visible text.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Morph's background browser.")])
+                ]),
+                "required": .array([.string("url")])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_read",
+            description: "Read the current page in Morph's isolated background browser: URL, title, visible text, and interactive elements with data-morph-idx selectors for clicking/typing.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_click",
+            description: "Click a link, button, or element in Morph's isolated background browser by CSS selector, data-morph-idx (e.g. \"[3]\" or \"3\"), or visible text.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object(["type": .string("string"), "description": .string("CSS selector, data-morph-idx, or visible button/link text to click.")])
+                ]),
+                "required": .array([.string("target")])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_type",
+            description: "Type text into an input/textarea in Morph's isolated background browser matching CSS selector, data-morph-idx, placeholder, or label, and optionally submit.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "selector": .object(["type": .string("string"), "description": .string("CSS selector, data-morph-idx, placeholder, or label of the input field.")]),
+                    "text": .object(["type": .string("string"), "description": .string("Text to enter into the field.")]),
+                    "submit": .object(["type": .string("boolean"), "description": .string("Whether to press Enter / submit the form after typing (default: false).")])
+                ]),
+                "required": .array([.string("selector"), .string("text")])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_scroll",
+            description: "Scroll Morph's isolated background browser vertically by delta_y pixels (positive scrolls down, negative scrolls up).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta in pixels (positive scrolls down, negative scrolls up).")])
+                ]),
+                "required": .array([.string("delta_y")])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_back",
+            description: "Navigate back to the previous page in Morph's isolated background browser history.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "delegate_subtask",
+            description: "Delegate an independent multi-step subtask to a fresh isolated sub-agent and return its concise verified summary.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "goal": .object(["type": .string("string"), "description": .string("Self-contained goal for the sub-agent to execute and verify.")])
+                ]),
+                "required": .array([.string("goal")])
+            ])
+        )
+    ]
+
+    /// Typed Ollama tool definitions for `OllamaClient`.
+    public static func ollamaTools() -> [OllamaTool] {
+        specs.map { spec in
+            OllamaTool(
+                type: "function",
+                function: OllamaToolFunction(
+                    name: spec.name,
+                    description: spec.description,
+                    parameters: spec.parameters
+                )
+            )
+        }
+    }
+
+    /// Untyped dictionary representation of Ollama tool definitions.
+    public static func ollamaToolDefinitions() -> [[String: Any]] {
+        specs.map { spec in
+            [
+                "type": "function",
+                "function": [
+                    "name": spec.name,
+                    "description": spec.description,
+                    "parameters": spec.parameters.anyValue
+                ] as [String: Any]
+            ]
+        }
+    }
+
+    // MARK: - Safety / Irreversibility Gate
+
+    /// Returns a human-readable reason if executing `toolName` with `arguments` would be
+    /// destructive or irreversible, or `nil` if safe to execute directly.
+    public static func isIrreversible(toolName: String, arguments: [String: Any]) -> String? {
+        let jsonArgs = arguments.mapValues { JSONValue.fromAny($0) }
+        return isIrreversible(toolName: toolName, arguments: jsonArgs)
+    }
+
+    /// Sendable `JSONValue` overload for `isIrreversible(toolName:arguments:)`.
+    public static func isIrreversible(toolName: String, arguments: [String: JSONValue]) -> String? {
+        switch toolName {
+        case "compose_email":
+            if boolArg(arguments, keys: ["send"]) == true {
+                let recipient = stringArg(arguments, keys: ["to"]) ?? "recipient"
+                return "Sending an email to \(recipient) is irreversible."
+            }
+            return nil
+
+        case "run_shell":
+            guard let command = stringArg(arguments, keys: ["command"]) else {
+                return nil
+            }
+            return destructiveShellReason(for: command)
+
+        default:
+            return nil
+        }
+    }
+
+    private static func destructiveShellReason(for command: String) -> String? {
+        let lower = command.lowercased()
+
+        let patternChecks: [(pattern: String, reason: String)] = [
+            (#"\brm\b[^\n;&|]*(\s-[a-z]*r[a-z]*f[a-z]*|\s-[a-z]*f[a-z]*r[a-z]*)"#, "Recursive forced file deletion (`rm -rf`)"),
+            (#"\brm\b[^\n;&|]*(\s-[a-z]*r[a-z]*\b|\s--recursive\b)[^\n;&|]*(\s-[a-z]*f[a-z]*\b|\s--force\b)"#, "Recursive forced file deletion (`rm -r -f`)"),
+            (#"\brm\b[^\n;&|]*(\s-[a-z]*f[a-z]*\b|\s--force\b)[^\n;&|]*(\s-[a-z]*r[a-z]*\b|\s--recursive\b)"#, "Recursive forced file deletion (`rm -f -r`)"),
+            (#"\brm\b[^\n;&|]*(\s-[a-z]*r[a-z]*\b|\s--recursive\b)\s+(/(\*|\s|$)|~)"#, "Recursive deletion of root or home directory"),
+            (#"\bsudo\b"#, "Privileged execution (`sudo`)"),
+            (#"\b(mkfs|newfs|fdisk)\b"#, "Filesystem formatting or partition modification"),
+            (#"\bdiskutil\s+(erase|partition|apfs\s+delete)"#, "Disk erasure or partition modification (`diskutil`)"),
+            (#"\bdd\s+if="#, "Raw block device write (`dd`)"),
+            (#"\b(shutdown|reboot|halt|poweroff)\b"#, "System power/reboot command"),
+            (#"\b(killall|pkill\s+-9|kill\s+-9)\b"#, "Force-terminating running processes"),
+            (#"\bchmod\s+-r\s+777\b"#, "Recursive world-writable permissions change (`chmod -R 777`)"),
+            (#"\bchown\s+-r\b"#, "Recursive ownership change (`chown -R`)"),
+            (#"\bgit\s+push\b[^\n;&|]*(\s--force\b|\s-f\b)"#, "Force-pushing git history"),
+            (#"\bgit\s+reset\s+--hard\b"#, "Hard-resetting git working tree"),
+            (#"\b(curl|wget)\b[^|]*\|\s*(sh|zsh|bash)\b"#, "Piping remote script directly into shell")
+        ]
+
+        for check in patternChecks {
+            if lower.range(of: check.pattern, options: .regularExpression) != nil {
+                return "\(check.reason) requires user approval."
+            }
+        }
+
+        if lower.range(of: #">\s*/dev/(disk|sd)"#, options: .regularExpression) != nil {
+            return "Direct write to raw disk device requires user approval."
+        }
+
+        return nil
+    }
+
+    // MARK: - Execution Dispatch
+
+    /// Executes a tool by name with untyped dictionary arguments.
+    public static func execute(toolName: String, arguments: [String: Any]) async -> AgentToolResult {
+        let jsonArgs = arguments.mapValues { JSONValue.fromAny($0) }
+        return await execute(toolName: toolName, arguments: jsonArgs)
+    }
+
+    /// Executes a tool by name with `Sendable` `JSONValue` arguments.
+    public static func execute(toolName: String, arguments: [String: JSONValue]) async -> AgentToolResult {
+        switch toolName {
+        case "mouse_move":
+            guard let x = doubleArg(arguments, keys: ["x"]),
+                  let y = doubleArg(arguments, keys: ["y"]) else {
+                return AgentToolResult(success: false, output: "Missing required numeric parameters 'x' and 'y' for mouse_move.")
+            }
+            return OSAutomationTools.moveMouse(x: x, y: y)
+
+        case "mouse_click":
+            guard let x = doubleArg(arguments, keys: ["x"]),
+                  let y = doubleArg(arguments, keys: ["y"]) else {
+                return AgentToolResult(success: false, output: "Missing required numeric parameters 'x' and 'y' for mouse_click.")
+            }
+            let button = stringArg(arguments, keys: ["button"]) ?? "left"
+            let clickCount = intArg(arguments, keys: ["click_count", "clickCount"]) ?? 1
+            return OSAutomationTools.clickMouse(x: x, y: y, button: button, clickCount: clickCount)
+
+        case "mouse_drag":
+            guard let fromX = doubleArg(arguments, keys: ["from_x", "fromX"]),
+                  let fromY = doubleArg(arguments, keys: ["from_y", "fromY"]),
+                  let toX = doubleArg(arguments, keys: ["to_x", "toX"]),
+                  let toY = doubleArg(arguments, keys: ["to_y", "toY"]) else {
+                return AgentToolResult(success: false, output: "Missing required coordinates (from_x, from_y, to_x, to_y) for mouse_drag.")
+            }
+            return OSAutomationTools.dragMouse(fromX: fromX, fromY: fromY, toX: toX, toY: toY)
+
+        case "scroll":
+            guard let deltaY = intArg(arguments, keys: ["delta_y", "deltaY"]) else {
+                return AgentToolResult(success: false, output: "Missing required integer parameter 'delta_y' for scroll.")
+            }
+            let deltaX = intArg(arguments, keys: ["delta_x", "deltaX"]) ?? 0
+            let x = doubleArg(arguments, keys: ["x"])
+            let y = doubleArg(arguments, keys: ["y"])
+            return OSAutomationTools.scroll(deltaX: Int32(clamping: deltaX), deltaY: Int32(clamping: deltaY), x: x, y: y)
+
+        case "type_text":
+            guard let text = stringArg(arguments, keys: ["text"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'text' for type_text.")
+            }
+            return OSAutomationTools.typeText(text)
+
+        case "press_key":
+            guard let key = stringArg(arguments, keys: ["key"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'key' for press_key.")
+            }
+            let modifiers = stringArrayArg(arguments, keys: ["modifiers"]) ?? []
+            return OSAutomationTools.pressKey(key: key, modifiers: modifiers)
+
+        case "open_app":
+            guard let name = stringArg(arguments, keys: ["name"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'name' for open_app.")
+            }
+            return OSAutomationTools.openApp(name: name)
+
+        case "open_url":
+            guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'url' for open_url.")
+            }
+            return OSAutomationTools.openURL(url)
+
+        case "compose_email":
+            guard let to = stringArg(arguments, keys: ["to"]),
+                  let subject = stringArg(arguments, keys: ["subject"]),
+                  let body = stringArg(arguments, keys: ["body"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('to', 'subject', 'body') for compose_email.")
+            }
+            let send = boolArg(arguments, keys: ["send"]) ?? false
+            return OSAutomationTools.composeEmail(to: to, subject: subject, body: body, send: send)
+
+        case "run_shell":
+            guard let command = stringArg(arguments, keys: ["command"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'command' for run_shell.")
+            }
+            let timeout = doubleArg(arguments, keys: ["timeout"]) ?? 15.0
+            return await Task.detached(priority: .userInitiated) {
+                OSAutomationTools.runShell(command, timeout: timeout)
+            }.value
+
+        case "clipboard_read":
+            return OSAutomationTools.readClipboard()
+
+        case "clipboard_write":
+            guard let text = stringArg(arguments, keys: ["text"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'text' for clipboard_write.")
+            }
+            return OSAutomationTools.writeClipboard(text)
+
+        case "get_screen_context":
+            return await MainActor.run {
+                OSAutomationTools.getScreenContext()
+            }
+
+        case "inspect_ui_elements":
+            let appName = stringArg(arguments, keys: ["app_name", "appName"])
+            return await OSAutomationTools.inspectUIElements(appName: appName)
+
+        case "read_browser_page":
+            let appName = stringArg(arguments, keys: ["app_name", "appName"])
+            return await OSAutomationTools.readBrowserPage(appName: appName)
+
+        case "read_screen_vision":
+            let question = stringArg(arguments, keys: ["question", "prompt"])
+                ?? "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements."
+            return await OSAutomationTools.readScreenVision(question: question)
+
+        case "browser_open":
+            guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'url' for browser_open.")
+            }
+            let (ok, summary) = await MorphSandboxBrowser.shared.open(urlString: url)
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_read":
+            let (ok, summary) = await MorphSandboxBrowser.shared.readPage()
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_click":
+            guard let target = stringArg(arguments, keys: ["target", "selector", "text"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'target' for browser_click.")
+            }
+            let (ok, summary) = await MorphSandboxBrowser.shared.click(target: target)
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_type":
+            guard let selector = stringArg(arguments, keys: ["selector", "target"]),
+                  let text = stringArg(arguments, keys: ["text"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('selector', 'text') for browser_type.")
+            }
+            let submit = boolArg(arguments, keys: ["submit"]) ?? false
+            let (ok, summary) = await MorphSandboxBrowser.shared.typeText(selector: selector, text: text, submit: submit)
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_scroll":
+            guard let deltaY = intArg(arguments, keys: ["delta_y", "deltaY"]) else {
+                return AgentToolResult(success: false, output: "Missing required integer parameter 'delta_y' for browser_scroll.")
+            }
+            let (ok, summary) = await MorphSandboxBrowser.shared.scroll(deltaY: deltaY)
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_back":
+            let (ok, summary) = await MorphSandboxBrowser.shared.goBack()
+            return AgentToolResult(success: ok, output: summary)
+
+        case "delegate_subtask":
+            return AgentToolResult(success: false, output: "delegate_subtask requires an active AgentRunner loop.")
+
+        default:
+            return AgentToolResult(success: false, output: "Unknown tool '\(toolName)'.")
+        }
+    }
+
+    // MARK: - Argument Extraction Helpers
+
+    private static func stringArg(_ args: [String: JSONValue], keys: [String]) -> String? {
+        for key in keys {
+            if let val = args[key]?.stringValue {
+                return val
+            }
+        }
+        return nil
+    }
+
+    private static func doubleArg(_ args: [String: JSONValue], keys: [String]) -> Double? {
+        for key in keys {
+            guard let val = args[key] else { continue }
+            if let d = val.doubleValue { return d }
+            if let s = val.stringValue, let d = Double(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return d
+            }
+        }
+        return nil
+    }
+
+    private static func intArg(_ args: [String: JSONValue], keys: [String]) -> Int? {
+        for key in keys {
+            guard let val = args[key] else { continue }
+            if let i = val.intValue { return i }
+            if let s = val.stringValue, let i = Int(s.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                return i
+            }
+        }
+        return nil
+    }
+
+    private static func boolArg(_ args: [String: JSONValue], keys: [String]) -> Bool? {
+        for key in keys {
+            guard let val = args[key] else { continue }
+            if let b = val.boolValue { return b }
+            if let s = val.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                if s == "true" || s == "1" || s == "yes" { return true }
+                if s == "false" || s == "0" || s == "no" { return false }
+            }
+        }
+        return nil
+    }
+
+    private static func stringArrayArg(_ args: [String: JSONValue], keys: [String]) -> [String]? {
+        for key in keys {
+            guard let val = args[key] else { continue }
+            if let arr = val.arrayValue {
+                return arr.compactMap { $0.stringValue }
+            }
+            if let str = val.stringValue {
+                return str.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            }
+        }
+        return nil
+    }
+}

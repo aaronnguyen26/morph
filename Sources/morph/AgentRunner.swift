@@ -1,0 +1,910 @@
+import AppKit
+import Foundation
+
+// MARK: - Step & Approval Models
+
+public enum AgentStepStatus: String, Sendable, Equatable {
+    case running
+    case pendingApproval
+    case succeeded
+    case failed
+    case denied
+}
+
+public struct AgentStepReceipt: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let stepNumber: Int
+    public let toolName: String
+    public let argumentsSummary: String
+    public var status: AgentStepStatus
+    public var summary: String
+    public var verified: Bool
+    public var output: String
+    public var durationMs: Int?
+    public let timestamp: Date
+
+    public init(
+        id: UUID = UUID(),
+        stepNumber: Int,
+        toolName: String,
+        argumentsSummary: String,
+        status: AgentStepStatus,
+        summary: String = "",
+        verified: Bool = false,
+        output: String = "",
+        durationMs: Int? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.stepNumber = stepNumber
+        self.toolName = toolName
+        self.argumentsSummary = argumentsSummary
+        self.status = status
+        self.summary = summary
+        self.verified = verified
+        self.output = output
+        self.durationMs = durationMs
+        self.timestamp = timestamp
+    }
+}
+
+public struct AgentApprovalRequest: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let toolName: String
+    public let argumentsSummary: String
+    public let reason: String
+
+    public init(
+        id: UUID = UUID(),
+        toolName: String,
+        argumentsSummary: String,
+        reason: String
+    ) {
+        self.id = id
+        self.toolName = toolName
+        self.argumentsSummary = argumentsSummary
+        self.reason = reason
+    }
+}
+
+// MARK: - Model Router
+
+public enum ModelRouter: Sendable {
+    public static func selectModel(for goal: String, availableModels: [String]) -> String {
+        guard !availableModels.isEmpty else { return "" }
+
+        let lower = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let heavyCodingKeywords = [
+            "refactor", "debug", "stack trace", "multi-file", "multifile",
+            "architecture", "implement", "unit test", "compiler", "algorithm",
+            "codebase", "pull request", "deep analysis", "fix bug"
+        ]
+
+        let needsHeavyModel = heavyCodingKeywords.contains(where: { lower.contains($0) })
+        let preferredOrder = needsHeavyModel
+            ? ["qwen3.8:27b", "qwen", "gemma4:12b", "gemma"]
+            : ["gemma4:12b", "gemma", "qwen3.8:27b", "qwen"]
+
+        for candidate in preferredOrder {
+            if let exact = availableModels.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                return exact
+            }
+            if let prefix = availableModels.first(where: { $0.lowercased().hasPrefix(candidate) }) {
+                return prefix
+            }
+            if let match = availableModels.first(where: { $0.lowercased().contains(candidate) }) {
+                return match
+            }
+        }
+
+        return availableModels[0]
+    }
+}
+
+// MARK: - AgentRunner
+
+@MainActor
+public final class AgentRunner: ObservableObject {
+    public typealias ToolExecutor = @Sendable (_ toolName: String, _ arguments: [String: JSONValue]) async -> AgentToolResult
+    public typealias IrreversibleChecker = @Sendable (_ toolName: String, _ arguments: [String: JSONValue]) -> String?
+    public typealias ToolDefinitionsProvider = @Sendable () -> [OllamaTool]
+
+    public static let preferredModels = ["qwen3.8:27b", "gemma4:12b"]
+    public static let maxDelegationDepth = 2
+    private static let verificationReminderPrompt = "Verify the effect of your last action using get_screen_context or a read-only check before concluding."
+
+    @Published public var availableModels: [String] = []
+    @Published public var selectedModel: String = ""
+    @Published public var isOllamaReachable: Bool = false
+    @Published public var isRunning: Bool = false
+    @Published public var steps: [AgentStepReceipt] = []
+    @Published public var pendingApproval: AgentApprovalRequest?
+    @Published public var finalAnswer: String?
+    @Published public var errorMessage: String?
+
+    private let client: OllamaClient
+    private let maxSteps: Int
+    private let toolDefinitionsProvider: ToolDefinitionsProvider
+    private let irreversibleChecker: IrreversibleChecker
+    private let toolExecutor: ToolExecutor
+
+    private var runTask: Task<Void, Never>?
+    private var runTaskID: UUID?
+    private var lastDiscoveryError: String?
+    private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var didYieldPanelForGUI: Bool = false
+
+    public init(
+        client: OllamaClient = OllamaClient(),
+        maxSteps: Int = 12,
+        toolDefinitionsProvider: @escaping ToolDefinitionsProvider = { AgentToolRegistry.ollamaTools() },
+        irreversibleChecker: @escaping IrreversibleChecker = { name, args in
+            AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
+        },
+        toolExecutor: @escaping ToolExecutor = { name, args in
+            await AgentToolRegistry.execute(toolName: name, arguments: args)
+        }
+    ) {
+        self.client = client
+        self.maxSteps = max(1, maxSteps)
+        self.toolDefinitionsProvider = toolDefinitionsProvider
+        self.irreversibleChecker = irreversibleChecker
+        self.toolExecutor = toolExecutor
+    }
+
+    // MARK: - Model Discovery
+
+    public func refreshModels() async {
+        do {
+            let tags = try await client.listModels()
+            let names = tags.map(\.name)
+            isOllamaReachable = true
+            lastDiscoveryError = nil
+            availableModels = names
+            selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
+        } catch let clientError as OllamaClientError {
+            if case .ollamaNotRunning = clientError {
+                isOllamaReachable = false
+                lastDiscoveryError = nil
+            } else {
+                isOllamaReachable = true
+                lastDiscoveryError = clientError.localizedDescription
+            }
+            availableModels = []
+        } catch {
+            isOllamaReachable = false
+            lastDiscoveryError = error.localizedDescription
+            availableModels = []
+        }
+    }
+
+    public static func choosePreferredModel(current: String, available: [String]) -> String {
+        if !current.isEmpty, available.contains(current) {
+            return current
+        }
+        for preferred in preferredModels {
+            if let exact = available.first(where: { $0.caseInsensitiveCompare(preferred) == .orderedSame }) {
+                return exact
+            }
+            if let prefixMatch = available.first(where: { $0.lowercased().hasPrefix(preferred.lowercased()) }) {
+                return prefixMatch
+            }
+        }
+        return available.first ?? ""
+    }
+
+    // MARK: - Execution
+
+    @discardableResult
+    public func submit(goal: String) -> Task<Void, Never> {
+        let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedGoal.isEmpty else {
+            return Task { }
+        }
+
+        cancel()
+
+        steps = []
+        finalAnswer = nil
+        errorMessage = nil
+        pendingApproval = nil
+        isRunning = true
+
+        let taskID = UUID()
+        runTaskID = taskID
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.executeLoop(goal: trimmedGoal, expectedTaskID: taskID)
+        }
+        runTask = task
+        return task
+    }
+
+    public func clear() {
+        cancel()
+        steps = []
+        finalAnswer = nil
+        errorMessage = nil
+        pendingApproval = nil
+    }
+
+    public func approvePending() {
+        guard let continuation = approvalContinuation else { return }
+        approvalContinuation = nil
+        pendingApproval = nil
+        continuation.resume(returning: true)
+    }
+
+    public func denyPending() {
+        guard let continuation = approvalContinuation else { return }
+        approvalContinuation = nil
+        pendingApproval = nil
+        continuation.resume(returning: false)
+    }
+
+    public func cancel() {
+        runTaskID = nil
+        runTask?.cancel()
+        runTask = nil
+
+        if let continuation = approvalContinuation {
+            approvalContinuation = nil
+            pendingApproval = nil
+            continuation.resume(returning: false)
+        } else {
+            pendingApproval = nil
+        }
+
+        if isRunning {
+            isRunning = false
+        }
+    }
+
+    // MARK: - Agent Loop
+
+    private struct LoopOutcome {
+        let finalAnswer: String?
+        let errorMessage: String?
+        let stepCount: Int
+        let verified: Bool
+        let hitStepLimit: Bool
+    }
+
+    @discardableResult
+    private func executeLoop(
+        goal: String,
+        maxSteps: Int? = nil,
+        depth: Int = 0,
+        expectedTaskID: UUID? = nil
+    ) async -> LoopOutcome {
+        let isRoot = (depth == 0)
+        let stepLimit = max(1, maxSteps ?? self.maxSteps)
+        let isCurrentRootRun: () -> Bool = {
+            isRoot && (expectedTaskID == nil || self.runTaskID == expectedTaskID)
+        }
+
+        defer {
+            if isCurrentRootRun() {
+                if !MorphEnvironment.isTestingEnvironment && didYieldPanelForGUI {
+                    didYieldPanelForGUI = false
+                    if let controller = MorphController.shared, controller.isAgentPopupOpen {
+                        controller.panel?.becomesKeyOnlyIfNeeded = false
+                        controller.panel?.ignoresMouseEvents = false
+                        controller.panel?.orderFrontRegardless()
+                    }
+                }
+                isRunning = false
+                runTask = nil
+                runTaskID = nil
+            }
+        }
+
+        if selectedModel.isEmpty && availableModels.isEmpty {
+            await refreshModels()
+        }
+
+        guard !Task.isCancelled else {
+            if isCurrentRootRun() { errorMessage = "Cancelled." }
+            return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: 0, verified: false, hitStepLimit: false)
+        }
+
+        if isRoot && !availableModels.isEmpty {
+            let routed = ModelRouter.selectModel(for: goal, availableModels: availableModels)
+            if !routed.isEmpty {
+                selectedModel = routed
+            }
+        }
+
+        guard !selectedModel.isEmpty else {
+            let msg: String
+            if let discoveryError = lastDiscoveryError, !discoveryError.isEmpty {
+                msg = discoveryError
+            } else if isOllamaReachable {
+                msg = "No local Ollama models installed. Pull a model such as `qwen3.8:27b` or `gemma4:12b`."
+            } else {
+                msg = "Ollama is not reachable at \(client.baseURL.absoluteString). Start Ollama locally (`ollama serve`)."
+            }
+            if isCurrentRootRun() { errorMessage = msg }
+            return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)
+        }
+
+        let model = selectedModel
+        let allTools = toolDefinitionsProvider()
+        let tools = depth >= Self.maxDelegationDepth
+            ? allTools.filter { $0.function.name != "delegate_subtask" }
+            : allTools
+        var messages: [OllamaChatMessage] = [
+            OllamaChatMessage(role: "system", content: Self.systemPrompt),
+            OllamaChatMessage(role: "user", content: goal)
+        ]
+
+        var stepCounter = 0
+        var needsVerification = false
+        var didInjectVerificationReminder = false
+        var unverifiedMutationIndices: [Int] = []
+
+        for _ in 0..<stepLimit {
+            guard !Task.isCancelled else {
+                if isCurrentRootRun() { errorMessage = "Cancelled." }
+                return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+            }
+
+            let response: OllamaChatResponse
+            do {
+                response = try await client.chat(
+                    model: model,
+                    messages: messages,
+                    tools: tools.isEmpty ? nil : tools
+                )
+                isOllamaReachable = true
+            } catch OllamaClientError.cancelled {
+                if isCurrentRootRun() { errorMessage = "Cancelled." }
+                return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+            } catch is CancellationError {
+                if isCurrentRootRun() { errorMessage = "Cancelled." }
+                return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+            } catch {
+                if let clientError = error as? OllamaClientError,
+                   case .ollamaNotRunning = clientError {
+                    isOllamaReachable = false
+                }
+                let msg = error.localizedDescription
+                if isCurrentRootRun() { errorMessage = msg }
+                return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: stepCounter, verified: false, hitStepLimit: false)
+            }
+
+            messages.append(response.message)
+
+            guard let toolCalls = response.message.toolCalls, !toolCalls.isEmpty else {
+                if needsVerification && !didInjectVerificationReminder {
+                    didInjectVerificationReminder = true
+                    messages.append(
+                        OllamaChatMessage(
+                            role: "user",
+                            content: Self.verificationReminderPrompt
+                        )
+                    )
+                    continue
+                }
+
+                let text = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let answer = text.isEmpty ? "Completed." : text
+                if isCurrentRootRun() {
+                    finalAnswer = answer
+                }
+                return LoopOutcome(
+                    finalAnswer: answer,
+                    errorMessage: nil,
+                    stepCount: stepCounter,
+                    verified: !needsVerification,
+                    hitStepLimit: false
+                )
+            }
+
+            for toolCall in toolCalls {
+                guard !Task.isCancelled else {
+                    if isCurrentRootRun() { errorMessage = "Cancelled." }
+                    return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+                }
+
+                stepCounter += 1
+                let toolName = toolCall.function.name
+                let args = toolCall.function.arguments
+                let argSummary = Self.formatArgumentsSummary(args)
+                let stepSummary = Self.formatStepSummary(toolName: toolName, arguments: args)
+
+                let receiptIndex: Int?
+                if isRoot {
+                    let idx = steps.count
+                    steps.append(
+                        AgentStepReceipt(
+                            stepNumber: stepCounter,
+                            toolName: toolName,
+                            argumentsSummary: argSummary,
+                            status: .running,
+                            summary: stepSummary,
+                            verified: false
+                        )
+                    )
+                    receiptIndex = idx
+                } else {
+                    receiptIndex = nil
+                }
+
+                if toolName != "delegate_subtask", let reason = irreversibleChecker(toolName, args) {
+                    if let idx = receiptIndex {
+                        steps[idx].status = .pendingApproval
+                    }
+                    let approved = await requestApproval(
+                        toolName: toolName,
+                        argumentsSummary: argSummary,
+                        reason: reason
+                    )
+
+                    guard !Task.isCancelled else {
+                        if let idx = receiptIndex, isCurrentRootRun() {
+                            steps[idx].status = .denied
+                            steps[idx].output = "Cancelled while awaiting approval."
+                        }
+                        if isCurrentRootRun() { errorMessage = "Cancelled." }
+                        return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+                    }
+
+                    if !approved {
+                        let denialMessage = "Action denied by user: \(reason)"
+                        if let idx = receiptIndex {
+                            steps[idx].status = .denied
+                            steps[idx].output = denialMessage
+                        }
+                        messages.append(
+                            OllamaChatMessage(
+                                role: "tool",
+                                content: denialMessage,
+                                toolName: toolName
+                            )
+                        )
+                        continue
+                    }
+
+                    if let idx = receiptIndex {
+                        steps[idx].status = .running
+                    }
+                }
+
+                let startTime = Date()
+                let result: AgentToolResult
+                var subOutcome: LoopOutcome?
+
+                if toolName == "delegate_subtask" {
+                    if depth >= Self.maxDelegationDepth {
+                        result = AgentToolResult(
+                            success: false,
+                            output: "Subtask delegation depth limit (\(Self.maxDelegationDepth)) reached. Execute directly."
+                        )
+                    } else if let subGoal = args["goal"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                              !subGoal.isEmpty {
+                        let outcome = await executeLoop(goal: subGoal, maxSteps: 6, depth: depth + 1, expectedTaskID: expectedTaskID)
+                        subOutcome = outcome
+                        if let err = outcome.errorMessage {
+                            result = AgentToolResult(
+                                success: false,
+                                output: "Subtask failed (\(outcome.stepCount) steps): \(err)"
+                            )
+                        } else if outcome.hitStepLimit {
+                            result = AgentToolResult(
+                                success: false,
+                                output: "Subtask hit step limit (\(outcome.stepCount) steps, verified: \(outcome.verified)): \(outcome.finalAnswer ?? "Incomplete.")"
+                            )
+                        } else {
+                            result = AgentToolResult(
+                                success: true,
+                                output: "Subtask (\(outcome.stepCount) steps, verified: \(outcome.verified)): \(outcome.finalAnswer ?? "Completed.")"
+                            )
+                        }
+                    } else {
+                        result = AgentToolResult(
+                            success: false,
+                            output: "Missing required string parameter 'goal' for delegate_subtask."
+                        )
+                    }
+                } else {
+                    if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName) {
+                        yieldPanelForGUIInteraction()
+                    }
+                    result = await toolExecutor(toolName, args)
+                }
+
+                let elapsedMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
+
+                if let idx = receiptIndex {
+                    steps[idx].status = result.success ? .succeeded : .failed
+                    steps[idx].output = result.output
+                    steps[idx].durationMs = elapsedMs
+                }
+
+                if result.success {
+                    if toolName == "delegate_subtask" {
+                        let subVerified = subOutcome?.verified ?? false
+                        if subVerified {
+                            if let idx = receiptIndex {
+                                steps[idx].verified = true
+                            }
+                        } else {
+                            needsVerification = true
+                            didInjectVerificationReminder = false
+                            if let idx = receiptIndex {
+                                unverifiedMutationIndices.append(idx)
+                            }
+                        }
+                    } else if Self.isVerificationTool(toolName: toolName, arguments: args) {
+                        needsVerification = false
+                        didInjectVerificationReminder = false
+                        if let idx = receiptIndex {
+                            steps[idx].verified = true
+                        }
+                        if isRoot {
+                            for mutIdx in unverifiedMutationIndices {
+                                steps[mutIdx].verified = true
+                            }
+                            unverifiedMutationIndices.removeAll()
+                        }
+                    } else if Self.isMutatingTool(toolName: toolName, arguments: args) {
+                        needsVerification = true
+                        didInjectVerificationReminder = false
+                        if let idx = receiptIndex {
+                            unverifiedMutationIndices.append(idx)
+                        }
+                    }
+                }
+
+                messages.append(
+                    OllamaChatMessage(
+                        role: "tool",
+                        content: result.output,
+                        toolName: toolName
+                    )
+                )
+            }
+        }
+
+        let limitMsg = "Stopped after reaching the \(stepLimit)-turn step limit. Review the tool steps above for observed results."
+        if isCurrentRootRun() {
+            finalAnswer = limitMsg
+        }
+        return LoopOutcome(
+            finalAnswer: limitMsg,
+            errorMessage: nil,
+            stepCount: stepCounter,
+            verified: !needsVerification,
+            hitStepLimit: true
+        )
+    }
+
+    private func yieldPanelForGUIInteraction() {
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        if let controller = MorphController.shared,
+           controller.isAgentPopupOpen,
+           let panel = controller.panel {
+            if panel.isVisible {
+                panel.ignoresMouseEvents = true
+                panel.becomesKeyOnlyIfNeeded = true
+                panel.orderOut(nil)
+                didYieldPanelForGUI = true
+            }
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+                if !OSAutomationTools.activateLastTargetAppIfNeeded(),
+                   let prev = controller.previousApplication,
+                   !prev.isTerminated {
+                    prev.activate()
+                }
+            }
+        }
+    }
+
+    private func requestApproval(
+        toolName: String,
+        argumentsSummary: String,
+        reason: String
+    ) async -> Bool {
+        if !MorphEnvironment.isTestingEnvironment && didYieldPanelForGUI {
+            didYieldPanelForGUI = false
+            if let controller = MorphController.shared, controller.isAgentPopupOpen {
+                controller.panel?.presentForTyping()
+            }
+        }
+        pendingApproval = AgentApprovalRequest(
+            toolName: toolName,
+            argumentsSummary: argumentsSummary,
+            reason: reason
+        )
+
+        return await withCheckedContinuation { continuation in
+            if Task.isCancelled {
+                pendingApproval = nil
+                continuation.resume(returning: false)
+                return
+            }
+            self.approvalContinuation = continuation
+        }
+    }
+
+    // MARK: - Verification Classification & Formatting
+
+    public static func isGUIInteractionTool(_ toolName: String) -> Bool {
+        switch toolName {
+        case "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key":
+            return true
+        default:
+            return false
+        }
+    }
+
+    public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
+        switch toolName {
+        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read":
+            return true
+        case "run_shell":
+            guard let command = arguments["command"]?.stringValue else { return false }
+            return isReadOnlyShellCommand(command)
+        default:
+            return false
+        }
+    }
+
+    public static func isMutatingTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
+        if toolName.hasPrefix("mouse_") {
+            return true
+        }
+        switch toolName {
+        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type":
+            return true
+        case "run_shell":
+            guard let command = arguments["command"]?.stringValue else { return true }
+            return !isReadOnlyShellCommand(command)
+        default:
+            return false
+        }
+    }
+
+    public static func isReadOnlyShellCommand(_ command: String) -> Bool {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+
+        let sanitizedForStderr = trimmed.replacingOccurrences(of: "2>&1", with: "")
+        if sanitizedForStderr.contains(">") {
+            return false
+        }
+
+        let mutatingTokens = [
+            "rm ", "mv ", "cp ", "mkdir ", "rmdir ", "touch ", "chmod ", "chown ",
+            "tee ", "dd ", "kill ", "pkill ", "killall ", "open ", "sudo ",
+            "osascript ", "pbcopy"
+        ]
+        let lower = trimmed.lowercased()
+        for token in mutatingTokens where lower.contains(token) {
+            return false
+        }
+
+        let readOnlyPrefixes: Set<String> = [
+            "cd", "ls", "pwd", "echo", "printf", "cat", "head", "tail",
+            "grep", "egrep", "fgrep", "rg", "find", "which", "whereis",
+            "whoami", "id", "uname", "date", "ps", "pgrep", "uptime",
+            "df", "du", "env", "printenv", "wc", "stat", "file",
+            "readlink", "realpath", "basename", "dirname", "sw_vers",
+            "sysctl", "pbpaste", "mdfind", "mdls", "lsof", "ifconfig",
+            "pmset", "ioreg", "system_profiler"
+        ]
+
+        let segments = trimmed
+            .components(separatedBy: CharacterSet(charactersIn: ";|\n"))
+            .flatMap { $0.components(separatedBy: "&&") }
+            .flatMap { $0.components(separatedBy: "||") }
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        guard !segments.isEmpty else { return false }
+
+        for segment in segments {
+            let parts = segment.split(whereSeparator: { $0.isWhitespace }).map { String($0).lowercased() }
+            guard let first = parts.first else { return false }
+
+            if first == "find" {
+                let mutatingFindFlags: Set<String> = ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"]
+                if parts.contains(where: { mutatingFindFlags.contains($0) }) {
+                    return false
+                }
+                continue
+            }
+
+            if readOnlyPrefixes.contains(first) {
+                continue
+            }
+
+            if first == "git", parts.count >= 2 {
+                var idx = 1
+                while idx < parts.count {
+                    let arg = parts[idx]
+                    if arg == "-c" || arg == "--git-dir" || arg == "--work-tree" {
+                        idx += 2
+                        continue
+                    }
+                    if arg.hasPrefix("-") {
+                        idx += 1
+                        continue
+                    }
+                    break
+                }
+                if idx < parts.count {
+                    let sub = parts[idx]
+                    let readOnlyGit: Set<String> = ["status", "log", "diff", "branch", "show", "rev-parse", "ls-files", "describe", "tag"]
+                    if readOnlyGit.contains(sub) { continue }
+                }
+            }
+
+            if first == "defaults", parts.count >= 2 {
+                let sub = parts[1]
+                if sub == "read" || sub == "read-type" || sub == "domains" || sub == "find" { continue }
+            }
+
+            if first == "diskutil", parts.count >= 2 {
+                let sub = parts[1]
+                if sub == "list" || sub == "info" { continue }
+            }
+
+            if first == "launchctl", parts.count >= 2 {
+                let sub = parts[1]
+                if sub == "list" || sub == "print" { continue }
+            }
+
+            return false
+        }
+
+        return true
+    }
+
+    public static func formatStepSummary(toolName: String, arguments: [String: JSONValue]) -> String {
+        func str(_ keys: [String]) -> String? {
+            for key in keys {
+                if let val = arguments[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !val.isEmpty {
+                    return val
+                }
+            }
+            return nil
+        }
+
+        func num(_ keys: [String]) -> String? {
+            for key in keys {
+                if let d = arguments[key]?.doubleValue, d.isFinite {
+                    let rounded = d.rounded()
+                    if rounded >= Double(Int.min) && rounded < Double(Int.max) {
+                        return String(Int(rounded))
+                    }
+                    return String(Int(rounded > 0 ? Int.max : Int.min))
+                }
+                if let i = arguments[key]?.intValue {
+                    return String(i)
+                }
+                if let s = arguments[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   let d = Double(s), d.isFinite {
+                    let rounded = d.rounded()
+                    if rounded >= Double(Int.min) && rounded < Double(Int.max) {
+                        return String(Int(rounded))
+                    }
+                    return String(Int(rounded > 0 ? Int.max : Int.min))
+                }
+            }
+            return nil
+        }
+
+        func truncate(_ text: String, limit: Int = 56) -> String {
+            let singleLine = text.replacingOccurrences(of: "\n", with: " ")
+            if singleLine.count <= limit { return singleLine }
+            return String(singleLine.prefix(limit - 3)) + "..."
+        }
+
+        switch toolName {
+        case "mouse_move":
+            return "Move cursor to (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?"))"
+        case "mouse_click":
+            let btn = str(["button"]) ?? "left"
+            return "Click \(btn) at (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?"))"
+        case "mouse_drag":
+            return "Drag (\(num(["from_x", "fromX"]) ?? "?"), \(num(["from_y", "fromY"]) ?? "?")) to (\(num(["to_x", "toX"]) ?? "?"), \(num(["to_y", "toY"]) ?? "?"))"
+        case "scroll":
+            return "Scroll (\(num(["delta_x", "deltaX"]) ?? "0"), \(num(["delta_y", "deltaY"]) ?? "0"))"
+        case "type_text":
+            let text = str(["text"]) ?? ""
+            return "Type \"\(truncate(text, limit: 44))\""
+        case "press_key":
+            let key = str(["key"]) ?? "?"
+            if let mods = arguments["modifiers"]?.arrayValue?.compactMap(\.stringValue), !mods.isEmpty {
+                return "Press \(mods.joined(separator: "+"))+\(key)"
+            }
+            return "Press \(key)"
+        case "open_app":
+            return "Open \(str(["name"]) ?? "app")"
+        case "open_url":
+            return "Open \(truncate(str(["url", "urlString"]) ?? "URL", limit: 50))"
+        case "compose_email":
+            let to = str(["to"]) ?? "recipient"
+            let isSend = arguments["send"]?.boolValue ?? false
+            return isSend ? "Send email to \(to)" : "Draft email to \(to)"
+        case "run_shell":
+            return "Run `\(truncate(str(["command"]) ?? "", limit: 52))`"
+        case "clipboard_read":
+            return "Read clipboard"
+        case "clipboard_write":
+            return "Copy text to clipboard"
+        case "get_screen_context":
+            return "Inspect screen context"
+        case "inspect_ui_elements":
+            if let app = str(["app_name", "appName"]) {
+                return "Inspect UI elements in \(app)"
+            }
+            return "Inspect UI elements"
+        case "read_browser_page":
+            if let app = str(["app_name", "appName"]) {
+                return "Read browser page (\(app))"
+            }
+            return "Read active browser page"
+        case "read_screen_vision":
+            if let question = str(["question", "prompt"]) {
+                return "Inspect screen: \(truncate(question, limit: 42))"
+            }
+            return "Inspect screen via vision"
+        case "browser_open":
+            return "Browse \(truncate(str(["url", "urlString"]) ?? "URL", limit: 50))"
+        case "browser_read":
+            return "Read sandbox browser page"
+        case "browser_click":
+            return "Click \"\(truncate(str(["target", "selector", "text"]) ?? "", limit: 44))\" in browser"
+        case "browser_type":
+            return "Type \"\(truncate(str(["text"]) ?? "", limit: 36))\" into \(truncate(str(["selector", "target"]) ?? "field", limit: 24))"
+        case "browser_scroll":
+            return "Scroll browser (\(num(["delta_y", "deltaY"]) ?? "0"))"
+        case "browser_back":
+            return "Go back in sandbox browser"
+        case "delegate_subtask":
+            return "Delegate: \(truncate(str(["goal"]) ?? "", limit: 50))"
+        default:
+            return toolName
+        }
+    }
+
+    public static func formatArgumentsSummary(_ arguments: [String: JSONValue]) -> String {
+        guard !arguments.isEmpty else { return "{}" }
+        let parts = arguments.keys.sorted().map { key in
+            let value = arguments[key]?.compactDescription ?? "null"
+            return "\(key): \(value)"
+        }
+        let joined = parts.joined(separator: ", ")
+        if joined.count > 180 {
+            return String(joined.prefix(177)) + "..."
+        }
+        return joined
+    }
+
+    private static let systemPrompt = """
+    You are Morph, a local macOS automation agent running via Ollama with your own isolated background virtual computer.
+
+    Tools:
+    - Isolated Background Browser (offscreen, never interrupts the user): browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back
+    - Isolated Local Workspace: run_shell (runs in ~/.morph/sandbox by default)
+    - Live Desktop Inspection & Clipboard: get_screen_context, read_browser_page, read_screen_vision, inspect_ui_elements, clipboard_read, clipboard_write
+    - Live Desktop Mouse & Keyboard (only when explicitly asked): mouse_move, mouse_click, mouse_drag, scroll, type_text, press_key
+    - Live Desktop Apps, URLs & Email: open_app, open_url, compose_email
+    - Subtasks: delegate_subtask (for independent multi-step branches)
+
+    Smart Routing:
+    1. Isolated Background Computer First: ALWAYS use `browser_*` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`) for web browsing, opening URLs, reading profiles/pages, and clicking/typing on websites so the user's own browser, mouse, and screen are NEVER interrupted! Use `run_shell` (which defaults to `~/.morph/sandbox`) for local file/script work.
+    2. Live Desktop Only When Requested: Only use `open_app`, `open_url`, `mouse_click`, `type_text`, `press_key`, or `scroll` if the user explicitly asks to open or control an app on their live desktop. When reading what is already open on the user's live desktop, use `read_browser_page`, `read_screen_vision`, or `inspect_ui_elements`.
+
+    Rules:
+    1. After any mutating action (browser click/type, UI input, app/URL launch, shell write, email), verify the result with `browser_read`, `read_browser_page`, `read_screen_vision`, `get_screen_context`, `inspect_ui_elements`, `clipboard_read`, or a read-only check before concluding.
+    2. Never claim success or invent output. Cite only tool results you directly observed.
+    3. If the user denies an action, respect it and either use a safe alternative or report what was skipped.
+    4. Be terse. Report what you did and what you observed.
+    """
+}
