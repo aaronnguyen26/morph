@@ -938,5 +938,97 @@ final class AgentAutomationTests: XCTestCase {
         )
         XCTAssertTrue(visionRes.success, visionRes.output)
         XCTAssertTrue(visionRes.output.contains("Describe the latest picture"))
+        XCTAssertTrue(visionRes.output.contains("mode: fast"))
+
+        let explicitVisionRes = await AgentToolRegistry.execute(
+            toolName: "read_screen_vision",
+            arguments: [
+                "question": .string("Describe the photo"),
+                "include_vision": .bool(true)
+            ]
+        )
+        XCTAssertTrue(explicitVisionRes.success, explicitVisionRes.output)
+        XCTAssertTrue(explicitVisionRes.output.contains("mode: vision"))
+
+        let modeVisionRes = await AgentToolRegistry.execute(
+            toolName: "read_screen_vision",
+            arguments: [
+                "question": .string("Inspect layout"),
+                "mode": .string("vision")
+            ]
+        )
+        XCTAssertTrue(modeVisionRes.success, modeVisionRes.output)
+        XCTAssertTrue(modeVisionRes.output.contains("mode: vision"))
+    }
+
+    func testReadScreenVisionFastPathAndTimeoutCap() async throws {
+        // 1. Verify fast-path OCR + 768px JPEG encode stay well under 1 second on a 2048x1330 frame
+        let width = 2048
+        let height = 1330
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to create CGContext")
+            return
+        }
+        ctx.setFillColor(NSColor.white.cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let graphicsContext = NSGraphicsContext(cgContext: ctx, flipped: false)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphicsContext
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 32, weight: .medium),
+            .foregroundColor: NSColor.black
+        ]
+        NSAttributedString(string: "Sub-second Polar Screen Vision Benchmark", attributes: attrs)
+            .draw(at: NSPoint(x: 60, y: 600))
+        NSGraphicsContext.restoreGraphicsState()
+
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        let ocrText = OSAutomationTools.recognizeText(in: cgImage, recognitionLevel: .fast)
+        let jpeg768 = try XCTUnwrap(OSAutomationTools.encodeJPEGData(from: cgImage, maxDimension: 768, quality: 0.72))
+        let elapsedSeconds = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
+
+        XCTAssertTrue(ocrText.localizedCaseInsensitiveContains("Sub-second Polar Screen Vision"), "Got: \(ocrText)")
+        XCTAssertLessThan(elapsedSeconds, 1.0, "Fast OCR + 768px encode should complete in < 1s, took \(elapsedSeconds)s")
+        let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg768 as CFData, nil))
+        let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        XCTAssertLessThanOrEqual(max(decoded.width, decoded.height), 768)
+
+        // 2. Verify timeout cap prevents stalling on slow VLM calls
+        let timeoutStart = DispatchTime.now().uptimeNanoseconds
+        do {
+            let _: String = try await OSAutomationTools.runWithTimeout(seconds: 0.15) {
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+                return "late"
+            }
+            XCTFail("Expected runWithTimeout to throw on slow operation")
+        } catch {
+            let timeoutElapsed = Double(DispatchTime.now().uptimeNanoseconds - timeoutStart) / 1_000_000_000.0
+            XCTAssertLessThan(timeoutElapsed, 0.75, "Timeout cap should abort promptly, took \(timeoutElapsed)s")
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("timed out"))
+        }
+
+        // 3. Verify report assembly includes screen metadata and preserves windows + OCR on VLM timeout
+        let report = OSAutomationTools.assembleScreenVisionReport(
+            windowsSummary: "- Photos: \"Library\" (1200x800 at 0,0)",
+            ocrText: "Album: Vacation",
+            visionAnalysis: nil,
+            visionError: "Vision analysis timed out after 15s; returning windows and OCR text.",
+            screenMetadata: "capture: 1512x982, visible_windows: 1, ocr_ms: 95, total_ms: 140, mode: vision"
+        )
+        XCTAssertTrue(report.contains("[Screen Metadata]"))
+        XCTAssertTrue(report.contains("[Visible Windows]"))
+        XCTAssertTrue(report.contains("[Screen Text (OCR)]"))
+        XCTAssertTrue(report.contains("[Screen Vision]\n(unavailable: Vision analysis timed out"))
     }
 }
