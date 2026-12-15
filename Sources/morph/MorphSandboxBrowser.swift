@@ -12,11 +12,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// on macOS 14+, keeping Morph's cookies/sessions separate from the user's browsers.
     public static let persistentStoreIdentifier = UUID(uuidString: "A6E4F7D2-9C1B-4E8A-B3D5-6F2C1E9A4B80")!
 
-    /// Directory inside Morph's sandbox workspace where browser snapshots are written.
+    /// Directory inside Morph's mini-computer node where browser snapshots are written (`~/.morph/node/`).
     public static var defaultSnapshotDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".morph", isDirectory: true)
-            .appendingPathComponent("sandbox", isDirectory: true)
+        MorphMiniComputer.nodeHomeURL()
     }
 
     /// Default file path for `captureSnapshot()`.
@@ -37,11 +35,13 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     @Published public private(set) var isBusy: Bool = false
     @Published public private(set) var lastSnapshotImage: NSImage?
     @Published public private(set) var lastSnapshotPath: String?
+    @Published public private(set) var snapshotVersion: Int = 0
 
     private let webView: WKWebView
     private var navigationContinuation: CheckedContinuation<Result<Void, Error>, Never>?
     private var navigationTimeoutTask: Task<Void, Never>?
     private var lastDialogMessage: String?
+    private var sessionGeneration: Int = 0
 
     public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
         let config = WKWebViewConfiguration()
@@ -109,7 +109,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return (false, "Failed to load \(currentURL): \(error.localizedDescription)")
         }
 
-        return await extractPageSummary(maxTextLength: 1500, fallbackURL: normalized)
+        let summary = await extractPageSummary(maxTextLength: 1500, fallbackURL: normalized)
+        await captureAutomaticSnapshot()
+        return summary
     }
 
     /// Loads raw HTML directly into the offscreen browser (useful for local/offline rendering and tests).
@@ -121,7 +123,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if case .failure(let error) = navResult {
             return (false, "Failed to load HTML: \(error.localizedDescription)")
         }
-        return await extractPageSummary(maxTextLength: 1500, fallbackURL: baseURL?.absoluteString ?? "about:blank")
+        let summary = await extractPageSummary(maxTextLength: 1500, fallbackURL: baseURL?.absoluteString ?? "about:blank")
+        await captureAutomaticSnapshot()
+        return summary
     }
 
     /// Navigates back in the sandbox browser's history if possible.
@@ -136,7 +140,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if case .failure(let error) = navResult {
             return (false, "Failed to go back: \(error.localizedDescription)")
         }
-        return await extractPageSummary(maxTextLength: 1500, fallbackURL: webView.url?.absoluteString ?? "about:blank")
+        let summary = await extractPageSummary(maxTextLength: 1500, fallbackURL: webView.url?.absoluteString ?? "about:blank")
+        await captureAutomaticSnapshot()
+        return summary
     }
 
     /// Navigates forward in the sandbox browser's history if possible.
@@ -151,11 +157,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if case .failure(let error) = navResult {
             return (false, "Failed to go forward: \(error.localizedDescription)")
         }
-        return await extractPageSummary(maxTextLength: 1500, fallbackURL: webView.url?.absoluteString ?? "about:blank")
+        let summary = await extractPageSummary(maxTextLength: 1500, fallbackURL: webView.url?.absoluteString ?? "about:blank")
+        await captureAutomaticSnapshot()
+        return summary
     }
 
     /// Clears all cookies, cache, and storage in the sandbox browser's data store and resets to `about:blank`.
     public func resetSession() async -> (ok: Bool, summary: String) {
+        sessionGeneration += 1
         lastDialogMessage = nil
         let dataStore = webView.configuration.websiteDataStore
         let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -165,6 +174,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
         lastSnapshotImage = nil
         lastSnapshotPath = nil
+        snapshotVersion += 1
         syncPublishedState()
         return (true, "Sandbox browser session reset (cookies/storage cleared, navigated to about:blank).")
     }
@@ -418,6 +428,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
             }
 
+            await captureAutomaticSnapshot()
             let clicked = (obj["clicked"] as? String) ?? trimmed
             let currentURL = webView.url?.absoluteString ?? ""
             let title = webView.title ?? ""
@@ -557,6 +568,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 }
             }
 
+            await captureAutomaticSnapshot()
             let currentURL = webView.url?.absoluteString ?? ""
             let title = webView.title ?? ""
             let submitNote = submit ? " and submitted" : ""
@@ -581,6 +593,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
         do {
             let raw = try await webView.evaluateJavaScript(js) as? String ?? "{}"
+            await captureAutomaticSnapshot()
             guard let data = raw.data(using: .utf8),
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return (true, "Scrolled by \(deltaY)px.")
@@ -738,7 +751,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             if webView.isLoading {
                 _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
             }
-            syncPublishedState()
+            await captureAutomaticSnapshot()
 
             let keyName = (obj["key"] as? String) ?? trimmed
             let actionNote = (obj["actionNote"] as? String) ?? ""
@@ -763,6 +776,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if webView.isLoading {
             _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
         }
+        await captureAutomaticSnapshot()
         let currentURL = webView.url?.absoluteString ?? "about:blank"
         let title = webView.title ?? ""
         return (true, "Waited \(clamped)ms.\nCurrent URL: \(currentURL)\nTitle: \(title)")
@@ -780,6 +794,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 return (false, "Wait for load failed: \(error.localizedDescription)")
             }
         }
+        await captureAutomaticSnapshot()
         let currentURL = webView.url?.absoluteString ?? "about:blank"
         let title = webView.title ?? ""
         return (true, "Page loaded.\nCurrent URL: \(currentURL)\nTitle: \(title)")
@@ -787,12 +802,16 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Captures an offscreen PNG snapshot of the virtual `1280x800` browser viewport without opening any window.
     public func captureSnapshotData() async -> Result<Data, Error> {
+        let gen = sessionGeneration
         let config = WKSnapshotConfiguration()
         config.rect = webView.bounds
         config.afterScreenUpdates = true
 
         do {
             let image = try await webView.takeSnapshot(configuration: config)
+            guard gen == sessionGeneration else {
+                return .failure(CancellationError())
+            }
             guard let tiffData = image.tiffRepresentation,
                   let bitmap = NSBitmapImageRep(data: tiffData),
                   let pngData = bitmap.representation(using: .png, properties: [:]) else {
@@ -803,10 +822,32 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 ))
             }
             lastSnapshotImage = image
+            snapshotVersion += 1
             return .success(pngData)
         } catch {
             return .failure(error)
         }
+    }
+
+    /// Captures an offscreen snapshot after browser actions and writes it to `~/.morph/node/browser_snapshot.png`.
+    private func captureAutomaticSnapshot() async {
+        let gen = sessionGeneration
+        let dataResult = await captureSnapshotData()
+        guard gen == sessionGeneration else { return }
+        if case .success(let pngData) = dataResult {
+            let outputURL = Self.defaultSnapshotURL
+            do {
+                try FileManager.default.createDirectory(
+                    at: outputURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try pngData.write(to: outputURL, options: .atomic)
+                lastSnapshotPath = outputURL.path
+            } catch {
+                // Preserve in-memory lastSnapshotImage even if disk persistence fails.
+            }
+        }
+        syncPublishedState()
     }
 
     /// Captures an offscreen PNG snapshot and writes it to `toPath` (defaults to `~/.morph/sandbox/browser_snapshot.png`).
@@ -911,7 +952,13 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     // MARK: - WKNavigationDelegate
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let wasAwaitingNavigation = (navigationContinuation != nil)
         resolvePendingNavigation(with: .success(()))
+        if !wasAwaitingNavigation {
+            Task { @MainActor [weak self] in
+                await self?.captureAutomaticSnapshot()
+            }
+        }
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {

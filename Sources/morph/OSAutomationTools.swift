@@ -946,13 +946,10 @@ public enum OSAutomationTools {
         }
     }
 
-    /// Returns Morph's isolated sandbox working directory (`~/.morph/sandbox`), creating it if needed.
+    /// Returns Morph's isolated mini-computer workspace directory (`~/.morph/node/workspace` in production,
+    /// or a temporary directory in test mode), provisioning `Desktop`, `Documents`, `Downloads`, `tmp`, and `workspace`.
     public static func ensureSandboxDirectory() -> URL {
-        let sandboxURL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".morph", isDirectory: true)
-            .appendingPathComponent("sandbox", isDirectory: true)
-        try? FileManager.default.createDirectory(at: sandboxURL, withIntermediateDirectories: true)
-        return sandboxURL
+        MorphMiniComputer.provisionNode().workspaceURL
     }
 
     /// Executes a shell command via `/bin/zsh -lc` with a bounded timeout and returns exit code + stdout/stderr.
@@ -962,11 +959,12 @@ public enum OSAutomationTools {
             return AgentToolResult(success: false, output: "Shell command cannot be empty.")
         }
 
-        let sandboxURL = ensureSandboxDirectory()
+        let nodePaths = MorphMiniComputer.provisionNode()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
         proc.arguments = ["-lc", command]
-        proc.currentDirectoryURL = sandboxURL
+        proc.currentDirectoryURL = nodePaths.workspaceURL
+        proc.environment = MorphMiniComputer.shellEnvironment(for: nodePaths)
 
         let outPipe = Pipe()
         let errPipe = Pipe()
