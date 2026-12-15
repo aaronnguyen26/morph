@@ -70,20 +70,13 @@ public struct AgentApprovalRequest: Identifiable, Sendable, Equatable {
 // MARK: - Model Router
 
 public enum ModelRouter: Sendable {
+    /// Selects the fastest capable local model consistently to avoid GPU memory thrashing
+    /// between large 27B models and the 12B multimodal model used by vision tools.
     public static func selectModel(for goal: String, availableModels: [String]) -> String {
         guard !availableModels.isEmpty else { return "" }
+        _ = goal
 
-        let lower = goal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let heavyCodingKeywords = [
-            "refactor", "debug", "stack trace", "multi-file", "multifile",
-            "architecture", "implement", "unit test", "compiler", "algorithm",
-            "codebase", "pull request", "deep analysis", "fix bug"
-        ]
-
-        let needsHeavyModel = heavyCodingKeywords.contains(where: { lower.contains($0) })
-        let preferredOrder = needsHeavyModel
-            ? ["qwen3.8:27b", "qwen", "gemma4:12b", "gemma"]
-            : ["gemma4:12b", "gemma", "qwen3.8:27b", "qwen"]
+        let preferredOrder = ["gemma4:12b", "gemma4", "gemma", "qwen3.8:27b", "qwen"]
 
         for candidate in preferredOrder {
             if let exact = availableModels.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
@@ -111,7 +104,9 @@ public final class AgentRunner: ObservableObject {
 
     public static let preferredModels = ["qwen3.8:27b", "gemma4:12b"]
     public static let maxDelegationDepth = 2
-    private static let verificationReminderPrompt = "Verify the effect of your last action using get_screen_context or a read-only check before concluding."
+    private static let maxToolOutputChars = 4000
+    private static let maxConversationMessages = 28
+    private static let verificationReminderPrompt = "Verify the effect of your last action with one read-only check before concluding."
 
     @Published public var availableModels: [String] = []
     @Published public var selectedModel: String = ""
@@ -337,7 +332,7 @@ public final class AgentRunner: ObservableObject {
         let tools = depth >= Self.maxDelegationDepth
             ? allTools.filter { $0.function.name != "delegate_subtask" }
             : allTools
-        let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 5)
+        let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
         let systemContent = memoryContext.map { "\(Self.systemPrompt)\n\n\($0)" } ?? Self.systemPrompt
         var messages: [OllamaChatMessage] = [
             OllamaChatMessage(role: "system", content: systemContent),
@@ -356,12 +351,16 @@ public final class AgentRunner: ObservableObject {
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
             }
 
+            Self.trimConversationIfNeeded(&messages)
+
             let response: OllamaChatResponse
             do {
                 response = try await client.chat(
                     model: model,
                     messages: messages,
-                    tools: tools.isEmpty ? nil : tools
+                    tools: tools.isEmpty ? nil : tools,
+                    think: false,
+                    keepAlive: OllamaClient.defaultKeepAlive
                 )
                 isOllamaReachable = true
             } catch OllamaClientError.cancelled {
@@ -586,7 +585,7 @@ public final class AgentRunner: ObservableObject {
                 messages.append(
                     OllamaChatMessage(
                         role: "tool",
-                        content: result.output,
+                        content: Self.boundedToolOutput(result.output),
                         toolName: toolName
                     )
                 )
@@ -928,27 +927,34 @@ public final class AgentRunner: ObservableObject {
         return joined
     }
 
+    private static func boundedToolOutput(_ output: String) -> String {
+        guard output.count > maxToolOutputChars else { return output }
+        let headCount = maxToolOutputChars - 80
+        return String(output.prefix(headCount)) + "\n...[truncated \(output.count - headCount) chars]"
+    }
+
+    private static func trimConversationIfNeeded(_ messages: inout [OllamaChatMessage]) {
+        guard messages.count > maxConversationMessages else { return }
+        let keepHead = 2 // system + initial user goal
+        let keepTail = maxConversationMessages - keepHead
+        let tailStart = messages.count - keepTail
+        if tailStart > keepHead {
+            messages.removeSubrange(keepHead..<tailStart)
+        }
+    }
+
     private static let systemPrompt = """
-    You are Morph, a local macOS automation agent running via Ollama with your own isolated background virtual computer.
+    You are Morph, a fast local macOS automation agent running via Ollama.
 
-    Tools:
-    - Persistent Second Brain (~/.morph/brain/): brain_remember, brain_recall, brain_list, brain_forget
-    - Isolated Background Browser (offscreen, never interrupts the user): browser_open, browser_read, browser_click, browser_type, browser_scroll, browser_back
-    - Isolated Local Workspace & File Search: run_shell (runs in ~/.morph/sandbox by default), find_files
-    - Live Desktop Inspection & Clipboard: get_screen_context, read_browser_page, read_screen_vision, inspect_ui_elements, clipboard_read, clipboard_write
-    - Live Desktop Mouse & Keyboard (only when explicitly asked): mouse_move, mouse_click, mouse_drag, scroll, type_text, press_key
-    - Live Desktop Apps, URLs & Email: open_app, open_url, compose_email
-    - Subtasks: delegate_subtask (for independent multi-step branches)
-
-    Smart Routing:
-    1. Isolated Background Computer First: ALWAYS use `browser_*` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`) for web browsing, opening URLs, reading profiles/pages, and clicking/typing on websites so the user's own browser, mouse, and screen are NEVER interrupted! Use `run_shell` (which defaults to `~/.morph/sandbox`) and `find_files` for local file/script work.
-    2. Live Desktop Only When Requested: Only use `open_app`, `open_url`, `mouse_click`, `type_text`, `press_key`, or `scroll` if the user explicitly asks to open or control an app on their live desktop. When reading what is already open on the user's live desktop, use `read_browser_page` (for browsers), `read_screen_vision` (for visual/media apps like Photos, Preview, or general screen content), or `inspect_ui_elements` (for interactive controls). If `inspect_ui_elements` fails or returns insufficient visual detail, call `read_screen_vision` instead of giving up.
-    3. Second Brain Memory: Use `brain_recall` / `brain_list` when prior context, preferences, or project notes might help, and use `brain_remember` to persist durable facts, user preferences, or project notes across tasks.
+    Routing:
+    - Web tasks: use `browser_*` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) offscreen so the user's desktop is never interrupted.
+    - Local files/commands: use `run_shell` (defaults to `~/.morph/sandbox`) and `find_files`.
+    - Live desktop (only when requested or reading open apps): pick ONE inspection tool per check—`read_browser_page` for browsers, `inspect_ui_elements` for native controls, `read_screen_vision` for visual/media content, or `get_screen_context` for frontmost app/window. Do not chain multiple inspection tools when one suffices.
+    - Memory: use `brain_recall` / `brain_remember` for durable user preferences or project notes.
 
     Rules:
-    1. After any mutating action (browser click/type, UI input, app/URL launch, shell write, email), verify the result with `browser_read`, `read_browser_page`, `read_screen_vision`, `get_screen_context`, `inspect_ui_elements`, `clipboard_read`, or a read-only check before concluding.
-    2. Never claim success or invent output. Cite only tool results you directly observed.
-    3. If the user denies an action, respect it and either use a safe alternative or report what was skipped.
-    4. Be terse. Report what you did and what you observed.
+    1. Execute steps directly and concisely. Do not repeat unnecessary read calls.
+    2. After any mutating action, verify once with a single read-only check before concluding.
+    3. Never invent output; cite only observed tool results and keep your final answer terse.
     """
 }
