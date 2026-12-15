@@ -266,6 +266,15 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "browser_back",
+            description: "Navigate back to the previous page in Morph's isolated background browser history.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
             name: "delegate_subtask",
             description: "Delegate an independent multi-step subtask to a fresh isolated sub-agent and return its concise verified summary.",
             parameters: .object([
@@ -519,6 +528,9 @@ public enum AgentToolRegistry {
             let (ok, summary) = await MorphSandboxBrowser.shared.scroll(deltaY: deltaY)
             return AgentToolResult(success: ok, output: summary)
 
+        case "browser_back":
+            let (ok, summary) = await MorphSandboxBrowser.shared.goBack()
+            return AgentToolResult(success: ok, output: summary)
         case "delegate_subtask":
             return AgentToolResult(success: false, output: "delegate_subtask requires an active AgentRunner loop.")
 

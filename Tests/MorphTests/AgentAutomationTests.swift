@@ -177,7 +177,17 @@ final class AgentAutomationTests: XCTestCase {
             "run_shell",
             "clipboard_read",
             "clipboard_write",
-            "get_screen_context"
+            "get_screen_context",
+            "inspect_ui_elements",
+            "read_browser_page",
+            "read_screen_vision",
+            "browser_open",
+            "browser_read",
+            "browser_click",
+            "browser_type",
+            "browser_scroll",
+            "browser_back",
+            "delegate_subtask"
         ]
         XCTAssertEqual(names, expected)
         XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expected.count)
@@ -602,5 +612,167 @@ final class AgentAutomationTests: XCTestCase {
             screenCaptureTrusted: true
         )
         XCTAssertTrue(info.formattedSummary.contains("screen_capture_trusted: true"))
+    }
+
+    // MARK: - 5. MorphSandboxBrowser (Isolated Offscreen Background Browser)
+
+    func testMorphSandboxBrowserUsesIsolatedNonPersistentDataStoreAndOffscreenWebView() async {
+        let browserA = MorphSandboxBrowser()
+        let browserB = MorphSandboxBrowser()
+
+        XCTAssertTrue(browserA.isUsingNonPersistentDataStore)
+        XCTAssertTrue(browserB.isUsingNonPersistentDataStore)
+        XCTAssertFalse(browserA.isAttachedToWindow)
+        XCTAssertFalse(browserB.isAttachedToWindow)
+
+        let htmlA = """
+        <!doctype html>
+        <html>
+          <head><title>Isolation A</title></head>
+          <body>
+            <p id="status">Initial A</p>
+            <script>
+              localStorage.setItem('morph_isolation_key', 'from_A');
+              document.cookie = 'morph_cookie=secret_A; path=/';
+            </script>
+          </body>
+        </html>
+        """
+        let loadA = await browserA.loadHTML(htmlA, baseURL: URL(string: "https://sandbox-a.example.com/"))
+        XCTAssertTrue(loadA.ok, loadA.summary)
+
+        let loadB = await browserB.loadHTML("<html><head><title>Isolation B</title></head><body><p>B</p></body></html>", baseURL: URL(string: "https://sandbox-a.example.com/"))
+        XCTAssertTrue(loadB.ok, loadB.summary)
+
+        let valA = try? await browserA.evaluateJS("localStorage.getItem('morph_isolation_key')") as? String
+        let valB = try? await browserB.evaluateJS("localStorage.getItem('morph_isolation_key')") as? String
+        XCTAssertEqual(valA, "from_A")
+        XCTAssertNil(valB, "Separate MorphSandboxBrowser instances must not share localStorage")
+
+        let resetRes = await browserA.resetSession()
+        XCTAssertTrue(resetRes.ok)
+        XCTAssertEqual(browserA.currentURLString, "about:blank")
+    }
+
+    func testMorphSandboxBrowserNavigationReadClickTypeSelectScrollAndHistoryWithoutFocusSteal() async throws {
+        let frontmostBefore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        let browser = MorphSandboxBrowser()
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("morph_sandbox_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let page2URL = tempDir.appendingPathComponent("page2.html")
+        try """
+        <!doctype html>
+        <html>
+          <head><title>Sandbox Page 2</title></head>
+          <body>
+            <h1>Welcome to Page 2</h1>
+            <p>Navigated cleanly in background.</p>
+          </body>
+        </html>
+        """.write(to: page2URL, atomically: true, encoding: .utf8)
+
+        let page1URL = tempDir.appendingPathComponent("page1.html")
+        try """
+        <!doctype html>
+        <html>
+          <head><title>Sandbox Page 1</title></head>
+          <body style="height: 2400px;">
+            <h1>Sandbox Home</h1>
+            <label for="nameInput">Full Name</label>
+            <input id="nameInput" name="fullName" placeholder="Enter name" type="text" />
+            <input id="secretInput" name="secret" type="password" value="hunter2" />
+            <select id="roleSelect" name="role">
+              <option value="viewer">Viewer</option>
+              <option value="editor">Editor</option>
+            </select>
+            <input id="agreeBox" type="checkbox" />
+            <button id="applyBtn" type="button" onclick="document.getElementById('result').innerText = 'Applied:' + document.getElementById('nameInput').value + ':' + document.getElementById('roleSelect').value;">Apply</button>
+            <button id="alertBtn" type="button" onclick="alert('Background alert handled');">Trigger Alert</button>
+            <a id="nextLink" href="page2.html" target="_blank">Next Page</a>
+            <div id="result">Waiting</div>
+            <button id="hiddenBtn" style="display:none;">Hidden Action</button>
+          </body>
+        </html>
+        """.write(to: page1URL, atomically: true, encoding: .utf8)
+
+        let openRes = await browser.open(urlString: page1URL.absoluteString)
+        XCTAssertTrue(openRes.ok, openRes.summary)
+        XCTAssertTrue(openRes.summary.contains("Sandbox Page 1"))
+
+        let readRes = await browser.readPage()
+        XCTAssertTrue(readRes.ok, readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("Interactive Elements:"))
+        XCTAssertTrue(readRes.summary.contains("placeholder=\"Enter name\""))
+        XCTAssertTrue(readRes.summary.contains("value=\"***\""), "Password input value must be masked")
+        XCTAssertFalse(readRes.summary.contains("hunter2"))
+        XCTAssertFalse(readRes.summary.contains("Hidden Action"), "Hidden elements must be excluded")
+
+        let typeRes = await browser.typeText(selector: "Enter name", text: "Polar Agent", submit: false)
+        XCTAssertTrue(typeRes.ok, typeRes.summary)
+
+        let selectRes = await browser.typeText(selector: "#roleSelect", text: "Editor", submit: false)
+        XCTAssertTrue(selectRes.ok, selectRes.summary)
+
+        let checkRes = await browser.click(target: "#agreeBox")
+        XCTAssertTrue(checkRes.ok, checkRes.summary)
+        XCTAssertTrue(checkRes.summary.contains("checked=true"))
+
+        let clickRes = await browser.click(target: "Apply")
+        XCTAssertTrue(clickRes.ok, clickRes.summary)
+
+        let afterClickRead = await browser.readPage()
+        XCTAssertTrue(afterClickRead.summary.contains("Applied:Polar Agent:editor"))
+
+        let alertClick = await browser.click(target: "Trigger Alert")
+        XCTAssertTrue(alertClick.ok, alertClick.summary)
+        let afterAlertRead = await browser.readPage()
+        XCTAssertTrue(afterAlertRead.summary.contains("Last JS Dialog: alert(Background alert handled)"))
+
+        let scrollRes = await browser.scroll(deltaY: 500)
+        XCTAssertTrue(scrollRes.ok, scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("scrollY=500"))
+
+        // target="_blank" link must navigate in-place without opening any window
+        let linkClick = await browser.click(target: "Next Page")
+        XCTAssertTrue(linkClick.ok, linkClick.summary)
+        let page2Read = await browser.readPage()
+        XCTAssertTrue(page2Read.summary.contains("Sandbox Page 2"))
+        XCTAssertTrue(page2Read.summary.contains("Navigated cleanly in background."))
+
+        // Back navigation
+        let backRes = await browser.goBack()
+        XCTAssertTrue(backRes.ok, backRes.summary)
+        XCTAssertTrue(backRes.summary.contains("Sandbox Page 1"))
+
+        XCTAssertFalse(browser.isAttachedToWindow)
+        let frontmostAfter = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        XCTAssertEqual(frontmostBefore, frontmostAfter, "Sandbox browser must never steal focus from the frontmost app")
+    }
+
+    func testAgentToolRegistryExecutesBrowserToolsInBackground() async {
+        let htmlPayload = Data("<title>Data Page</title><h1>Hello Polar</h1><button onclick=\"document.title='Clicked'\">Go</button>".utf8).base64EncodedString()
+        let openResult = await AgentToolRegistry.execute(
+            toolName: "browser_open",
+            arguments: ["url": .string("data:text/html;base64,\(htmlPayload)")]
+        )
+        XCTAssertTrue(openResult.success, openResult.output)
+        XCTAssertTrue(openResult.output.contains("Hello Polar"))
+
+        let readResult = await AgentToolRegistry.execute(toolName: "browser_read", arguments: [:] as [String: JSONValue])
+        XCTAssertTrue(readResult.success, readResult.output)
+        XCTAssertTrue(readResult.output.contains("Go"))
+
+        let clickResult = await AgentToolRegistry.execute(
+            toolName: "browser_click",
+            arguments: ["target": .string("Go")]
+        )
+        XCTAssertTrue(clickResult.success, clickResult.output)
+        XCTAssertTrue(clickResult.output.contains("Title: Clicked"))
+
+        _ = await MorphSandboxBrowser.shared.resetSession()
+    }
     }
 }
