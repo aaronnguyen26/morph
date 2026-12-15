@@ -140,6 +140,8 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
     <string>Morph uses the camera for in-app Google Meet and Zoom video meetings.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Morph uses the microphone for in-app Google Meet and Zoom voice meetings.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Morph captures screen content to read visible text and assist with on-screen workflows.</string>
 </dict>
 </plist>
 EOF
@@ -149,12 +151,13 @@ find "$TMP_APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
 dot_clean "$TMP_APP_DIR" 2>/dev/null || true
 xattr -cr "$TMP_APP_DIR" 2>/dev/null || true
 
-SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -n 1 | awk -F '"' '{print $2}')
+SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -E "Apple Development|Developer ID Application|Morph Local Signing" | head -n 1 | awk -F '"' '{print $2}')
 if [ -n "$SIGN_IDENTITY" ]; then
     echo "🔏 Signing with identity: $SIGN_IDENTITY"
     codesign --force --deep --sign "$SIGN_IDENTITY" "$TMP_APP_DIR"
 else
     echo "🔏 Signing with ad-hoc signature (-)"
+    echo "ℹ️ Note: Ad-hoc signing updates CDHash on each build. If macOS Screen Recording or Accessibility stops working after a rebuild, toggle Morph off/on in System Settings > Privacy & Security."
     codesign --force --deep --sign - "$TMP_APP_DIR"
 fi
 

@@ -1,0 +1,1548 @@
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+import ImageIO
+import ScreenCaptureKit
+import UniformTypeIdentifiers
+import Vision
+
+/// Result of executing a desktop automation tool.
+public struct AgentToolResult: Sendable, Equatable {
+    public let success: Bool
+    public let output: String
+
+    public init(success: Bool, output: String) {
+        self.success = success
+        self.output = output
+    }
+}
+
+/// Snapshot of the current macOS screen, frontmost application, and pointer state.
+public struct ScreenContextInfo: Sendable, Equatable {
+    public let frontmostAppName: String?
+    public let frontmostBundleID: String?
+    public let screenBounds: CGRect
+    public let mouseX: Double
+    public let mouseY: Double
+    public let accessibilityTrusted: Bool
+    public let screenCaptureTrusted: Bool
+
+    public init(
+        frontmostAppName: String?,
+        frontmostBundleID: String?,
+        screenBounds: CGRect,
+        mouseX: Double,
+        mouseY: Double,
+        accessibilityTrusted: Bool,
+        screenCaptureTrusted: Bool = false
+    ) {
+        self.frontmostAppName = frontmostAppName
+        self.frontmostBundleID = frontmostBundleID
+        self.screenBounds = screenBounds
+        self.mouseX = mouseX
+        self.mouseY = mouseY
+        self.accessibilityTrusted = accessibilityTrusted
+        self.screenCaptureTrusted = screenCaptureTrusted
+    }
+
+    public var formattedSummary: String {
+        let app = frontmostAppName ?? "Unknown"
+        let bundle = frontmostBundleID ?? "unknown"
+        return """
+        frontmost_app: \(app) (\(bundle))
+        screen_bounds: x=\(OSAutomationTools.safeInt(screenBounds.origin.x)), y=\(OSAutomationTools.safeInt(screenBounds.origin.y)), width=\(OSAutomationTools.safeInt(screenBounds.size.width)), height=\(OSAutomationTools.safeInt(screenBounds.size.height))
+        mouse_position: x=\(OSAutomationTools.safeInt(mouseX)), y=\(OSAutomationTools.safeInt(mouseY))
+        accessibility_trusted: \(accessibilityTrusted)
+        screen_capture_trusted: \(screenCaptureTrusted)
+        """
+    }
+}
+
+/// Abstraction for posting CGEvents so unit tests can verify without moving the real cursor.
+public protocol CGEventPosting: Sendable {
+    func post(_ event: CGEvent)
+}
+
+/// Default live CGEvent poster targeting the HID event tap.
+public struct LiveCGEventPoster: CGEventPosting {
+    public init() {}
+
+    public func post(_ event: CGEvent) {
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        event.post(tap: .cghidEventTap)
+    }
+}
+
+/// macOS desktop automation primitives (mouse, keyboard, apps, browser, email, shell, clipboard, screen context).
+/// All CGEvent posting is guarded against `MorphEnvironment.isTestingEnvironment` so `swift test` never moves the cursor.
+public enum OSAutomationTools {
+    // MARK: - Mouse & Trackpad (CGEvent)
+
+    private final class TargetAppState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var pid: pid_t?
+
+        func set(_ pid: pid_t?) {
+            lock.lock()
+            self.pid = pid
+            lock.unlock()
+        }
+
+        func get() -> pid_t? {
+            lock.lock()
+            defer { lock.unlock() }
+            return pid
+        }
+    }
+
+    private static let lastTargetApp = TargetAppState()
+
+    @discardableResult
+    public static func activateLastTargetAppIfNeeded() -> Bool {
+        guard !MorphEnvironment.isTestingEnvironment else { return false }
+        guard let pid = lastTargetApp.get(),
+              pid != ProcessInfo.processInfo.processIdentifier,
+              let app = NSRunningApplication(processIdentifier: pid),
+              !app.isTerminated else {
+            return false
+        }
+        app.unhide()
+        return app.activate()
+    }
+
+    private static func findRunningApplication(named name: String) -> NSRunningApplication? {
+        let lower = name.lowercased()
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let candidates = NSWorkspace.shared.runningApplications.filter {
+            $0.processIdentifier != selfPID && !$0.isTerminated
+        }
+        if let exact = candidates.first(where: {
+            $0.localizedName?.lowercased() == lower ||
+            $0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased() == lower
+        }) {
+            return exact
+        }
+        return candidates.first(where: {
+            $0.localizedName?.lowercased().contains(lower) == true ||
+            $0.bundleURL?.deletingPathExtension().lastPathComponent.lowercased().contains(lower) == true
+        })
+    }
+
+    private static func smoothMoveCursor(
+        to target: CGPoint,
+        button: CGMouseButton = .left,
+        poster: CGEventPosting
+    ) -> Bool {
+        if MorphEnvironment.isTestingEnvironment {
+            guard let event = CGEvent(
+                mouseEventSource: nil,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: target,
+                mouseButton: button
+            ) else {
+                return false
+            }
+            poster.post(event)
+            return true
+        }
+
+        let start = CGEvent(source: nil)?.location ?? target
+        let distance = hypot(target.x - start.x, target.y - start.y)
+        if distance <= 2.0 {
+            guard let event = CGEvent(
+                mouseEventSource: nil,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: target,
+                mouseButton: button
+            ) else {
+                return false
+            }
+            poster.post(event)
+            return true
+        }
+
+        let steps = 9
+        let stepInterval: TimeInterval = 0.011
+        for step in 1...steps {
+            let t = Double(step) / Double(steps)
+            let eased = t * t * (3.0 - 2.0 * t)
+            let point = CGPoint(
+                x: start.x + (target.x - start.x) * eased,
+                y: start.y + (target.y - start.y) * eased
+            )
+            guard let event = CGEvent(
+                mouseEventSource: nil,
+                mouseType: .mouseMoved,
+                mouseCursorPosition: point,
+                mouseButton: button
+            ) else {
+                return false
+            }
+            poster.post(event)
+            if step < steps {
+                Thread.sleep(forTimeInterval: stepInterval)
+            }
+        }
+        return true
+    }
+
+    /// Moves the mouse cursor to `(x, y)` in global display coordinates.
+    public static func moveMouse(
+        x: Double,
+        y: Double,
+        poster: CGEventPosting = LiveCGEventPoster()
+    ) -> AgentToolResult {
+        if MorphEnvironment.isTestingEnvironment && poster is LiveCGEventPoster {
+            return AgentToolResult(success: true, output: "[TestMode] Moved mouse to (\(x), \(y))")
+        }
+
+        let point = CGPoint(x: x, y: y)
+        guard smoothMoveCursor(to: point, button: .left, poster: poster) else {
+            return AgentToolResult(success: false, output: "Failed to create mouseMoved CGEvent for (\(x), \(y)).")
+        }
+
+        return AgentToolResult(success: true, output: "Moved mouse to (\(safeInt(x)), \(safeInt(y))).")
+    }
+
+    /// Clicks the mouse at `(x, y)` with `button` (`left` or `right`) and `clickCount` (`1` or `2`).
+    public static func clickMouse(
+        x: Double,
+        y: Double,
+        button: String = "left",
+        clickCount: Int = 1,
+        poster: CGEventPosting = LiveCGEventPoster()
+    ) -> AgentToolResult {
+        let normalizedButton = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cgButton: CGMouseButton
+        let downType: CGEventType
+        let upType: CGEventType
+
+        switch normalizedButton {
+        case "", "left", "primary":
+            cgButton = .left
+            downType = .leftMouseDown
+            upType = .leftMouseUp
+        case "right", "secondary":
+            cgButton = .right
+            downType = .rightMouseDown
+            upType = .rightMouseUp
+        default:
+            return AgentToolResult(success: false, output: "Unsupported mouse button '\(button)'. Use 'left' or 'right'.")
+        }
+
+        let clampedCount = max(1, min(clickCount, 3))
+
+        if MorphEnvironment.isTestingEnvironment && poster is LiveCGEventPoster {
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Clicked \(normalizedButton.isEmpty ? "left" : normalizedButton) x\(clampedCount) at (\(x), \(y))"
+            )
+        }
+
+        if !MorphEnvironment.isTestingEnvironment,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            _ = activateLastTargetAppIfNeeded()
+        }
+
+        let point = CGPoint(x: x, y: y)
+        _ = smoothMoveCursor(to: point, button: cgButton, poster: poster)
+
+        for clickState in 1...clampedCount {
+            guard let downEvent = CGEvent(
+                mouseEventSource: nil,
+                mouseType: downType,
+                mouseCursorPosition: point,
+                mouseButton: cgButton
+            ),
+            let upEvent = CGEvent(
+                mouseEventSource: nil,
+                mouseType: upType,
+                mouseCursorPosition: point,
+                mouseButton: cgButton
+            ) else {
+                return AgentToolResult(success: false, output: "Failed to create mouse click CGEvent at (\(x), \(y)).")
+            }
+
+            downEvent.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+            upEvent.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
+            poster.post(downEvent)
+            poster.post(upEvent)
+        }
+
+        return AgentToolResult(
+            success: true,
+            output: "Clicked \(normalizedButton.isEmpty ? "left" : normalizedButton) button (count: \(clampedCount)) at (\(safeInt(x)), \(safeInt(y)))."
+        )
+    }
+
+    /// Drags the mouse from `(fromX, fromY)` to `(toX, toY)` using interpolated drag events.
+    public static func dragMouse(
+        fromX: Double,
+        fromY: Double,
+        toX: Double,
+        toY: Double,
+        poster: CGEventPosting = LiveCGEventPoster()
+    ) -> AgentToolResult {
+        if MorphEnvironment.isTestingEnvironment && poster is LiveCGEventPoster {
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Dragged mouse from (\(fromX), \(fromY)) to (\(toX), \(toY))"
+            )
+        }
+
+        let start = CGPoint(x: fromX, y: fromY)
+        let end = CGPoint(x: toX, y: toY)
+
+        guard let moveEvent = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .mouseMoved,
+            mouseCursorPosition: start,
+            mouseButton: .left
+        ),
+        let downEvent = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseDown,
+            mouseCursorPosition: start,
+            mouseButton: .left
+        ),
+        let upEvent = CGEvent(
+            mouseEventSource: nil,
+            mouseType: .leftMouseUp,
+            mouseCursorPosition: end,
+            mouseButton: .left
+        ) else {
+            return AgentToolResult(success: false, output: "Failed to create drag CGEvent sequence.")
+        }
+
+        poster.post(moveEvent)
+        poster.post(downEvent)
+
+        let steps = 10
+        for step in 1...steps {
+            let t = Double(step) / Double(steps)
+            let intermediate = CGPoint(
+                x: fromX + (toX - fromX) * t,
+                y: fromY + (toY - fromY) * t
+            )
+            if let dragEvent = CGEvent(
+                mouseEventSource: nil,
+                mouseType: .leftMouseDragged,
+                mouseCursorPosition: intermediate,
+                mouseButton: .left
+            ) {
+                poster.post(dragEvent)
+            }
+        }
+
+        poster.post(upEvent)
+        return AgentToolResult(
+            success: true,
+            output: "Dragged mouse from (\(safeInt(fromX)), \(safeInt(fromY))) to (\(safeInt(toX)), \(safeInt(toY)))."
+        )
+    }
+
+    /// Scrolls by `(deltaX, deltaY)` pixels, optionally moving the cursor to `(x, y)` first.
+    public static func scroll(
+        deltaX: Int32,
+        deltaY: Int32,
+        x: Double? = nil,
+        y: Double? = nil,
+        poster: CGEventPosting = LiveCGEventPoster()
+    ) -> AgentToolResult {
+        if MorphEnvironment.isTestingEnvironment && poster is LiveCGEventPoster {
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Scrolled deltaX=\(deltaX), deltaY=\(deltaY)"
+            )
+        }
+
+        if let x, let y {
+            _ = moveMouse(x: x, y: y, poster: poster)
+        }
+
+        guard let scrollEvent = CGEvent(
+            scrollWheelEvent2Source: nil,
+            units: .pixel,
+            wheelCount: 2,
+            wheel1: deltaY,
+            wheel2: deltaX,
+            wheel3: 0
+        ) else {
+            return AgentToolResult(success: false, output: "Failed to create scroll CGEvent.")
+        }
+
+        poster.post(scrollEvent)
+        return AgentToolResult(success: true, output: "Scrolled (deltaX: \(deltaX), deltaY: \(deltaY)).")
+    }
+
+    // MARK: - Keyboard (CGEvent)
+
+    /// Types arbitrary Unicode text using `CGEventKeyboardSetUnicodeString`.
+    public static func typeText(
+        _ text: String,
+        poster: CGEventPosting = LiveCGEventPoster()
+    ) -> AgentToolResult {
+        guard !text.isEmpty else {
+            return AgentToolResult(success: false, output: "Cannot type empty text.")
+        }
+
+        if MorphEnvironment.isTestingEnvironment && poster is LiveCGEventPoster {
+            return AgentToolResult(success: true, output: "[TestMode] Typed \(text.count) characters.")
+        }
+
+        if !MorphEnvironment.isTestingEnvironment,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            _ = activateLastTargetAppIfNeeded()
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+
+        let utf16 = Array(text.utf16)
+        let chunkSize = 20
+        var offset = 0
+
+        while offset < utf16.count {
+            let end = min(offset + chunkSize, utf16.count)
+            var chunk = Array(utf16[offset..<end])
+
+            guard let downEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+                  let upEvent = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else {
+                return AgentToolResult(success: false, output: "Failed to create keyboard CGEvent for typing.")
+            }
+
+            downEvent.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            upEvent.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: &chunk)
+            poster.post(downEvent)
+            poster.post(upEvent)
+
+            offset = end
+        }
+
+        return AgentToolResult(success: true, output: "Typed \(text.count) characters.")
+    }
+
+    /// Presses a key with optional modifier keys (`cmd`, `shift`, `opt`/`alt`, `ctrl`).
+    public static func pressKey(
+        key: String,
+        modifiers: [String] = [],
+        poster: CGEventPosting = LiveCGEventPoster()
+    ) -> AgentToolResult {
+        guard let keyCode = keyCode(for: key) else {
+            return AgentToolResult(success: false, output: "Unsupported key '\(key)'.")
+        }
+
+        let flags = modifierFlags(for: modifiers)
+
+        if MorphEnvironment.isTestingEnvironment && poster is LiveCGEventPoster {
+            let modSummary = modifiers.isEmpty ? "none" : modifiers.joined(separator: "+")
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Pressed key '\(key)' (keyCode=\(keyCode)) with modifiers=\(modSummary)"
+            )
+        }
+
+        guard let downEvent = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: true),
+              let upEvent = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: false) else {
+            return AgentToolResult(success: false, output: "Failed to create CGEvent for key '\(key)'.")
+        }
+
+        downEvent.flags = flags
+        upEvent.flags = flags
+        poster.post(downEvent)
+        poster.post(upEvent)
+
+        let modLabel = modifiers.isEmpty ? "" : "\(modifiers.joined(separator: "+"))+"
+        return AgentToolResult(success: true, output: "Pressed \(modLabel)\(key).")
+    }
+
+    /// Maps a list of modifier names (`cmd`, `shift`, `opt`/`alt`, `ctrl`) to `CGEventFlags`.
+    public static func modifierFlags(for modifiers: [String]) -> CGEventFlags {
+        var flags: CGEventFlags = []
+        for raw in modifiers {
+            switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "cmd", "command", "super", "meta":
+                flags.insert(.maskCommand)
+            case "shift":
+                flags.insert(.maskShift)
+            case "opt", "option", "alt":
+                flags.insert(.maskAlternate)
+            case "ctrl", "control":
+                flags.insert(.maskControl)
+            case "fn", "function":
+                flags.insert(.maskSecondaryFn)
+            default:
+                break
+            }
+        }
+        return flags
+    }
+
+    /// Maps named keys, letters, and digits to macOS virtual `CGKeyCode`.
+    public static func keyCode(for key: String) -> CGKeyCode? {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let code = namedKeyCodes[normalized] {
+            return code
+        }
+        return nil
+    }
+
+    private static let namedKeyCodes: [String: CGKeyCode] = [
+        // Letters (ANSI US layout)
+        "a": 0x00, "s": 0x01, "d": 0x02, "f": 0x03, "h": 0x04, "g": 0x05, "z": 0x06,
+        "x": 0x07, "c": 0x08, "v": 0x09, "b": 0x0B, "q": 0x0C, "w": 0x0D, "e": 0x0E,
+        "r": 0x0F, "y": 0x10, "t": 0x11, "o": 0x1F, "u": 0x20, "i": 0x22, "p": 0x23,
+        "l": 0x25, "j": 0x26, "k": 0x28, "n": 0x2D, "m": 0x2E,
+
+        // Digits
+        "1": 0x12, "2": 0x13, "3": 0x14, "4": 0x15, "6": 0x16, "5": 0x17,
+        "9": 0x19, "7": 0x1A, "8": 0x1C, "0": 0x1D,
+
+        // Punctuation
+        "=": 0x18, "-": 0x1B, "]": 0x1E, "[": 0x21, "'": 0x27, ";": 0x29,
+        "\\": 0x2A, ",": 0x2B, "/": 0x2C, ".": 0x2F, "`": 0x32,
+
+        // Special & navigation keys
+        "return": 0x24, "enter": 0x24,
+        "tab": 0x30,
+        "space": 0x31, " ": 0x31,
+        "delete": 0x33, "backspace": 0x33,
+        "escape": 0x35, "esc": 0x35,
+        "forwarddelete": 0x75, "del": 0x75,
+        "left": 0x7B, "leftarrow": 0x7B,
+        "right": 0x7C, "rightarrow": 0x7C,
+        "down": 0x7D, "downarrow": 0x7D,
+        "up": 0x7E, "uparrow": 0x7E,
+        "home": 0x73,
+        "end": 0x77,
+        "pageup": 0x74,
+        "pagedown": 0x79,
+
+        // Function keys
+        "f1": 0x7A, "f2": 0x78, "f3": 0x63, "f4": 0x76,
+        "f5": 0x60, "f6": 0x61, "f7": 0x62, "f8": 0x64,
+        "f9": 0x65, "f10": 0x6D, "f11": 0x67, "f12": 0x6F
+    ]
+
+    // MARK: - Apps, Browser & Email
+
+    /// Opens a macOS application by name (e.g. `"Safari"`, `"Notes"`).
+    public static func openApp(name: String) -> AgentToolResult {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AgentToolResult(success: false, output: "Application name cannot be empty.")
+        }
+
+        if MorphEnvironment.isTestingEnvironment {
+            return AgentToolResult(success: true, output: "[TestMode] Would open application '\(trimmed)'.")
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = ["-a", trimmed]
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                var targetApp = findRunningApplication(named: trimmed)
+                if targetApp == nil {
+                    for _ in 0..<6 {
+                        Thread.sleep(forTimeInterval: 0.05)
+                        if let found = findRunningApplication(named: trimmed) {
+                            targetApp = found
+                            break
+                        }
+                    }
+                }
+                if let app = targetApp {
+                    lastTargetApp.set(app.processIdentifier)
+                    app.unhide()
+                    app.activate()
+                    if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
+                        Thread.sleep(forTimeInterval: 0.08)
+                        app.activate()
+                    }
+                }
+                return AgentToolResult(success: true, output: "Opened application '\(trimmed)'.")
+            } else {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                return AgentToolResult(
+                    success: false,
+                    output: "Failed to open '\(trimmed)' (exit \(proc.terminationStatus)): \(errText)"
+                )
+            }
+        } catch {
+            return AgentToolResult(success: false, output: "Failed to launch '\(trimmed)': \(error.localizedDescription)")
+        }
+    }
+
+    /// Opens a URL in the default browser using `NSWorkspace.shared` (with `/usr/bin/open` fallback).
+    public static func openURL(_ urlString: String) -> AgentToolResult {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              ["http", "https", "mailto", "file"].contains(scheme) else {
+            return AgentToolResult(
+                success: false,
+                output: "Invalid or unsupported URL '\(urlString)'. Expected http, https, mailto, or file URL."
+            )
+        }
+
+        if MorphEnvironment.isTestingEnvironment {
+            return AgentToolResult(success: true, output: "[TestMode] Would open URL '\(url.absoluteString)'.")
+        }
+
+        if NSWorkspace.shared.open(url) {
+            return AgentToolResult(success: true, output: "Opened URL: \(url.absoluteString)")
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = [url.absoluteString]
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            if proc.terminationStatus == 0 {
+                return AgentToolResult(success: true, output: "Opened URL: \(url.absoluteString)")
+            }
+            return AgentToolResult(success: false, output: "Failed to open URL '\(url.absoluteString)' (exit \(proc.terminationStatus)).")
+        } catch {
+            return AgentToolResult(success: false, output: "Failed to open URL '\(url.absoluteString)': \(error.localizedDescription)")
+        }
+    }
+
+    /// Composes an email draft via AppleScript Mail.app or `mailto:` URL fallback.
+    /// Always creates a draft safely unless `send` is explicitly `true` (which requires prior approval).
+    public static func composeEmail(
+        to: String,
+        subject: String,
+        body: String,
+        send: Bool = false
+    ) -> AgentToolResult {
+        let trimmedTo = to.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTo.isEmpty else {
+            return AgentToolResult(success: false, output: "Recipient email address ('to') cannot be empty.")
+        }
+
+        if MorphEnvironment.isTestingEnvironment {
+            let mode = send ? "send" : "draft"
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Composed email \(mode) to \(trimmedTo) with subject '\(subject)'."
+            )
+        }
+
+        let script = appleScriptForEmail(to: trimmedTo, subject: subject, body: body, send: send)
+        if MorphAppleScriptRunner.run(script, timeout: 6.0) != nil {
+            let actionLabel = send ? "Sent" : "Drafted"
+            return AgentToolResult(
+                success: true,
+                output: "\(actionLabel) email in Mail.app to \(trimmedTo) (subject: \"\(subject)\")."
+            )
+        }
+
+        if send {
+            return AgentToolResult(
+                success: false,
+                output: "Failed to send email via Mail.app to \(trimmedTo)."
+            )
+        }
+
+        // Fallback to mailto: for drafts only
+        guard let mailto = mailtoURL(to: trimmedTo, subject: subject, body: body) else {
+            return AgentToolResult(success: false, output: "Failed to create Mail.app draft or mailto URL.")
+        }
+
+        if NSWorkspace.shared.open(mailto) {
+            return AgentToolResult(
+                success: true,
+                output: "Opened mailto draft to \(trimmedTo) (subject: \"\(subject)\")."
+            )
+        }
+
+        return AgentToolResult(success: false, output: "Failed to open email client for \(trimmedTo).")
+    }
+
+    /// Builds an escaped AppleScript string for creating (and optionally sending) a Mail.app message.
+    public static func appleScriptForEmail(
+        to: String,
+        subject: String,
+        body: String,
+        send: Bool = false
+    ) -> String {
+        let escapedTo = escapeAppleScriptString(to)
+        let escapedSubject = escapeAppleScriptString(subject)
+        let escapedBody = escapeAppleScriptString(body)
+        let activateLine = send ? "\n    activate" : ""
+        let sendLine = send ? "\n    send newMessage" : ""
+
+        return """
+        tell application "Mail"\(activateLine)
+            set newMessage to make new outgoing message with properties {subject:"\(escapedSubject)", content:"\(escapedBody)", visible:true}
+            tell newMessage
+                make new to recipient at end of to recipients with properties {address:"\(escapedTo)"}
+            end tell\(sendLine)
+            return "ok"
+        end tell
+        """
+    }
+
+    static func safeInt(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        let rounded = value.rounded()
+        if rounded >= Double(Int.max) { return Int.max }
+        if rounded <= Double(Int.min) { return Int.min }
+        return Int(rounded)
+    }
+
+    /// Builds a properly percent-encoded `mailto:` URL for email fallback.
+    public static func mailtoURL(to: String, subject: String, body: String) -> URL? {
+        var components = URLComponents()
+        components.scheme = "mailto"
+        components.path = to
+        var items: [URLQueryItem] = []
+        if !subject.isEmpty {
+            items.append(URLQueryItem(name: "subject", value: subject))
+        }
+        if !body.isEmpty {
+            items.append(URLQueryItem(name: "body", value: body))
+        }
+        components.queryItems = items.isEmpty ? nil : items
+        return components.url
+    }
+
+    private static func escapeAppleScriptString(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\\n")
+    }
+
+    // MARK: - Shell, Clipboard & Screen Context
+
+    private final class DataBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var data = Data()
+
+        func set(_ newData: Data) {
+            lock.lock()
+            data = newData
+            lock.unlock()
+        }
+
+        func get() -> Data {
+            lock.lock()
+            let copy = data
+            lock.unlock()
+            return copy
+        }
+    }
+
+    /// Returns Morph's isolated sandbox working directory (`~/.morph/sandbox`), creating it if needed.
+    public static func ensureSandboxDirectory() -> URL {
+        let sandboxURL = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".morph", isDirectory: true)
+            .appendingPathComponent("sandbox", isDirectory: true)
+        try? FileManager.default.createDirectory(at: sandboxURL, withIntermediateDirectories: true)
+        return sandboxURL
+    }
+
+    /// Executes a shell command via `/bin/zsh -lc` with a bounded timeout and returns exit code + stdout/stderr.
+    public static func runShell(_ command: String, timeout: TimeInterval = 15) -> AgentToolResult {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AgentToolResult(success: false, output: "Shell command cannot be empty.")
+        }
+
+        let sandboxURL = ensureSandboxDirectory()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        proc.arguments = ["-lc", command]
+        proc.currentDirectoryURL = sandboxURL
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let semaphore = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            semaphore.signal()
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            return AgentToolResult(success: false, output: "Failed to execute shell command: \(error.localizedDescription)")
+        }
+
+        let stdoutBuffer = DataBuffer()
+        let stderrBuffer = DataBuffer()
+        let readGroup = DispatchGroup()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutBuffer.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBuffer.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
+        let boundedTimeout = max(0.1, min(timeout, 120))
+        let waitResult = semaphore.wait(timeout: .now() + boundedTimeout)
+        if waitResult == .timedOut {
+            if proc.isRunning {
+                proc.terminate()
+            }
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            let partialOut = String(data: stdoutBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let partialErr = String(data: stderrBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return AgentToolResult(
+                success: false,
+                output: "Command timed out after \(boundedTimeout)s.\nstdout: \(partialOut)\nstderr: \(partialErr)"
+            )
+        }
+
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        let stdout = String(data: stdoutBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stderr = String(data: stderrBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let exitCode = proc.terminationStatus
+
+        var parts = ["exit_code: \(exitCode)"]
+        if !stdout.isEmpty {
+            parts.append("stdout:\n\(truncateOutput(stdout, limit: 8000))")
+        }
+        if !stderr.isEmpty {
+            parts.append("stderr:\n\(truncateOutput(stderr, limit: 4000))")
+        }
+        return AgentToolResult(success: exitCode == 0, output: parts.joined(separator: "\n"))
+    }
+
+    private static func truncateOutput(_ text: String, limit: Int) -> String {
+        guard text.count > limit else { return text }
+        let prefix = String(text.prefix(limit))
+        return "\(prefix)\n... [truncated \(text.count - limit) chars]"
+    }
+
+    /// Reads the current plain-text contents of `NSPasteboard.general`.
+    public static func readClipboard() -> AgentToolResult {
+        if let text = NSPasteboard.general.string(forType: .string) {
+            return AgentToolResult(success: true, output: text)
+        }
+        return AgentToolResult(success: true, output: "")
+    }
+
+    /// Writes plain text to `NSPasteboard.general`.
+    public static func writeClipboard(_ text: String) -> AgentToolResult {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let ok = pasteboard.setString(text, forType: .string)
+        if ok {
+            return AgentToolResult(success: true, output: "Wrote \(text.count) characters to clipboard.")
+        }
+        return AgentToolResult(success: false, output: "Failed to write to clipboard.")
+    }
+
+    /// Collects current frontmost app, screen bounds, mouse coordinates, and Accessibility trust status.
+    @MainActor
+    public static func currentScreenContext() -> ScreenContextInfo {
+        let frontApp = NSWorkspace.shared.frontmostApplication
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let bounds = screen?.frame ?? .zero
+        let mouseLocation = NSEvent.mouseLocation
+        let trusted = AXIsProcessTrusted()
+        let screenTrusted = MorphEnvironment.isTestingEnvironment ? false : CGPreflightScreenCaptureAccess()
+
+        return ScreenContextInfo(
+            frontmostAppName: frontApp?.localizedName,
+            frontmostBundleID: frontApp?.bundleIdentifier,
+            screenBounds: bounds,
+            mouseX: Double(mouseLocation.x),
+            mouseY: Double(mouseLocation.y),
+            accessibilityTrusted: trusted,
+            screenCaptureTrusted: screenTrusted
+        )
+    }
+
+    /// Returns a formatted summary of the current macOS screen context.
+    @MainActor
+    public static func getScreenContext() -> AgentToolResult {
+        let info = currentScreenContext()
+        return AgentToolResult(success: true, output: info.formattedSummary)
+    }
+
+    /// Inspects visible interactive UI elements (buttons, text fields, links, menu items)
+    /// of the frontmost or named application with their screen `(x, y)` center coordinates.
+    /// When Accessibility permission is not granted, automatically falls back to browser page
+    /// reading (if a browser is active) and silent screen vision analysis.
+    public static func inspectUIElements(appName: String? = nil, maxElements: Int = 60) async -> AgentToolResult {
+        if MorphEnvironment.isTestingEnvironment {
+            let target = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Inspected UI elements for \(target?.isEmpty == false ? target! : "frontmost app")."
+            )
+        }
+
+        guard AXIsProcessTrusted() else {
+            return await fallbackInspectWithoutAccessibility(appName: appName)
+        }
+
+        let axResult = await MainActor.run {
+            inspectUIElementsWithAccessibility(appName: appName, maxElements: maxElements)
+        }
+        if axResult.success && !axResult.output.contains("(no interactive elements found)") {
+            return axResult
+        }
+
+        let fallback = await fallbackInspectWithoutAccessibility(appName: appName)
+        if fallback.success {
+            return fallback
+        }
+        return axResult
+    }
+
+    // MARK: - Browser Page Reader & Silent Screen Vision (No Accessibility Required)
+
+    private static let supportedBrowsers: [(appName: String, aliases: [String])] = [
+        ("Safari", ["safari", "com.apple.safari"]),
+        ("Google Chrome", ["google chrome", "chrome", "com.google.chrome"]),
+        ("Arc", ["arc", "company.thebrowser.browser"]),
+        ("Brave Browser", ["brave browser", "brave", "com.brave.browser"]),
+        ("Microsoft Edge", ["microsoft edge", "edge", "com.microsoft.edgemac"])
+    ]
+
+    private static func resolveSupportedBrowser(named name: String?) -> String? {
+        guard let raw = name?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        for browser in supportedBrowsers {
+            if browser.appName.lowercased() == lower || browser.aliases.contains(lower) {
+                return browser.appName
+            }
+        }
+        for browser in supportedBrowsers {
+            if browser.aliases.contains(where: { lower.contains($0) }) || lower.contains(browser.appName.lowercased()) {
+                return browser.appName
+            }
+        }
+        return nil
+    }
+
+    private static func activeOrRunningBrowserName() async -> (frontmostBrowser: String?, runningBrowser: String?) {
+        await MainActor.run {
+            let front = NSWorkspace.shared.frontmostApplication
+            let frontMatch = resolveSupportedBrowser(named: front?.localizedName)
+                ?? resolveSupportedBrowser(named: front?.bundleIdentifier)
+
+            var runningMatch: String? = frontMatch
+            if runningMatch == nil {
+                let runningApps = NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }
+                for browser in supportedBrowsers {
+                    if runningApps.contains(where: {
+                        resolveSupportedBrowser(named: $0.localizedName) == browser.appName ||
+                        resolveSupportedBrowser(named: $0.bundleIdentifier) == browser.appName
+                    }) {
+                        runningMatch = browser.appName
+                        break
+                    }
+                }
+            }
+            return (frontMatch, runningMatch)
+        }
+    }
+
+    /// Reads the active tab's URL, title, and visible page text from Safari, Google Chrome,
+    /// Arc, Brave Browser, or Microsoft Edge using AppleScript (zero Accessibility permission required).
+    public static func readBrowserPage(appName: String? = nil) async -> AgentToolResult {
+        if MorphEnvironment.isTestingEnvironment {
+            let target = appName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Read browser page for \(target?.isEmpty == false ? target! : "active browser")."
+            )
+        }
+
+        let targetBrowser: String
+        if let requested = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+            guard let resolved = resolveSupportedBrowser(named: requested) else {
+                return AgentToolResult(
+                    success: false,
+                    output: "Unsupported browser '\(requested)'. Supported browsers: Safari, Google Chrome, Arc, Brave Browser, Microsoft Edge."
+                )
+            }
+            targetBrowser = resolved
+        } else {
+            let detected = await activeOrRunningBrowserName()
+            guard let resolved = detected.frontmostBrowser ?? detected.runningBrowser else {
+                return AgentToolResult(
+                    success: false,
+                    output: "No supported browser (Safari, Google Chrome, Arc, Brave Browser, Microsoft Edge) is currently running."
+                )
+            }
+            targetBrowser = resolved
+        }
+
+        let separator = "---MORPH_PAGE_FIELD---"
+        let script: String
+        if targetBrowser == "Safari" {
+            script = """
+            tell application "Safari"
+                if (count of windows) = 0 then return "__NO_WINDOW__"
+                set tabURL to ""
+                set tabTitle to ""
+                set tabText to ""
+                try
+                    set tabURL to URL of current tab of front window
+                end try
+                try
+                    set tabTitle to name of current tab of front window
+                end try
+                try
+                    set tabText to text of current tab of front window
+                end try
+                return tabURL & linefeed & "\(separator)" & linefeed & tabTitle & linefeed & "\(separator)" & linefeed & tabText
+            end tell
+            """
+        } else {
+            script = """
+            tell application "\(targetBrowser)"
+                if (count of windows) = 0 then return "__NO_WINDOW__"
+                set tabURL to ""
+                set tabTitle to ""
+                set tabText to ""
+                try
+                    set tabURL to URL of active tab of front window
+                end try
+                try
+                    set tabTitle to title of active tab of front window
+                end try
+                try
+                    set tabText to execute active tab of front window javascript "document.body ? document.body.innerText : ''"
+                end try
+                return tabURL & linefeed & "\(separator)" & linefeed & tabTitle & linefeed & "\(separator)" & linefeed & tabText
+            end tell
+            """
+        }
+
+        let rawOutput = await Task.detached(priority: .userInitiated) {
+            MorphAppleScriptRunner.run(script, timeout: 4.0)
+        }.value
+
+        guard let output = rawOutput else {
+            return AgentToolResult(
+                success: false,
+                output: "Failed to read active tab from \(targetBrowser) via AppleScript."
+            )
+        }
+
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "__NO_WINDOW__" {
+            return AgentToolResult(success: false, output: "\(targetBrowser) has no open windows.")
+        }
+
+        let parts = output.components(separatedBy: "\n\(separator)\n")
+        let url = (parts.indices.contains(0) ? parts[0] : "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let title = (parts.indices.contains(1) ? parts[1] : "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawText = (parts.indices.contains(2) ? parts[2] : "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let textSection: String
+        if rawText.isEmpty {
+            if targetBrowser == "Safari" {
+                textSection = "(no visible text returned)"
+            } else {
+                textSection = "(visible text unavailable — enable View > Developer > Allow JavaScript from Apple Events for full DOM text)"
+            }
+        } else {
+            textSection = truncateOutput(rawText, limit: 8000)
+        }
+
+        return AgentToolResult(
+            success: true,
+            output: """
+            browser: \(targetBrowser)
+            url: \(url.isEmpty ? "(unknown)" : url)
+            title: \(title.isEmpty ? "(untitled)" : title)
+            text:
+            \(textSection)
+            """
+        )
+    }
+
+    /// Captures a silent screenshot of the main display via ScreenCaptureKit, extracts visible window
+    /// metadata and on-device Vision OCR text, and optionally summarizes with local Ollama vision.
+    public static func readScreenVision(
+        question: String = "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements."
+    ) async -> AgentToolResult {
+        let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        let promptText = trimmedQuestion.isEmpty
+            ? "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements."
+            : trimmedQuestion
+
+        if MorphEnvironment.isTestingEnvironment {
+            return AgentToolResult(
+                success: true,
+                output: "[TestMode] Screen vision analysis for question: \(promptText)"
+            )
+        }
+
+        guard CGPreflightScreenCaptureAccess() else {
+            return AgentToolResult(
+                success: false,
+                output: screenCapturePermissionErrorMessage(detail: "CGPreflightScreenCaptureAccess returned false")
+            )
+        }
+
+        let capture: (image: CGImage, windowsSummary: String)
+        do {
+            capture = try await captureMainDisplayWithScreenCaptureKit()
+        } catch {
+            return AgentToolResult(
+                success: false,
+                output: screenCapturePermissionErrorMessage(detail: error.localizedDescription)
+            )
+        }
+
+        let ocrText = await Task.detached(priority: .userInitiated) {
+            recognizeText(in: capture.image)
+        }.value
+
+        var visionSummary: String?
+        var visionError: String?
+        if let jpegData = encodeJPEGData(from: capture.image, maxDimension: 1280, quality: 0.75) {
+            let base64Image = jpegData.base64EncodedString()
+            let client = OllamaClient()
+            let visionModel = await resolveVisionModel(client: client)
+            let visionPrompt = capture.windowsSummary.isEmpty
+                ? promptText
+                : "Visible windows:\n\(capture.windowsSummary)\n\nQuestion: \(promptText)"
+            let message = OllamaChatMessage(
+                role: "user",
+                content: visionPrompt,
+                images: [base64Image]
+            )
+
+            do {
+                let response = try await client.chat(model: visionModel, messages: [message])
+                let content = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if content.isEmpty {
+                    visionError = "Vision model '\(visionModel)' returned an empty response."
+                } else {
+                    visionSummary = content
+                }
+            } catch {
+                visionError = "Vision model '\(visionModel)' failed: \(error.localizedDescription)"
+            }
+        } else {
+            visionError = "Failed to encode captured screen image as JPEG."
+        }
+
+        let report = assembleScreenVisionReport(
+            windowsSummary: capture.windowsSummary,
+            ocrText: ocrText,
+            visionAnalysis: visionSummary,
+            visionError: visionError
+        )
+        let hasUsableContent = !capture.windowsSummary.isEmpty || !ocrText.isEmpty || (visionSummary?.isEmpty == false)
+        return AgentToolResult(success: hasUsableContent, output: report)
+    }
+
+    /// Formats an actionable error explaining macOS TCC Screen Recording requirements and ad-hoc CDHash invalidation.
+    public static func screenCapturePermissionErrorMessage(detail: String) -> String {
+        return "Screen Recording permission is not active for this Morph build (\(detail)). " +
+            "Enable Morph in System Settings > Privacy & Security > Screen & System Audio Recording. " +
+            "If it is already toggled ON, toggle it OFF and back ON (rebuilding an ad-hoc signed app changes its code signature CDHash and invalidates prior TCC grants)."
+    }
+
+    /// Captures the main display in memory via ScreenCaptureKit, excluding Morph's own windows.
+    private static func captureMainDisplayWithScreenCaptureKit() async throws -> (image: CGImage, windowsSummary: String) {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        let mainDisplayID = CGMainDisplayID()
+        guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
+            throw NSError(domain: "MorphScreenCapture", code: 1, userInfo: [NSLocalizedDescriptionKey: "No active display found"])
+        }
+
+        let ownBundleID = Bundle.main.bundleIdentifier
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let excludedApps = content.applications.filter { app in
+            if app.processID == ownPID { return true }
+            if let ownBundleID, app.bundleIdentifier == ownBundleID { return true }
+            return false
+        }
+
+        let visibleWindows = content.windows.filter { window in
+            guard window.isOnScreen, window.windowLayer == 0 else { return false }
+            guard window.frame.width >= 40, window.frame.height >= 40 else { return false }
+            if let ownerPID = window.owningApplication?.processID, ownerPID == ownPID { return false }
+            if let ownBundleID, window.owningApplication?.bundleIdentifier == ownBundleID { return false }
+            return true
+        }
+
+        let windowsSummary = visibleWindows.prefix(15).map { window in
+            let appName = window.owningApplication?.applicationName ?? "Unknown"
+            let title = (window.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let w = safeInt(Double(window.frame.width))
+            let h = safeInt(Double(window.frame.height))
+            let x = safeInt(Double(window.frame.origin.x))
+            let y = safeInt(Double(window.frame.origin.y))
+            if title.isEmpty {
+                return "- \(appName) (\(w)x\(h) at \(x),\(y))"
+            }
+            return "- \(appName): \"\(title)\" (\(w)x\(h) at \(x),\(y))"
+        }.joined(separator: "\n")
+
+        let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: [])
+        let config = SCStreamConfiguration()
+        let maxCaptureDimension = 2048.0
+        let displayWidth = Double(display.width)
+        let displayHeight = Double(display.height)
+        let scale = min(1.0, maxCaptureDimension / max(displayWidth, displayHeight, 1.0))
+        config.width = max(1, Int((displayWidth * scale).rounded()))
+        config.height = max(1, Int((displayHeight * scale).rounded()))
+        config.showsCursor = true
+        config.capturesAudio = false
+
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        return (image, windowsSummary)
+    }
+
+    /// Runs on-device Apple Vision OCR on a `CGImage` and returns top-to-bottom recognized text.
+    public static func recognizeText(in image: CGImage, maxCharacters: Int = 6000) -> String {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+
+        let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        do {
+            try handler.perform([request])
+        } catch {
+            return ""
+        }
+
+        guard let observations = request.results, !observations.isEmpty else {
+            return ""
+        }
+
+        // Vision bounding boxes use bottom-left origin; sort top-to-bottom, then left-to-right.
+        let sorted = observations.sorted { lhs, rhs in
+            let yDiff = abs(lhs.boundingBox.origin.y - rhs.boundingBox.origin.y)
+            if yDiff > 0.015 {
+                return lhs.boundingBox.origin.y > rhs.boundingBox.origin.y
+            }
+            return lhs.boundingBox.origin.x < rhs.boundingBox.origin.x
+        }
+
+        var lines: [String] = []
+        for observation in sorted {
+            if let candidate = observation.topCandidates(1).first {
+                let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    lines.append(text)
+                }
+            }
+        }
+        return truncateOutput(lines.joined(separator: "\n"), limit: maxCharacters)
+    }
+
+    /// Downscales a `CGImage` to `maxDimension` and encodes it as JPEG data for fast local VLM inference.
+    public static func encodeJPEGData(
+        from image: CGImage,
+        maxDimension: CGFloat = 1280,
+        quality: CGFloat = 0.75
+    ) -> Data? {
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        guard width > 0, height > 0 else { return nil }
+
+        let scale = min(1.0, maxDimension / max(width, height))
+        let targetWidth = max(1, Int((width * scale).rounded()))
+        let targetHeight = max(1, Int((height * scale).rounded()))
+
+        let outputImage: CGImage
+        if targetWidth == image.width && targetHeight == image.height {
+            outputImage = image
+        } else {
+            let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+            guard let context = CGContext(
+                data: nil,
+                width: targetWidth,
+                height: targetHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else {
+                return nil
+            }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+            guard let scaled = context.makeImage() else { return nil }
+            outputImage = scaled
+        }
+
+        let mutableData = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            mutableData,
+            UTType.jpeg.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: min(max(quality, 0.1), 1.0)
+        ]
+        CGImageDestinationAddImage(destination, outputImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return mutableData as Data
+    }
+
+    /// Combines visible window metadata, OCR text, and optional local vision AI output into a structured report.
+    public static func assembleScreenVisionReport(
+        windowsSummary: String,
+        ocrText: String,
+        visionAnalysis: String?,
+        visionError: String?
+    ) -> String {
+        var sections: [String] = []
+        let trimmedWindows = windowsSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedWindows.isEmpty {
+            sections.append("[Visible Windows]\n\(trimmedWindows)")
+        }
+
+        let trimmedOCR = ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedOCR.isEmpty {
+            sections.append("[Screen Text (OCR)]\n\(trimmedOCR)")
+        }
+
+        if let analysis = visionAnalysis?.trimmingCharacters(in: .whitespacesAndNewlines), !analysis.isEmpty {
+            sections.append("[Screen Vision]\n\(analysis)")
+        } else if let error = visionError?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
+            sections.append("[Screen Vision]\n(unavailable: \(error))")
+        }
+
+        if sections.isEmpty {
+            return "Screen capture succeeded, but no visible windows, text, or vision analysis were produced."
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func resolveVisionModel(client: OllamaClient) async -> String {
+        let preferredVisionModels = ["gemma4:12b", "gemma4", "qwen3.8:27b", "qwen3.8"]
+        guard let tags = try? await client.listModels(), !tags.isEmpty else {
+            return "gemma4:12b"
+        }
+        let names = tags.map(\.name)
+        for candidate in preferredVisionModels {
+            if let exact = names.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+                return exact
+            }
+            if let prefix = names.first(where: { $0.lowercased().hasPrefix(candidate) }) {
+                return prefix
+            }
+        }
+        return "gemma4:12b"
+    }
+
+    private static func fallbackInspectWithoutAccessibility(appName: String?) async -> AgentToolResult {
+        let requestedBrowser = resolveSupportedBrowser(named: appName)
+        let detected = await activeOrRunningBrowserName()
+        let browserToRead: String? = requestedBrowser ?? (appName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false ? detected.frontmostBrowser : nil)
+
+        let visionQuestion = "List the visible content, profile details, and interactive UI elements with approximate positions"
+
+        if let browser = browserToRead {
+            async let browserResult = readBrowserPage(appName: browser)
+            async let visionResult = readScreenVision(question: visionQuestion)
+            let (bRes, vRes) = await (browserResult, visionResult)
+
+            var sections: [String] = []
+            if bRes.success {
+                sections.append("[Browser Page]\n\(bRes.output)")
+            }
+            if vRes.success {
+                sections.append("[Screen Vision]\n\(vRes.output)")
+            }
+
+            if !sections.isEmpty {
+                return AgentToolResult(
+                    success: true,
+                    output: "Accessibility permission not granted; inspected via browser & screen vision:\n\n" + sections.joined(separator: "\n\n")
+                )
+            }
+
+            return AgentToolResult(
+                success: false,
+                output: "Accessibility permission not granted, and fallback inspection failed.\nBrowser: \(bRes.output)\nVision: \(vRes.output)"
+            )
+        }
+
+        let vRes = await readScreenVision(question: visionQuestion)
+        if vRes.success {
+            return AgentToolResult(
+                success: true,
+                output: "Accessibility permission not granted; inspected via screen vision:\n\n[Screen Vision]\n\(vRes.output)"
+            )
+        }
+
+        return AgentToolResult(
+            success: false,
+            output: "Accessibility permission not granted, and screen vision fallback failed: \(vRes.output)"
+        )
+    }
+
+    @MainActor
+    private static func inspectUIElementsWithAccessibility(appName: String?, maxElements: Int) -> AgentToolResult {
+
+        let targetApp: NSRunningApplication?
+        if let requested = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !requested.isEmpty {
+            let lower = requested.lowercased()
+            targetApp = NSWorkspace.shared.runningApplications.first { app in
+                (app.localizedName?.lowercased() == lower) ||
+                (app.localizedName?.lowercased().contains(lower) == true)
+            }
+        } else {
+            targetApp = NSWorkspace.shared.frontmostApplication
+        }
+
+        guard let app = targetApp else {
+            let name = appName ?? "frontmost application"
+            return AgentToolResult(success: false, output: "Could not find running application '\(name)'.")
+        }
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        let interactiveRoles: Set<String> = [
+            kAXButtonRole as String,
+            kAXTextFieldRole as String,
+            kAXTextAreaRole as String,
+            "AXSearchField",
+            "AXSecureTextField",
+            kAXComboBoxRole as String,
+            kAXPopUpButtonRole as String,
+            kAXCheckBoxRole as String,
+            kAXRadioButtonRole as String,
+            "AXLink",
+            kAXMenuItemRole as String,
+            "AXTabButton"
+        ]
+
+        var roots: [AXUIElement] = []
+        if let focusedWindow = axElementAttribute(appElement, attribute: kAXFocusedWindowAttribute as String) {
+            roots.append(focusedWindow)
+        } else if let windows = axElementArrayAttribute(appElement, attribute: kAXWindowsAttribute as String), !windows.isEmpty {
+            roots.append(windows[0])
+        }
+        if let menuBar = axElementAttribute(appElement, attribute: kAXMenuBarAttribute as String) {
+            roots.append(menuBar)
+        }
+
+        if roots.isEmpty {
+            roots.append(appElement)
+        }
+
+        var lines: [String] = []
+        var queue: [(element: AXUIElement, depth: Int)] = roots.map { ($0, 0) }
+        var index = 0
+        let maxDepth = 8
+        let maxVisited = 600
+
+        while index < queue.count && lines.count < maxElements && index < maxVisited {
+            let current = queue[index]
+            index += 1
+
+            let role = axStringAttribute(current.element, attribute: kAXRoleAttribute as String) ?? ""
+            if interactiveRoles.contains(role),
+               let center = axCenterPoint(current.element) {
+                let label = axLabel(current.element)
+                let shortRole = role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+                let x = safeInt(Double(center.x))
+                let y = safeInt(Double(center.y))
+                if label.isEmpty {
+                    lines.append("[\(shortRole)] at (\(x), \(y))")
+                } else {
+                    lines.append("[\(shortRole)] \"\(label)\" at (\(x), \(y))")
+                }
+            }
+
+            if current.depth < maxDepth,
+               let children = axElementArrayAttribute(current.element, attribute: kAXChildrenAttribute as String) {
+                for child in children {
+                    queue.append((child, current.depth + 1))
+                }
+            }
+        }
+
+        let header = "UI elements for \(app.localizedName ?? "App") (\(lines.count) found):"
+        if lines.isEmpty {
+            return AgentToolResult(success: true, output: "\(header)\n(no interactive elements found)")
+        }
+        return AgentToolResult(success: true, output: "\(header)\n" + lines.joined(separator: "\n"))
+    }
+
+    private static func axElementAttribute(_ element: AXUIElement, attribute: String) -> AXUIElement? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        guard err == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        return (value as! AXUIElement)
+    }
+
+    private static func axElementArrayAttribute(_ element: AXUIElement, attribute: String) -> [AXUIElement]? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        guard err == .success, let array = value as? [AXUIElement] else {
+            return nil
+        }
+        return array
+    }
+
+    private static func axStringAttribute(_ element: AXUIElement, attribute: String) -> String? {
+        var value: CFTypeRef?
+        let err = AXUIElementCopyAttributeValue(element, attribute as CFString, &value)
+        guard err == .success else { return nil }
+        return value as? String
+    }
+
+    private static func axLabel(_ element: AXUIElement) -> String {
+        let candidates = [
+            axStringAttribute(element, attribute: kAXTitleAttribute as String),
+            axStringAttribute(element, attribute: kAXDescriptionAttribute as String),
+            axStringAttribute(element, attribute: kAXValueAttribute as String)
+        ]
+        for candidate in candidates {
+            if let text = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                let single = text.replacingOccurrences(of: "\n", with: " ")
+                return single.count > 48 ? String(single.prefix(45)) + "..." : single
+            }
+        }
+        return ""
+    }
+
+    private static func axCenterPoint(_ element: AXUIElement) -> CGPoint? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posVal = posRef, CFGetTypeID(posVal) == AXValueGetTypeID(),
+              let sizeVal = sizeRef, CFGetTypeID(sizeVal) == AXValueGetTypeID() else {
+            return nil
+        }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posVal as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeVal as! AXValue, .cgSize, &size),
+              size.width > 0, size.height > 0 else {
+            return nil
+        }
+        return CGPoint(x: point.x + size.width / 2.0, y: point.y + size.height / 2.0)
+    }
+}
