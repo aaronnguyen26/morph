@@ -879,7 +879,11 @@ final class AgentAutomationTests: XCTestCase {
             preflightScreenCaptureTrusted: false,
             shareableContentTrusted: false
         )
-        let firstLaunchCoordinator = MorphPermissionCoordinator(backend: backend, defaults: defaults)
+        let firstLaunchCoordinator = MorphPermissionCoordinator(
+            backend: backend,
+            defaults: defaults,
+            signingRequirementProvider: { "identifier \"com.morph.notch\" and certificate leaf = H\"abc\"" }
+        )
 
         let screenFirst = await firstLaunchCoordinator.requestScreenCaptureIfNeeded()
         let screenSecond = await firstLaunchCoordinator.requestScreenCaptureIfNeeded()
@@ -893,12 +897,27 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertFalse(axSecond)
         XCTAssertEqual(backend.accessibilityPromptCount, 1, "Accessibility prompt must fire at most once")
 
-        // Simulate app relaunch with persisted UserDefaults
-        let relaunchedCoordinator = MorphPermissionCoordinator(backend: backend, defaults: defaults)
+        // Simulate app relaunch with persisted UserDefaults and same signing requirement
+        let relaunchedCoordinator = MorphPermissionCoordinator(
+            backend: backend,
+            defaults: defaults,
+            signingRequirementProvider: { "identifier \"com.morph.notch\" and certificate leaf = H\"abc\"" }
+        )
         _ = await relaunchedCoordinator.requestScreenCaptureIfNeeded()
         _ = relaunchedCoordinator.requestAccessibilityIfNeeded()
         XCTAssertEqual(backend.screenCapturePromptCount, 1, "Must not re-prompt Screen Recording after relaunch")
         XCTAssertEqual(backend.accessibilityPromptCount, 1, "Must not re-prompt Accessibility after relaunch")
+
+        // Simulate upgrade from ad-hoc cdhash to certificate-backed signing requirement
+        let upgradedCoordinator = MorphPermissionCoordinator(
+            backend: backend,
+            defaults: defaults,
+            signingRequirementProvider: { "identifier \"com.morph.notch\" and certificate leaf = H\"def\"" }
+        )
+        _ = await upgradedCoordinator.requestScreenCaptureIfNeeded()
+        _ = upgradedCoordinator.requestAccessibilityIfNeeded()
+        XCTAssertEqual(backend.screenCapturePromptCount, 2, "Must allow one fresh prompt when signing requirement changes")
+        XCTAssertEqual(backend.accessibilityPromptCount, 2, "Must allow one fresh Accessibility prompt when signing requirement changes")
     }
 
     func testScreenAndVisionToolsExecuteCleanlyInTestEnvironment() async {

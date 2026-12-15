@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Foundation
 import ImageIO
+import Security
 import ScreenCaptureKit
 import UniformTypeIdentifiers
 import Vision
@@ -114,11 +115,12 @@ public struct LivePermissionProbeBackend: PermissionProbeBackend {
 public final class MorphPermissionCoordinator: @unchecked Sendable {
     public static let shared = MorphPermissionCoordinator()
 
-    private static let screenCapturePromptedKey = "morph.permissions.didPromptScreenCapture"
-    private static let accessibilityPromptedKey = "morph.permissions.didPromptAccessibility"
+    private static let screenCapturePromptedSignatureKey = "morph.permissions.promptedScreenCaptureSignature"
+    private static let accessibilityPromptedSignatureKey = "morph.permissions.promptedAccessibilitySignature"
 
     private let backend: PermissionProbeBackend
     private let defaults: UserDefaults?
+    private let signingRequirementProvider: @Sendable () -> String?
     private let lock = NSLock()
     private var cachedScreenCaptureTrusted: Bool?
     private var didPromptScreenCaptureInMemory = false
@@ -126,10 +128,40 @@ public final class MorphPermissionCoordinator: @unchecked Sendable {
 
     public init(
         backend: PermissionProbeBackend = LivePermissionProbeBackend(),
-        defaults: UserDefaults? = MorphEnvironment.isTestingEnvironment ? nil : .standard
+        defaults: UserDefaults? = MorphEnvironment.isTestingEnvironment ? nil : .standard,
+        signingRequirementProvider: @escaping @Sendable () -> String? = MorphPermissionCoordinator.liveSigningRequirement
     ) {
         self.backend = backend
         self.defaults = defaults
+        self.signingRequirementProvider = signingRequirementProvider
+    }
+
+    /// Returns the running binary's designated code-signing requirement string so one-time
+    /// prompt tokens remain stable across rebuilds with the same certificate while resetting
+    /// cleanly if the app transitions from ad-hoc signing to a certificate-backed identity.
+    public static func liveSigningRequirement() -> String? {
+        guard !MorphEnvironment.isTestingEnvironment else { return nil }
+        var code: SecCode?
+        guard SecCodeCopySelf(SecCSFlags(), &code) == errSecSuccess, let code else {
+            return nil
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, SecCSFlags(), &staticCode) == errSecSuccess, let staticCode else {
+            return nil
+        }
+        var requirement: SecRequirement?
+        guard SecCodeCopyDesignatedRequirement(staticCode, SecCSFlags(), &requirement) == errSecSuccess, let requirement else {
+            return nil
+        }
+        var reqString: CFString?
+        guard SecRequirementCopyString(requirement, SecCSFlags(), &reqString) == errSecSuccess, let reqString else {
+            return nil
+        }
+        return reqString as String
+    }
+
+    private func currentSigningToken() -> String {
+        signingRequirementProvider() ?? "default"
     }
 
     public func isAccessibilityTrusted() -> Bool {
@@ -144,13 +176,15 @@ public final class MorphPermissionCoordinator: @unchecked Sendable {
             return true
         }
 
+        let signatureToken = currentSigningToken()
         let shouldPrompt: Bool = {
             lock.lock()
             defer { lock.unlock() }
-            let alreadyPrompted = didPromptAccessibilityInMemory || (defaults?.bool(forKey: Self.accessibilityPromptedKey) ?? false)
+            let persistedToken = defaults?.string(forKey: Self.accessibilityPromptedSignatureKey)
+            let alreadyPrompted = didPromptAccessibilityInMemory || (persistedToken == signatureToken)
             guard !alreadyPrompted else { return false }
             didPromptAccessibilityInMemory = true
-            defaults?.set(true, forKey: Self.accessibilityPromptedKey)
+            defaults?.set(signatureToken, forKey: Self.accessibilityPromptedSignatureKey)
             return true
         }()
 
@@ -167,12 +201,14 @@ public final class MorphPermissionCoordinator: @unchecked Sendable {
     }
 
     private func consumeScreenCapturePromptToken() -> Bool {
+        let signatureToken = currentSigningToken()
         lock.lock()
         defer { lock.unlock() }
-        let alreadyPrompted = didPromptScreenCaptureInMemory || (defaults?.bool(forKey: Self.screenCapturePromptedKey) ?? false)
+        let persistedToken = defaults?.string(forKey: Self.screenCapturePromptedSignatureKey)
+        let alreadyPrompted = didPromptScreenCaptureInMemory || (persistedToken == signatureToken)
         guard !alreadyPrompted else { return false }
         didPromptScreenCaptureInMemory = true
-        defaults?.set(true, forKey: Self.screenCapturePromptedKey)
+        defaults?.set(signatureToken, forKey: Self.screenCapturePromptedSignatureKey)
         return true
     }
 
@@ -1327,11 +1363,11 @@ public enum OSAutomationTools {
         return AgentToolResult(success: hasUsableContent, output: report)
     }
 
-    /// Formats an actionable error explaining macOS TCC Screen Recording requirements and ad-hoc CDHash invalidation.
+    /// Formats an actionable error explaining macOS TCC Screen Recording requirements and stale ad-hoc CDHash entries.
     public static func screenCapturePermissionErrorMessage(detail: String) -> String {
         return "Screen Recording permission is not active for this Morph build (\(detail)). " +
             "Enable Morph in System Settings > Privacy & Security > Screen & System Audio Recording. " +
-            "If it is already toggled ON, toggle it OFF and back ON (rebuilding an ad-hoc signed app changes its code signature CDHash and invalidates prior TCC grants)."
+            "If Morph is already toggled ON from an earlier ad-hoc build, remove it with '-' and re-add it (or run `tccutil reset ScreenCapture com.morph.notch`) so macOS binds the grant to the current signing certificate."
     }
 
     /// Captures the main display in memory via ScreenCaptureKit, excluding Morph's own windows.

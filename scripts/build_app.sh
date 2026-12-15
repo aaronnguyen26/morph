@@ -224,10 +224,26 @@ fi
 echo "✅ Morph.app built successfully at: $TMP_APP_DIR"
 
 # Install into /Applications
+OLD_REQ=""
+if [ -d "/Applications/Morph.app" ]; then
+    OLD_REQ=$(codesign -dr - "/Applications/Morph.app" 2>/dev/null | sed -n 's/^designated => //p' || true)
+fi
+NEW_REQ=$(codesign -dr - "$TMP_APP_DIR" 2>/dev/null | sed -n 's/^designated => //p' || true)
+
 echo "🚀 Installing Morph.app to /Applications/Morph.app..."
 rm -rf "/Applications/Morph.app"
 cp -R "$TMP_APP_DIR" "/Applications/Morph.app"
 echo "✅ Morph.app successfully installed to /Applications/Morph.app"
+
+if [ -n "$OLD_REQ" ] && [ -n "$NEW_REQ" ] && [ "$OLD_REQ" != "$NEW_REQ" ]; then
+    echo "🔄 Code signing requirement changed; resetting stale TCC entries for com.morph.notch..."
+    tccutil reset ScreenCapture com.morph.notch >/dev/null 2>&1 || true
+    tccutil reset Accessibility com.morph.notch >/dev/null 2>&1 || true
+    defaults delete com.morph.notch morph.permissions.didPromptScreenCapture >/dev/null 2>&1 || true
+    defaults delete com.morph.notch morph.permissions.didPromptAccessibility >/dev/null 2>&1 || true
+    defaults delete com.morph.notch morph.permissions.promptedScreenCaptureSignature >/dev/null 2>&1 || true
+    defaults delete com.morph.notch morph.permissions.promptedAccessibilitySignature >/dev/null 2>&1 || true
+fi
 
 # Mirror to local directory
 rm -rf "$APP_DIR"
