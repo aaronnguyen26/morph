@@ -151,13 +151,73 @@ find "$TMP_APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
 dot_clean "$TMP_APP_DIR" 2>/dev/null || true
 xattr -cr "$TMP_APP_DIR" 2>/dev/null || true
 
-SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -E "Apple Development|Developer ID Application|Morph Local Signing" | head -n 1 | awk -F '"' '{print $2}')
+ensure_local_signing_identity() {
+    local login_kc="$HOME/Library/Keychains/login.keychain-db"
+    if [ ! -f "$login_kc" ]; then
+        return 1
+    fi
+    if ! command -v openssl >/dev/null 2>&1; then
+        return 1
+    fi
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d /tmp/morph_signing.XXXXXX)
+    cat > "$tmp_dir/ext.cnf" << 'CERT_EOF'
+[req]
+distinguished_name = req_dn
+x509_extensions = codesign_ext
+prompt = no
+
+[req_dn]
+CN = Morph Local Signing
+
+[codesign_ext]
+basicConstraints = critical, CA:false
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+CERT_EOF
+
+    if openssl req -x509 -newkey rsa:2048 -nodes \
+        -keyout "$tmp_dir/key.pem" \
+        -out "$tmp_dir/cert.pem" \
+        -days 3650 \
+        -config "$tmp_dir/ext.cnf" >/dev/null 2>&1 \
+        && openssl pkcs12 -export \
+            -out "$tmp_dir/cert.p12" \
+            -inkey "$tmp_dir/key.pem" \
+            -in "$tmp_dir/cert.pem" \
+            -passout pass:morph >/dev/null 2>&1 \
+        && security import "$tmp_dir/cert.p12" -k "$login_kc" -P morph -T /usr/bin/codesign >/dev/null 2>&1 \
+        && security add-trusted-cert -r trustRoot -p codeSign -k "$login_kc" "$tmp_dir/cert.pem" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        return 0
+    fi
+
+    rm -rf "$tmp_dir"
+    return 1
+}
+
+find_signing_identity() {
+    security find-identity -v -p codesigning 2>/dev/null \
+        | grep -E "Apple Development|Developer ID Application|Morph Local Signing" \
+        | head -n 1 \
+        | awk -F '"' '{print $2}'
+}
+
+SIGN_IDENTITY=$(find_signing_identity)
+if [ -z "$SIGN_IDENTITY" ]; then
+    echo "🔑 No valid signing identity found; creating 'Morph Local Signing' certificate in login keychain..."
+    if ensure_local_signing_identity; then
+        SIGN_IDENTITY=$(find_signing_identity)
+    fi
+fi
+
 if [ -n "$SIGN_IDENTITY" ]; then
     echo "🔏 Signing with identity: $SIGN_IDENTITY"
     codesign --force --deep --sign "$SIGN_IDENTITY" "$TMP_APP_DIR"
 else
-    echo "🔏 Signing with ad-hoc signature (-)"
-    echo "ℹ️ Note: Ad-hoc signing updates CDHash on each build. If macOS Screen Recording or Accessibility stops working after a rebuild, toggle Morph off/on in System Settings > Privacy & Security."
+    echo "⚠️ Warning: Could not find or create a signing identity; falling back to ad-hoc signature (-)."
+    echo "ℹ️ Note: Ad-hoc signing updates CDHash on each build, causing macOS TCC to invalidate Screen Recording & Accessibility permissions."
     codesign --force --deep --sign - "$TMP_APP_DIR"
 fi
 
