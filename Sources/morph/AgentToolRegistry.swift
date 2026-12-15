@@ -277,6 +277,39 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "browser_press_key",
+            description: "Press a keyboard key (e.g. 'Enter', 'Tab', 'Escape', 'ArrowDown', 'Space') in Polar's own local isolated offscreen browser (MorphSandboxBrowser).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "key": .object(["type": .string("string"), "description": .string("Key name to dispatch to the focused element in MorphSandboxBrowser.")])
+                ]),
+                "required": .array([.string("key")])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_wait",
+            description: "Wait briefly (in milliseconds, clamped safely) for dynamic content or navigation to settle in Polar's own local isolated offscreen browser (MorphSandboxBrowser).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "milliseconds": .object(["type": .string("integer"), "description": .string("Duration to wait in milliseconds (default: 500).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_snapshot",
+            description: "Capture an offscreen PNG snapshot of Polar's own local isolated browser (MorphSandboxBrowser) without opening any window on the user's screen.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string"), "description": .string("Optional output path (defaults to ~/.morph/sandbox/browser_snapshot.png).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
             name: "brain_remember",
             description: "Save a persistent fact, user preference, project note, or insight into Morph's local Second Brain (~/.morph/brain/) so it is remembered across future tasks.",
             parameters: .object([
@@ -657,6 +690,23 @@ public enum AgentToolRegistry {
 
         case "browser_back":
             let (ok, summary) = await MorphSandboxBrowser.shared.goBack()
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_press_key":
+            guard let key = stringArg(arguments, keys: ["key", "name"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameter 'key' for browser_press_key.")
+            }
+            let (ok, summary) = await MorphSandboxBrowser.shared.pressKey(key: key)
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_wait":
+            let ms = intArg(arguments, keys: ["milliseconds", "ms"]) ?? 500
+            let (ok, summary) = await MorphSandboxBrowser.shared.wait(milliseconds: ms)
+            return AgentToolResult(success: ok, output: summary)
+
+        case "browser_snapshot":
+            let path = stringArg(arguments, keys: ["path"])
+            let (ok, _, summary) = await MorphSandboxBrowser.shared.captureSnapshot(toPath: path)
             return AgentToolResult(success: ok, output: summary)
 
         case "brain_remember":
