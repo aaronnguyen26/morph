@@ -161,25 +161,16 @@ final class AgentAutomationTests: XCTestCase {
     // MARK: - 2. AgentToolRegistry Definitions & Safety Gate
 
     func testAgentToolRegistryDefinitionsContainAllExpectedTools() {
-        let tools = AgentToolRegistry.ollamaTools()
-        let names = Set(tools.map(\.function.name))
+        // Default toolset must exclude foreground desktop-hijacking / user-browser tools
+        let defaultTools = AgentToolRegistry.ollamaTools()
+        let defaultNames = Set(defaultTools.map(\.function.name))
 
-        let expected: Set<String> = [
-            "mouse_move",
-            "mouse_click",
-            "mouse_drag",
-            "scroll",
-            "type_text",
-            "press_key",
-            "open_app",
-            "open_url",
+        let expectedSandbox: Set<String> = [
             "compose_email",
             "run_shell",
             "clipboard_read",
             "clipboard_write",
             "get_screen_context",
-            "inspect_ui_elements",
-            "read_browser_page",
             "read_screen_vision",
             "browser_open",
             "browser_read",
@@ -194,8 +185,101 @@ final class AgentAutomationTests: XCTestCase {
             "find_files",
             "delegate_subtask"
         ]
-        XCTAssertEqual(names, expected)
-        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expected.count)
+        XCTAssertEqual(defaultNames, expectedSandbox)
+        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedSandbox.count)
+        XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+
+        // Explicit UserDesktop opt-in includes all tools
+        let fullNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
+        XCTAssertEqual(fullNames, expectedSandbox.union(AgentToolRegistry.userDesktopToolNames))
+        XCTAssertEqual(
+            AgentToolRegistry.ollamaToolDefinitions(includeUserDesktop: true).count,
+            expectedSandbox.union(AgentToolRegistry.userDesktopToolNames).count
+        )
+    }
+
+    func testDefaultToolsetBlocksUserDesktopToolsAndRoutesBrowserToSandbox() async {
+        // Executing any foreground desktop-hijacking tool without explicit allowUserDesktop must fail cleanly
+        for blockedTool in ["mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "open_url", "read_browser_page", "inspect_ui_elements"] {
+            let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue])
+            XCTAssertFalse(res.success, "\(blockedTool) must be blocked by default")
+            XCTAssertTrue(res.output.contains("isolated sandbox mode"), "\(blockedTool) output: \(res.output)")
+        }
+
+        // AgentRunner with default settings strips UserDesktop tools from Ollama request and blocks hallucinated calls
+        var capturedToolNames: [String] = []
+        let hallucinatedOpenURL = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "open_url", "arguments": { "url": "https://example.com" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let sandboxBrowserOpen = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "browser_open", "arguments": { "url": "https://example.com" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let finalJSON = """
+        {
+          "model": "qwen3.8:27b",
+          "message": {
+            "role": "assistant",
+            "content": "Checked website in MorphSandboxBrowser."
+          },
+          "done": true
+        }
+        """
+        let queue = MockTransportQueue(handlers: [
+            { req in
+                if let body = req.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let tools = json["tools"] as? [[String: Any]] {
+                    capturedToolNames = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+                }
+                return (Data(hallucinatedOpenURL.utf8), Self.okHTTPResponse(url: req.url!))
+            },
+            { req in (Data(sandboxBrowserOpen.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(finalJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
+        ])
+
+        let client = OllamaClient { try queue.next(for: $0) }
+        var executedTools: [String] = []
+        let runner = AgentRunner(
+            client: client,
+            toolExecutor: { name, _ in
+                executedTools.append(name)
+                return AgentToolResult(success: true, output: "sandbox:\(name)")
+            }
+        )
+        runner.selectedModel = "qwen3.8:27b"
+
+        let task = runner.submit(goal: "open a browser and go to example.com")
+        await task.value
+
+        XCTAssertTrue(Set(capturedToolNames).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+        XCTAssertTrue(capturedToolNames.contains("browser_open"))
+        XCTAssertEqual(executedTools, ["browser_open"])
+        XCTAssertEqual(runner.steps.count, 2)
+        XCTAssertEqual(runner.steps[0].toolName, "open_url")
+        XCTAssertEqual(runner.steps[0].status, .failed)
+        XCTAssertEqual(runner.steps[1].toolName, "browser_open")
+        XCTAssertEqual(runner.steps[1].status, .succeeded)
+        XCTAssertEqual(runner.finalAnswer, "Checked website in MorphSandboxBrowser.")
     }
 
     func testIsIrreversibleSafetyGate() {
@@ -210,9 +294,15 @@ final class AgentAutomationTests: XCTestCase {
             arguments: ["to": .string("a@example.com"), "subject": .string("Hi"), "body": .string("Test"), "send": .bool(true)]
         ))
 
-        // Safe read-only / draft actions must NOT be flagged
+        // Foreground UserDesktop tools must always be gated behind explicit approval
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "mouse_click", arguments: ["x": .double(100), "y": .double(100)]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_app", arguments: ["name": .string("Safari")]))
+
+        // Safe read-only / isolated sandbox / draft actions must NOT be flagged
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_open", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_read", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "compose_email",
             arguments: ["to": .string("a@example.com"), "subject": .string("Draft"), "body": .string("Hello"), "send": .bool(false)]
@@ -1042,9 +1132,16 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(contextRes.success, contextRes.output)
         XCTAssertTrue(contextRes.output.contains("screen_capture_trusted: false"))
 
-        let inspectRes = await AgentToolRegistry.execute(
+        let blockedInspectRes = await AgentToolRegistry.execute(
             toolName: "inspect_ui_elements",
             arguments: ["app_name": .string("Photos")]
+        )
+        XCTAssertFalse(blockedInspectRes.success, blockedInspectRes.output)
+
+        let inspectRes = await AgentToolRegistry.execute(
+            toolName: "inspect_ui_elements",
+            arguments: ["app_name": .string("Photos")],
+            allowUserDesktop: true
         )
         XCTAssertTrue(inspectRes.success, inspectRes.output)
         XCTAssertTrue(inspectRes.output.contains("Photos"))
@@ -1286,12 +1383,16 @@ final class AgentAutomationTests: XCTestCase {
     }
 
     func testToolRegistryDescriptionsDistinguishMainBrowserFromSandboxBrowser() {
-        let tools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
-        XCTAssertTrue(tools["open_url"]?.contains("default main browser") == true)
-        XCTAssertTrue(tools["read_browser_page"]?.contains("main browser") == true)
-        XCTAssertTrue(tools["read_browser_page"]?.contains("browser_read") == true)
-        XCTAssertTrue(tools["browser_open"]?.contains("MorphSandboxBrowser") == true)
-        XCTAssertTrue(tools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+        let defaultTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
+        XCTAssertNil(defaultTools["open_url"])
+        XCTAssertNil(defaultTools["read_browser_page"])
+        XCTAssertTrue(defaultTools["browser_open"]?.contains("MorphSandboxBrowser") == true)
+        XCTAssertTrue(defaultTools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+
+        let fullTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0.function.description) })
+        XCTAssertTrue(fullTools["open_url"]?.contains("default main browser") == true)
+        XCTAssertTrue(fullTools["read_browser_page"]?.contains("main browser") == true)
+        XCTAssertTrue(fullTools["read_browser_page"]?.contains("browser_read") == true)
     }
 }
 

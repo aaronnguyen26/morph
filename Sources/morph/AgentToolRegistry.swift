@@ -363,9 +363,32 @@ public enum AgentToolRegistry {
         )
     ]
 
+    /// Foreground desktop-hijacking and user-browser tools that must never be
+    /// exposed in Polar's default isolated sandbox toolset.
+    public static let userDesktopToolNames: Set<String> = [
+        "mouse_move",
+        "mouse_click",
+        "mouse_drag",
+        "scroll",
+        "type_text",
+        "press_key",
+        "open_app",
+        "open_url",
+        "read_browser_page",
+        "inspect_ui_elements"
+    ]
+
+    private static func filteredSpecs(includeUserDesktop: Bool) -> [ToolSpec] {
+        if includeUserDesktop {
+            return specs
+        }
+        return specs.filter { !userDesktopToolNames.contains($0.name) }
+    }
+
     /// Typed Ollama tool definitions for `OllamaClient`.
-    public static func ollamaTools() -> [OllamaTool] {
-        specs.map { spec in
+    /// Defaults to Polar's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
+    public static func ollamaTools(includeUserDesktop: Bool = false) -> [OllamaTool] {
+        filteredSpecs(includeUserDesktop: includeUserDesktop).map { spec in
             OllamaTool(
                 type: "function",
                 function: OllamaToolFunction(
@@ -378,8 +401,9 @@ public enum AgentToolRegistry {
     }
 
     /// Untyped dictionary representation of Ollama tool definitions.
-    public static func ollamaToolDefinitions() -> [[String: Any]] {
-        specs.map { spec in
+    /// Defaults to Polar's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
+    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false) -> [[String: Any]] {
+        filteredSpecs(includeUserDesktop: includeUserDesktop).map { spec in
             [
                 "type": "function",
                 "function": [
@@ -402,6 +426,10 @@ public enum AgentToolRegistry {
 
     /// Sendable `JSONValue` overload for `isIrreversible(toolName:arguments:)`.
     public static func isIrreversible(toolName: String, arguments: [String: JSONValue]) -> String? {
+        if userDesktopToolNames.contains(toolName) {
+            return "Controlling the user's visible desktop or main browser ('\(toolName)') requires explicit UserDesktop approval."
+        }
+
         switch toolName {
         case "compose_email":
             if boolArg(arguments, keys: ["send"]) == true {
@@ -461,18 +489,32 @@ public enum AgentToolRegistry {
     public static func execute(
         toolName: String,
         arguments: [String: Any],
-        brainStore: SecondBrainStore = .shared
+        brainStore: SecondBrainStore = .shared,
+        allowUserDesktop: Bool = false
     ) async -> AgentToolResult {
         let jsonArgs = arguments.mapValues { JSONValue.fromAny($0) }
-        return await execute(toolName: toolName, arguments: jsonArgs, brainStore: brainStore)
+        return await execute(
+            toolName: toolName,
+            arguments: jsonArgs,
+            brainStore: brainStore,
+            allowUserDesktop: allowUserDesktop
+        )
     }
 
     /// Executes a tool by name with `Sendable` `JSONValue` arguments.
     public static func execute(
         toolName: String,
         arguments: [String: JSONValue],
-        brainStore: SecondBrainStore = .shared
+        brainStore: SecondBrainStore = .shared,
+        allowUserDesktop: Bool = false
     ) async -> AgentToolResult {
+        if !allowUserDesktop && userDesktopToolNames.contains(toolName) {
+            return AgentToolResult(
+                success: false,
+                output: "Tool '\(toolName)' is disabled in Polar's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
+            )
+        }
+
         switch toolName {
         case "mouse_move":
             guard let x = doubleArg(arguments, keys: ["x"]),
