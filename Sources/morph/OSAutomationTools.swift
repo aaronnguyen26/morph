@@ -1290,23 +1290,28 @@ public enum OSAutomationTools {
     }
 
     /// Captures a silent screenshot of the main display via ScreenCaptureKit, extracts visible window
-    /// metadata and on-device Vision OCR text, and optionally summarizes with local Ollama vision.
+    /// metadata and on-device Vision OCR text in < 1s by default, and optionally summarizes with local
+    /// Ollama vision when `includeVision` is true (downscaled to 768px with a tight timeout cap).
     public static func readScreenVision(
-        question: String = "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements."
+        question: String = "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements.",
+        includeVision: Bool = false,
+        visionTimeoutSeconds: TimeInterval = 15
     ) async -> AgentToolResult {
+        let startTime = DispatchTime.now().uptimeNanoseconds
         let trimmedQuestion = question.trimmingCharacters(in: .whitespacesAndNewlines)
         let promptText = trimmedQuestion.isEmpty
             ? "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements."
             : trimmedQuestion
 
         if MorphEnvironment.isTestingEnvironment {
+            let modeLabel = includeVision ? "vision" : "fast"
             return AgentToolResult(
                 success: true,
-                output: "[TestMode] Screen vision analysis for question: \(promptText)"
+                output: "[TestMode] Screen vision analysis (mode: \(modeLabel)) for question: \(promptText)"
             )
         }
 
-        let capture: (image: CGImage, windowsSummary: String)
+        let capture: (image: CGImage, windowsSummary: String, windowCount: Int)
         do {
             capture = try await captureMainDisplayWithScreenCaptureKit()
             MorphPermissionCoordinator.shared.setScreenCaptureVerified(true)
@@ -1319,45 +1324,59 @@ public enum OSAutomationTools {
             )
         }
 
+        let ocrStart = DispatchTime.now().uptimeNanoseconds
         let ocrText = await Task.detached(priority: .userInitiated) {
-            recognizeText(in: capture.image)
+            recognizeText(in: capture.image, recognitionLevel: .fast)
         }.value
+        let ocrMs = Int((DispatchTime.now().uptimeNanoseconds - ocrStart) / 1_000_000)
 
         var visionSummary: String?
         var visionError: String?
-        if let jpegData = encodeJPEGData(from: capture.image, maxDimension: 1280, quality: 0.75) {
-            let base64Image = jpegData.base64EncodedString()
-            let client = OllamaClient()
-            let visionModel = await resolveVisionModel(client: client)
-            let visionPrompt = capture.windowsSummary.isEmpty
-                ? promptText
-                : "Visible windows:\n\(capture.windowsSummary)\n\nQuestion: \(promptText)"
-            let message = OllamaChatMessage(
-                role: "user",
-                content: visionPrompt,
-                images: [base64Image]
-            )
+        if includeVision {
+            let clampedTimeout = max(1.0, min(visionTimeoutSeconds, 30.0))
+            if let jpegData = encodeJPEGData(from: capture.image, maxDimension: 768, quality: 0.72) {
+                let base64Image = jpegData.base64EncodedString()
+                let visionPrompt = capture.windowsSummary.isEmpty
+                    ? promptText
+                    : "Visible windows:\n\(capture.windowsSummary)\n\nQuestion: \(promptText)"
+                let message = OllamaChatMessage(
+                    role: "user",
+                    content: visionPrompt,
+                    images: [base64Image]
+                )
 
-            do {
-                let response = try await client.chat(model: visionModel, messages: [message])
-                let content = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if content.isEmpty {
-                    visionError = "Vision model '\(visionModel)' returned an empty response."
-                } else {
-                    visionSummary = content
+                do {
+                    visionSummary = try await runWithTimeout(seconds: clampedTimeout) {
+                        let client = OllamaClient(timeoutInterval: clampedTimeout)
+                        let visionModel = await resolveVisionModel(client: client)
+                        let response = try await client.chat(model: visionModel, messages: [message])
+                        let content = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if content.isEmpty {
+                            throw NSError(
+                                domain: "MorphScreenVision",
+                                code: 2,
+                                userInfo: [NSLocalizedDescriptionKey: "Vision model '\(visionModel)' returned an empty response."]
+                            )
+                        }
+                        return content
+                    }
+                } catch {
+                    visionError = error.localizedDescription
                 }
-            } catch {
-                visionError = "Vision model '\(visionModel)' failed: \(error.localizedDescription)"
+            } else {
+                visionError = "Failed to encode captured screen image as JPEG."
             }
-        } else {
-            visionError = "Failed to encode captured screen image as JPEG."
         }
+
+        let totalMs = Int((DispatchTime.now().uptimeNanoseconds - startTime) / 1_000_000)
+        let metadata = "capture: \(capture.image.width)x\(capture.image.height), visible_windows: \(capture.windowCount), ocr_ms: \(ocrMs), total_ms: \(totalMs), mode: \(includeVision ? "vision" : "fast")"
 
         let report = assembleScreenVisionReport(
             windowsSummary: capture.windowsSummary,
             ocrText: ocrText,
             visionAnalysis: visionSummary,
-            visionError: visionError
+            visionError: visionError,
+            screenMetadata: metadata
         )
         let hasUsableContent = !capture.windowsSummary.isEmpty || !ocrText.isEmpty || (visionSummary?.isEmpty == false)
         return AgentToolResult(success: hasUsableContent, output: report)
@@ -1371,7 +1390,7 @@ public enum OSAutomationTools {
     }
 
     /// Captures the main display in memory via ScreenCaptureKit, excluding Morph's own windows.
-    private static func captureMainDisplayWithScreenCaptureKit() async throws -> (image: CGImage, windowsSummary: String) {
+    private static func captureMainDisplayWithScreenCaptureKit() async throws -> (image: CGImage, windowsSummary: String, windowCount: Int) {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         let mainDisplayID = CGMainDisplayID()
         guard let display = content.displays.first(where: { $0.displayID == mainDisplayID }) ?? content.displays.first else {
@@ -1419,14 +1438,19 @@ public enum OSAutomationTools {
         config.capturesAudio = false
 
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-        return (image, windowsSummary)
+        return (image, windowsSummary, visibleWindows.count)
     }
 
     /// Runs on-device Apple Vision OCR on a `CGImage` and returns top-to-bottom recognized text.
-    public static func recognizeText(in image: CGImage, maxCharacters: Int = 6000) -> String {
+    /// Defaults to `.fast` recognition (~100ms) so screen reading stays sub-second.
+    public static func recognizeText(
+        in image: CGImage,
+        maxCharacters: Int = 6000,
+        recognitionLevel: VNRequestTextRecognitionLevel = .fast
+    ) -> String {
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
+        request.recognitionLevel = recognitionLevel
+        request.usesLanguageCorrection = (recognitionLevel == .accurate)
 
         let handler = VNImageRequestHandler(cgImage: image, options: [:])
         do {
@@ -1518,9 +1542,14 @@ public enum OSAutomationTools {
         windowsSummary: String,
         ocrText: String,
         visionAnalysis: String?,
-        visionError: String?
+        visionError: String?,
+        screenMetadata: String? = nil
     ) -> String {
         var sections: [String] = []
+        if let meta = screenMetadata?.trimmingCharacters(in: .whitespacesAndNewlines), !meta.isEmpty {
+            sections.append("[Screen Metadata]\n\(meta)")
+        }
+
         let trimmedWindows = windowsSummary.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedWindows.isEmpty {
             sections.append("[Visible Windows]\n\(trimmedWindows)")
@@ -1541,6 +1570,30 @@ public enum OSAutomationTools {
             return "Screen capture succeeded, but no visible windows, text, or vision analysis were produced."
         }
         return sections.joined(separator: "\n\n")
+    }
+
+    /// Runs an async operation with a hard wall-clock timeout so VLM calls can never stall indefinitely.
+    public static func runWithTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        let timeoutNs = UInt64(max(0.05, seconds) * 1_000_000_000)
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: timeoutNs)
+                throw NSError(
+                    domain: "MorphScreenVision",
+                    code: 408,
+                    userInfo: [NSLocalizedDescriptionKey: "Vision analysis timed out after \(Int(seconds.rounded()))s; returning windows and OCR text."]
+                )
+            }
+            let result = try await group.next()!
+            group.cancelAll()
+            return result
+        }
     }
 
     private static func resolveVisionModel(client: OllamaClient) async -> String {

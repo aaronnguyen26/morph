@@ -201,11 +201,13 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_screen_vision",
-            description: "Capture a silent screenshot via ScreenCaptureKit, extract visible windows and on-device Vision OCR text, and summarize with local vision AI (gemma4:12b) without requiring Accessibility permission. Use this for visual/media apps (such as Photos, Preview, images, or videos) or whenever you need to see what is on screen.",
+            description: "Capture a silent screenshot via ScreenCaptureKit and return visible windows, compact screen metadata, and on-device Vision OCR text in <1 second by default (no VLM stall). Only set include_vision=true (or mode='vision') when you specifically need visual description of non-text content such as photos, icons, or layout.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "question": .object(["type": .string("string"), "description": .string("Optional question or focus for what to read/describe on screen.")])
+                    "question": .object(["type": .string("string"), "description": .string("Optional question or focus for what to read/describe on screen (used when include_vision is true).")]),
+                    "include_vision": .object(["type": .string("boolean"), "description": .string("Optional. Default false (sub-second windows + OCR). Set true only when visual/image understanding beyond OCR is needed (15s timeout cap).")]),
+                    "mode": .object(["type": .string("string"), "description": .string("Optional mode: 'fast' (default, <1s windows + OCR) or 'vision' (adds 768px VLM summary with 15s cap).")])
                 ]),
                 "required": .array([])
             ])
@@ -572,7 +574,10 @@ public enum AgentToolRegistry {
         case "read_screen_vision":
             let question = stringArg(arguments, keys: ["question", "prompt"])
                 ?? "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements."
-            return await OSAutomationTools.readScreenVision(question: question)
+            let includeVisionFlag = boolArg(arguments, keys: ["include_vision", "includeVision"]) ?? false
+            let mode = stringArg(arguments, keys: ["mode"])?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let includeVision = includeVisionFlag || mode == "vision"
+            return await OSAutomationTools.readScreenVision(question: question, includeVision: includeVision)
 
         case "browser_open":
             guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
