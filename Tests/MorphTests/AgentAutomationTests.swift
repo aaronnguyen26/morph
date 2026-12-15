@@ -187,6 +187,11 @@ final class AgentAutomationTests: XCTestCase {
             "browser_type",
             "browser_scroll",
             "browser_back",
+            "brain_remember",
+            "brain_recall",
+            "brain_list",
+            "brain_forget",
+            "find_files",
             "delegate_subtask"
         ]
         XCTAssertEqual(names, expected)
