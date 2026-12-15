@@ -1397,6 +1397,88 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(fullTools["read_browser_page"]?.contains("main browser") == true)
         XCTAssertTrue(fullTools["read_browser_page"]?.contains("browser_read") == true)
     }
+
+    // MARK: - 14. Mini-Computer Node & Automatic Browser Snapshots
+
+    func testMorphSandboxBrowserAutoCapturesLiveSnapshots() async throws {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        XCTAssertFalse(browser.isAttachedToWindow)
+        _ = await browser.resetSession()
+        XCTAssertNil(browser.lastSnapshotImage)
+        let initialVersion = browser.snapshotVersion
+
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>Mini Node Test</title></head>
+          <body style="background: #112233; color: white; font-family: sans-serif;">
+            <h1>Morph Mini Node</h1>
+            <input id="query" type="text" placeholder="Search" />
+            <button id="go" onclick="document.getElementById('status').innerText='clicked'">Go</button>
+            <div id="status">idle</div>
+          </body>
+        </html>
+        """
+
+        let loadRes = await browser.loadHTML(html)
+        XCTAssertTrue(loadRes.ok, loadRes.summary)
+        XCTAssertNotNil(browser.lastSnapshotImage)
+        XCTAssertNotNil(browser.lastSnapshotPath)
+        XCTAssertGreaterThan(browser.snapshotVersion, initialVersion)
+
+        let vAfterLoad = browser.snapshotVersion
+        let typeRes = await browser.typeText(selector: "#query", text: "morph", submit: false)
+        XCTAssertTrue(typeRes.ok, typeRes.summary)
+        XCTAssertNotNil(browser.lastSnapshotImage)
+        XCTAssertGreaterThan(browser.snapshotVersion, vAfterLoad)
+
+        let vAfterType = browser.snapshotVersion
+        let clickRes = await browser.click(target: "#go")
+        XCTAssertTrue(clickRes.ok, clickRes.summary)
+        XCTAssertNotNil(browser.lastSnapshotImage)
+        XCTAssertGreaterThan(browser.snapshotVersion, vAfterType)
+
+        let tempHTML = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-open-test-\(UUID().uuidString).html")
+        try html.write(to: tempHTML, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempHTML) }
+
+        let vAfterClick = browser.snapshotVersion
+        let openRes = await browser.open(urlString: tempHTML.absoluteString)
+        XCTAssertTrue(openRes.ok, openRes.summary)
+        XCTAssertNotNil(browser.lastSnapshotImage)
+        XCTAssertGreaterThan(browser.snapshotVersion, vAfterClick)
+        XCTAssertFalse(browser.isAttachedToWindow)
+    }
+
+    func testMorphMiniComputerProvisionsNodeAndRunsShellInsideWorkspace() {
+        let fakeHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-fake-home-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+
+        let prodHomeURL = MorphMiniComputer.nodeHomeURL(homeDirectory: fakeHome, isTesting: false)
+        XCTAssertEqual(prodHomeURL.path, fakeHome.appendingPathComponent(".morph/node", isDirectory: true).path)
+
+        let provisioned = MorphMiniComputer.provisionNode(at: prodHomeURL)
+        for dir in [
+            provisioned.homeURL,
+            provisioned.desktopURL,
+            provisioned.documentsURL,
+            provisioned.downloadsURL,
+            provisioned.tmpURL,
+            provisioned.workspaceURL
+        ] {
+            var isDir: ObjCBool = false
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dir.path, isDirectory: &isDir), "Missing \(dir.path)")
+            XCTAssertTrue(isDir.boolValue)
+        }
+
+        let shellResult = OSAutomationTools.runShell("pwd && printf '%s|%s' \"$MORPH_NODE_HOME\" \"$TMPDIR\"")
+        XCTAssertTrue(shellResult.success, shellResult.output)
+        let testNodePaths = MorphMiniComputer.provisionNode()
+        XCTAssertTrue(shellResult.output.contains(testNodePaths.workspaceURL.path), shellResult.output)
+        XCTAssertTrue(shellResult.output.contains("\(testNodePaths.homeURL.path)|\(testNodePaths.tmpURL.path)"), shellResult.output)
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {
