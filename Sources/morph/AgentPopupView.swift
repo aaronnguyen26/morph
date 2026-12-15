@@ -5,6 +5,7 @@ import AppKit
 public struct AgentPopupView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var agentRunner: AgentRunner
+    @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
     var onClose: () -> Void
 
     @State private var promptText: String = ""
@@ -244,6 +245,11 @@ public struct AgentPopupView: View {
                 Divider().overlay(borderHairline)
             }
 
+            if shouldShowMiniBrowserBar {
+                miniBrowserStatusRow
+                Divider().overlay(borderHairline)
+            }
+
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
@@ -312,6 +318,70 @@ public struct AgentPopupView: View {
         .padding(.horizontal, 16)
         .padding(.top, 2)
         .padding(.bottom, 4)
+    }
+
+    private var shouldShowMiniBrowserBar: Bool {
+        let usedSandboxBrowser = agentRunner.steps.contains { $0.toolName.hasPrefix("browser_") }
+        guard usedSandboxBrowser else { return false }
+        if let url = sandboxBrowser.currentURL, !url.isEmpty, url != "about:blank" {
+            return true
+        }
+        return sandboxBrowser.isBusy || sandboxBrowser.lastSnapshotImage != nil
+    }
+
+    private var miniBrowserStatusRow: some View {
+        HStack(spacing: 8) {
+            if let snapshot = sandboxBrowser.lastSnapshotImage {
+                Image(nsImage: snapshot)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+                    .frame(width: 36, height: 22)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(borderHairline, lineWidth: 1)
+                    )
+            } else {
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(secondaryText)
+                    .frame(width: 18, height: 18)
+            }
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(sandboxBrowser.pageTitle?.isEmpty == false ? (sandboxBrowser.pageTitle ?? "") : "Polar Local Browser")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(primaryText)
+                    .lineLimit(1)
+                if let url = sandboxBrowser.currentURL, !url.isEmpty {
+                    Text(url)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(tertiaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if sandboxBrowser.isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+            } else {
+                Text("Isolated")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(tertiaryText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(Color.white.opacity(0.06))
+                    )
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(Color.white.opacity(0.03))
     }
 
     // MARK: - Approval Bar
@@ -623,6 +693,12 @@ private enum ToolPresentation {
             return Metadata(label: "Browser Scroll", icon: "arrow.up.arrow.down")
         case "browser_back":
             return Metadata(label: "Browser Back", icon: "chevron.backward")
+        case "browser_press_key":
+            return Metadata(label: "Browser Key", icon: "keyboard")
+        case "browser_wait":
+            return Metadata(label: "Browser Wait", icon: "clock")
+        case "browser_snapshot":
+            return Metadata(label: "Browser Snapshot", icon: "camera.viewfinder")
         case "brain_remember":
             return Metadata(label: "Save Memory", icon: "brain.head.profile")
         case "brain_recall":

@@ -1,18 +1,49 @@
+import AppKit
 import Foundation
 import WebKit
 
 /// Morph's isolated, offscreen virtual browser (`1280x800` `WKWebView`).
 /// Never shown in a window and never steals focus from the user's live desktop.
 @MainActor
-public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
+public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, ObservableObject {
     public static let shared = MorphSandboxBrowser()
+
+    /// Deterministic Morph-specific identifier for Polar's isolated persistent `WKWebsiteDataStore`
+    /// on macOS 14+, keeping Polar's cookies/sessions separate from the user's browsers.
+    public static let persistentStoreIdentifier = UUID(uuidString: "A6E4F7D2-9C1B-4E8A-B3D5-6F2C1E9A4B80")!
+
+    /// Directory inside Polar's sandbox workspace where browser snapshots are written.
+    public static var defaultSnapshotDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".morph", isDirectory: true)
+            .appendingPathComponent("sandbox", isDirectory: true)
+    }
+
+    /// Default file path for `captureSnapshot()`.
+    public static var defaultSnapshotURL: URL {
+        defaultSnapshotDirectory.appendingPathComponent("browser_snapshot.png", isDirectory: false)
+    }
+
+    /// Returns an isolated persistent `WKWebsiteDataStore` in production and `.nonPersistent()` in test mode.
+    public static func defaultWebsiteDataStore() -> WKWebsiteDataStore {
+        if MorphEnvironment.isTestingEnvironment {
+            return .nonPersistent()
+        }
+        return WKWebsiteDataStore(forIdentifier: persistentStoreIdentifier)
+    }
+
+    @Published public private(set) var currentURL: String?
+    @Published public private(set) var pageTitle: String?
+    @Published public private(set) var isBusy: Bool = false
+    @Published public private(set) var lastSnapshotImage: NSImage?
+    @Published public private(set) var lastSnapshotPath: String?
 
     private let webView: WKWebView
     private var navigationContinuation: CheckedContinuation<Result<Void, Error>, Never>?
     private var navigationTimeoutTask: Task<Void, Never>?
     private var lastDialogMessage: String?
 
-    public init(websiteDataStore: WKWebsiteDataStore = .nonPersistent()) {
+    public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = websiteDataStore
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
@@ -132,6 +163,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if let blank = URL(string: "about:blank") {
             _ = await loadAndWait(url: blank, timeoutSeconds: 5.0)
         }
+        lastSnapshotImage = nil
+        lastSnapshotPath = nil
+        syncPublishedState()
         return (true, "Sandbox browser session reset (cookies/storage cleared, navigated to about:blank).")
     }
 
@@ -560,6 +594,263 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
     }
 
+    /// Dispatches a keyboard event (`Enter`, `Escape`, `Tab`, `Shift+Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Backspace`, `Delete`, `Space`, `Home`, `End`, `PageUp`, `PageDown`, or character keys) to the focused element in the offscreen browser.
+    public func pressKey(key: String) async -> (ok: Bool, summary: String) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return (false, "Key cannot be empty.")
+        }
+
+        let encodedKey = jsStringLiteral(trimmed)
+        let js = """
+        (() => {
+            const rawKey = \(encodedKey);
+            const lower = rawKey.toLowerCase();
+            let shiftKey = false;
+            let keyToken = rawKey;
+            if (lower.startsWith('shift+')) {
+                shiftKey = true;
+                keyToken = rawKey.slice(6).trim();
+            }
+
+            const keyMap = {
+                'enter': { key: 'Enter', code: 'Enter', keyCode: 13 },
+                'return': { key: 'Enter', code: 'Enter', keyCode: 13 },
+                'esc': { key: 'Escape', code: 'Escape', keyCode: 27 },
+                'escape': { key: 'Escape', code: 'Escape', keyCode: 27 },
+                'tab': { key: 'Tab', code: 'Tab', keyCode: 9 },
+                'space': { key: ' ', code: 'Space', keyCode: 32 },
+                ' ': { key: ' ', code: 'Space', keyCode: 32 },
+                'backspace': { key: 'Backspace', code: 'Backspace', keyCode: 8 },
+                'delete': { key: 'Delete', code: 'Delete', keyCode: 46 },
+                'arrowup': { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+                'up': { key: 'ArrowUp', code: 'ArrowUp', keyCode: 38 },
+                'arrowdown': { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+                'down': { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40 },
+                'arrowleft': { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+                'left': { key: 'ArrowLeft', code: 'ArrowLeft', keyCode: 37 },
+                'arrowright': { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+                'right': { key: 'ArrowRight', code: 'ArrowRight', keyCode: 39 },
+                'home': { key: 'Home', code: 'Home', keyCode: 36 },
+                'end': { key: 'End', code: 'End', keyCode: 35 },
+                'pageup': { key: 'PageUp', code: 'PageUp', keyCode: 33 },
+                'pagedown': { key: 'PageDown', code: 'PageDown', keyCode: 34 }
+            };
+
+            const mapped = keyMap[keyToken.toLowerCase()] || {
+                key: keyToken,
+                code: keyToken.length === 1 ? `Key${keyToken.toUpperCase()}` : keyToken,
+                keyCode: keyToken.length === 1 ? keyToken.toUpperCase().charCodeAt(0) : 0
+            };
+
+            const target = document.activeElement || document.body || document.documentElement;
+            if (!target) {
+                return JSON.stringify({ ok: false, error: 'No active document element to receive key event.' });
+            }
+
+            const eventInit = {
+                key: mapped.key,
+                code: mapped.code,
+                keyCode: mapped.keyCode,
+                which: mapped.keyCode,
+                shiftKey,
+                bubbles: true,
+                cancelable: true
+            };
+
+            const downNotCanceled = target.dispatchEvent(new KeyboardEvent('keydown', eventInit));
+            if (mapped.key.length === 1 || mapped.key === 'Enter') {
+                target.dispatchEvent(new KeyboardEvent('keypress', eventInit));
+            }
+            target.dispatchEvent(new KeyboardEvent('keyup', eventInit));
+
+            let actionNote = '';
+            const tag = (target.tagName || '').toLowerCase();
+            const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+
+            if (downNotCanceled) {
+                if (mapped.key === 'Enter') {
+                    if (tag === 'a' || tag === 'button' || tag === 'summary' || target.getAttribute('role') === 'button') {
+                        target.click();
+                        actionNote = 'clicked focused element';
+                    } else if (target.form && tag !== 'textarea') {
+                        if (typeof target.form.requestSubmit === 'function') {
+                            target.form.requestSubmit();
+                        } else {
+                            target.form.submit();
+                        }
+                        actionNote = 'submitted form';
+                    }
+                } else if (mapped.key === 'Escape') {
+                    if (typeof target.blur === 'function' && target !== document.body && target !== document.documentElement) {
+                        target.blur();
+                        actionNote = 'blurred active element';
+                    }
+                } else if (mapped.key === 'Tab') {
+                    const focusables = Array.from(document.querySelectorAll(
+                        'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+                    )).filter(el => {
+                        const s = window.getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden';
+                    });
+                    if (focusables.length > 0) {
+                        const idx = focusables.indexOf(target);
+                        const nextIdx = shiftKey
+                            ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+                            : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+                        focusables[nextIdx].focus();
+                        actionNote = `moved focus to ${focusables[nextIdx].tagName.toLowerCase()}`;
+                    }
+                } else if (!isEditable) {
+                    const vh = window.innerHeight || 800;
+                    if (mapped.key === 'ArrowDown') { window.scrollBy(0, 48); actionNote = 'scrolled down'; }
+                    else if (mapped.key === 'ArrowUp') { window.scrollBy(0, -48); actionNote = 'scrolled up'; }
+                    else if (mapped.key === 'PageDown' || mapped.key === ' ') { window.scrollBy(0, Math.round(vh * 0.85)); actionNote = 'paged down'; }
+                    else if (mapped.key === 'PageUp') { window.scrollBy(0, -Math.round(vh * 0.85)); actionNote = 'paged up'; }
+                    else if (mapped.key === 'Home') { window.scrollTo(0, 0); actionNote = 'scrolled to top'; }
+                    else if (mapped.key === 'End') { window.scrollTo(0, document.documentElement.scrollHeight); actionNote = 'scrolled to bottom'; }
+                }
+            }
+
+            return JSON.stringify({
+                ok: true,
+                key: mapped.key,
+                targetTag: tag || 'document',
+                actionNote
+            });
+        })()
+        """
+
+        do {
+            let raw = try await webView.evaluateJavaScript(js) as? String ?? "{}"
+            guard let data = raw.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return (false, "Unexpected response while pressing key '\(trimmed)'.")
+            }
+
+            let ok = (obj["ok"] as? Bool) ?? false
+            if !ok {
+                let err = (obj["error"] as? String) ?? "Failed to press key '\(trimmed)'."
+                return (false, err)
+            }
+
+            try? await Task.sleep(for: .milliseconds(300))
+            if webView.isLoading {
+                _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
+            }
+            syncPublishedState()
+
+            let keyName = (obj["key"] as? String) ?? trimmed
+            let actionNote = (obj["actionNote"] as? String) ?? ""
+            let suffix = actionNote.isEmpty ? "" : " (\(actionNote))"
+            let currentURL = webView.url?.absoluteString ?? ""
+            let title = webView.title ?? ""
+            return (true, "Pressed key '\(keyName)'\(suffix).\nCurrent URL: \(currentURL)\nTitle: \(title)")
+        } catch {
+            return (false, "Failed to press key '\(trimmed)': \(error.localizedDescription)")
+        }
+    }
+
+    /// Waits for `milliseconds` (clamped to `0...30000`) and any in-flight page load to settle.
+    public func wait(milliseconds: Int) async -> (ok: Bool, summary: String) {
+        let clamped = max(0, min(milliseconds, 30_000))
+        isBusy = true
+        defer { syncPublishedState() }
+
+        if clamped > 0 {
+            try? await Task.sleep(for: .milliseconds(clamped))
+        }
+        if webView.isLoading {
+            _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
+        }
+        let currentURL = webView.url?.absoluteString ?? "about:blank"
+        let title = webView.title ?? ""
+        return (true, "Waited \(clamped)ms.\nCurrent URL: \(currentURL)\nTitle: \(title)")
+    }
+
+    /// Waits for any active navigation/page load to complete, up to `timeoutSeconds`.
+    public func waitForLoad(timeoutSeconds: TimeInterval = 10.0) async -> (ok: Bool, summary: String) {
+        isBusy = true
+        defer { syncPublishedState() }
+
+        let clampedTimeout = max(0.5, min(timeoutSeconds, 30.0))
+        if webView.isLoading {
+            let navResult = await waitForCurrentNavigation(timeoutSeconds: clampedTimeout)
+            if case .failure(let error) = navResult {
+                return (false, "Wait for load failed: \(error.localizedDescription)")
+            }
+        }
+        let currentURL = webView.url?.absoluteString ?? "about:blank"
+        let title = webView.title ?? ""
+        return (true, "Page loaded.\nCurrent URL: \(currentURL)\nTitle: \(title)")
+    }
+
+    /// Captures an offscreen PNG snapshot of the virtual `1280x800` browser viewport without opening any window.
+    public func captureSnapshotData() async -> Result<Data, Error> {
+        let config = WKSnapshotConfiguration()
+        config.rect = webView.bounds
+        config.afterScreenUpdates = true
+
+        do {
+            let image = try await webView.takeSnapshot(configuration: config)
+            guard let tiffData = image.tiffRepresentation,
+                  let bitmap = NSBitmapImageRep(data: tiffData),
+                  let pngData = bitmap.representation(using: .png, properties: [:]) else {
+                return .failure(NSError(
+                    domain: "MorphSandboxBrowser",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to encode sandbox browser snapshot as PNG."]
+                ))
+            }
+            lastSnapshotImage = image
+            return .success(pngData)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    /// Captures an offscreen PNG snapshot and writes it to `toPath` (defaults to `~/.morph/sandbox/browser_snapshot.png`).
+    public func captureSnapshot(toPath: String? = nil) async -> (ok: Bool, path: String?, summary: String) {
+        let dataResult = await captureSnapshotData()
+        switch dataResult {
+        case .failure(let error):
+            return (false, nil, "Failed to capture sandbox browser snapshot: \(error.localizedDescription)")
+        case .success(let pngData):
+            let outputURL: URL
+            if let custom = toPath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+                let expanded = (custom as NSString).expandingTildeInPath
+                outputURL = URL(fileURLWithPath: expanded, isDirectory: false)
+            } else {
+                outputURL = Self.defaultSnapshotURL
+            }
+
+            do {
+                try FileManager.default.createDirectory(
+                    at: outputURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try pngData.write(to: outputURL, options: .atomic)
+                lastSnapshotPath = outputURL.path
+                syncPublishedState()
+                let currentURL = webView.url?.absoluteString ?? "about:blank"
+                let title = webView.title ?? ""
+                return (
+                    true,
+                    outputURL.path,
+                    "Captured sandbox browser snapshot (\(pngData.count) bytes) at \(outputURL.path)\nCurrent URL: \(currentURL)\nTitle: \(title)"
+                )
+            } catch {
+                return (false, nil, "Captured snapshot but failed to write \(outputURL.path): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func syncPublishedState() {
+        currentURL = webView.url?.absoluteString
+        pageTitle = webView.title
+        isBusy = webView.isLoading
+    }
+
     // MARK: - Navigation Awaiting
 
     private func loadAndWait(url: URL, timeoutSeconds: TimeInterval) async -> Result<Void, Error> {
@@ -574,6 +865,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     private func awaitNavigation(timeoutSeconds: TimeInterval, trigger: () -> Void) async -> Result<Void, Error> {
         cancelPendingNavigation(with: .failure(CancellationError()))
+        isBusy = true
 
         return await withCheckedContinuation { continuation in
             self.navigationContinuation = continuation
@@ -602,8 +894,12 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     private func resolvePendingNavigation(with result: Result<Void, Error>) {
         navigationTimeoutTask?.cancel()
         navigationTimeoutTask = nil
-        guard let continuation = navigationContinuation else { return }
+        guard let continuation = navigationContinuation else {
+            syncPublishedState()
+            return
+        }
         navigationContinuation = nil
+        syncPublishedState()
         continuation.resume(returning: result)
     }
 
