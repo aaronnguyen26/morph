@@ -1031,4 +1031,170 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(report.contains("[Screen Text (OCR)]"))
         XCTAssertTrue(report.contains("[Screen Vision]\n(unavailable: Vision analysis timed out"))
     }
+
+    // MARK: - 4. Dynamic Browser Resolution & Routing
+
+    func testDefaultBrowserResolutionPrefersConfiguredNonSafariBrowser() throws {
+        let chromeCandidate = OSAutomationTools.defaultBrowserCandidate {
+            URL(fileURLWithPath: "/Applications/Google Chrome.app")
+        }
+        XCTAssertEqual(chromeCandidate?.appName, "Google Chrome")
+
+        let diaCandidate = OSAutomationTools.defaultBrowserCandidate {
+            URL(fileURLWithPath: "/Applications/Dia.app")
+        }
+        XCTAssertEqual(diaCandidate?.appName, "Dia")
+
+        let firefoxCandidate = OSAutomationTools.defaultBrowserCandidate {
+            URL(fileURLWithPath: "/Applications/Firefox.app")
+        }
+        XCTAssertEqual(firefoxCandidate?.appName, "Firefox")
+
+        // When both Safari and Google Chrome are running and Terminal is frontmost,
+        // the user's configured default browser (Google Chrome) must win over Safari.
+        let safari = OSAutomationTools.BrowserCandidate(appName: "Safari", bundleIdentifier: "com.apple.Safari")
+        let chrome = OSAutomationTools.BrowserCandidate(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        let terminal = OSAutomationTools.BrowserCandidate(appName: "Terminal", bundleIdentifier: "com.apple.Terminal")
+
+        let defaultWins = try OSAutomationTools.resolveBrowserTarget(
+            appName: nil,
+            frontmostApp: terminal,
+            defaultBrowser: chrome,
+            runningApps: [safari, chrome, terminal]
+        ).get()
+        XCTAssertEqual(defaultWins.appName, "Google Chrome")
+        XCTAssertEqual(defaultWins.kind, .chromium)
+
+        // When another supported browser (e.g. Dia or Firefox) is frontmost, it takes priority over default.
+        let dia = OSAutomationTools.BrowserCandidate(appName: "Dia", bundleIdentifier: "company.thebrowser.dia")
+        let frontmostDia = try OSAutomationTools.resolveBrowserTarget(
+            appName: nil,
+            frontmostApp: dia,
+            defaultBrowser: chrome,
+            runningApps: [safari, chrome, dia]
+        ).get()
+        XCTAssertEqual(frontmostDia.appName, "Dia")
+        XCTAssertEqual(frontmostDia.kind, .chromium)
+
+        let firefox = OSAutomationTools.BrowserCandidate(appName: "Firefox", bundleIdentifier: "org.mozilla.firefox")
+        let frontmostFirefox = try OSAutomationTools.resolveBrowserTarget(
+            appName: nil,
+            frontmostApp: firefox,
+            defaultBrowser: chrome,
+            runningApps: [safari, chrome, firefox]
+        ).get()
+        XCTAssertEqual(frontmostFirefox.appName, "Firefox")
+        XCTAssertEqual(frontmostFirefox.kind, .fallbackOnly)
+
+        // Custom/unlisted default browser resolves via fallbackOnly instead of failing.
+        let customDefault = OSAutomationTools.BrowserCandidate(appName: "MyCustomBrowser", bundleIdentifier: "com.example.custombrowser")
+        let customResolved = try OSAutomationTools.resolveBrowserTarget(
+            appName: nil,
+            frontmostApp: terminal,
+            defaultBrowser: customDefault,
+            runningApps: [safari, customDefault]
+        ).get()
+        XCTAssertEqual(customResolved.appName, "MyCustomBrowser")
+        XCTAssertEqual(customResolved.kind, .fallbackOnly)
+    }
+
+    func testReadBrowserPageRoutesChromiumSafariAndFallbackCleanly() async {
+        let chrome = OSAutomationTools.BrowserCandidate(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        let safari = OSAutomationTools.BrowserCandidate(appName: "Safari", bundleIdentifier: "com.apple.Safari")
+        let firefox = OSAutomationTools.BrowserCandidate(appName: "Firefox", bundleIdentifier: "org.mozilla.firefox")
+        let notes = OSAutomationTools.BrowserCandidate(appName: "Notes", bundleIdentifier: "com.apple.Notes")
+
+        // 1. Chromium default browser routes to Chromium AppleScript (not Safari)
+        let capturedScripts = LockedBox<[String]>([])
+        let fallbackCalls = LockedBox<[String]>([])
+
+        let chromeRes = await OSAutomationTools.readBrowserPage(
+            appName: nil,
+            frontmostApp: notes,
+            defaultBrowser: chrome,
+            runningApps: [safari, chrome, notes],
+            appleScriptRunner: { script in
+                capturedScripts.withLock { $0.append(script) }
+                return "https://example.com\n---MORPH_PAGE_FIELD---\nExample Domain\n---MORPH_PAGE_FIELD---\nHello from Chrome"
+            },
+            fallbackReader: { browser in
+                fallbackCalls.withLock { $0.append(browser) }
+                return AgentToolResult(success: true, output: "fallback:\(browser)")
+            }
+        )
+        XCTAssertTrue(chromeRes.success)
+        XCTAssertTrue(chromeRes.output.contains("browser: Google Chrome"))
+        XCTAssertTrue(chromeRes.output.contains("https://example.com"))
+        XCTAssertTrue(chromeRes.output.contains("Hello from Chrome"))
+        XCTAssertEqual(fallbackCalls.value, [])
+        XCTAssertEqual(capturedScripts.value.count, 1)
+        XCTAssertTrue(capturedScripts.value[0].contains("tell application \"Google Chrome\""))
+        XCTAssertTrue(capturedScripts.value[0].contains("execute active tab of front window javascript"))
+
+        // 2. Non-AppleScript browser (Firefox) routes straight to AX/screen-reading fallback without AppleScript
+        let firefoxRes = await OSAutomationTools.readBrowserPage(
+            appName: nil,
+            frontmostApp: firefox,
+            defaultBrowser: chrome,
+            runningApps: [chrome, firefox],
+            appleScriptRunner: { script in
+                capturedScripts.withLock { $0.append(script) }
+                return nil
+            },
+            fallbackReader: { browser in
+                fallbackCalls.withLock { $0.append(browser) }
+                return AgentToolResult(success: true, output: "browser: \(browser)\nmethod: fallback")
+            }
+        )
+        XCTAssertTrue(firefoxRes.success)
+        XCTAssertTrue(firefoxRes.output.contains("browser: Firefox"))
+        XCTAssertEqual(capturedScripts.value.count, 1, "Firefox must not invoke AppleScript")
+        XCTAssertEqual(fallbackCalls.value, ["Firefox"])
+
+        // 3. Chromium AppleScript failure falls back to AX/screen-reading
+        let chromeFallbackRes = await OSAutomationTools.readBrowserPage(
+            appName: "Arc",
+            frontmostApp: notes,
+            defaultBrowser: chrome,
+            runningApps: [chrome],
+            appleScriptRunner: { _ in nil },
+            fallbackReader: { browser in
+                fallbackCalls.withLock { $0.append(browser) }
+                return AgentToolResult(success: true, output: "browser: \(browser)\nmethod: fallback")
+            }
+        )
+        XCTAssertTrue(chromeFallbackRes.success)
+        XCTAssertTrue(chromeFallbackRes.output.contains("browser: Arc"))
+        XCTAssertEqual(fallbackCalls.value, ["Firefox", "Arc"])
+    }
+
+    func testToolRegistryDescriptionsDistinguishMainBrowserFromSandboxBrowser() {
+        let tools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
+        XCTAssertTrue(tools["open_url"]?.contains("default main browser") == true)
+        XCTAssertTrue(tools["read_browser_page"]?.contains("main browser") == true)
+        XCTAssertTrue(tools["read_browser_page"]?.contains("browser_read") == true)
+        XCTAssertTrue(tools["browser_open"]?.contains("MorphSandboxBrowser") == true)
+        XCTAssertTrue(tools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: Value
+
+    init(_ initial: Value) {
+        self.storage = initial
+    }
+
+    var value: Value {
+        lock.lock()
+        defer { lock.unlock() }
+        return storage
+    }
+
+    func withLock(_ body: (inout Value) -> Void) {
+        lock.lock()
+        defer { lock.unlock() }
+        body(&storage)
+    }
 }

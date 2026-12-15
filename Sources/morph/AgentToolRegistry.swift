@@ -102,7 +102,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "open_app",
-            description: "Open or activate a macOS application by name (e.g., Safari, Notes, Terminal).",
+            description: "Open or activate a macOS application by name (e.g., Notes, Terminal, Google Chrome).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -113,7 +113,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "open_url",
-            description: "Open an http, https, mailto, or file URL in the default browser or handler.",
+            description: "Open an http, https, mailto, or file URL in the user's configured default main browser (or system handler). For autonomous background web tasks without interrupting the user, use browser_open instead.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -190,11 +190,11 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_browser_page",
-            description: "Read the active tab's URL, title, and visible page text from Safari, Google Chrome, Arc, Brave Browser, or Microsoft Edge without requiring Accessibility permission.",
+            description: "Read the active tab's URL, title, and visible page text from the user's main browser (frontmost browser if active, or configured default browser: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox, Zen, etc.), falling back to Accessibility/screen reading when AppleScript JS is unsupported. For Polar's own isolated background browser, use browser_read instead.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (Safari, Google Chrome, Arc, Brave Browser, Microsoft Edge). Defaults to frontmost or running browser.")])
+                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (e.g. Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox). Defaults to the frontmost browser or configured default browser.")])
                 ]),
                 "required": .array([])
             ])
@@ -214,18 +214,18 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_open",
-            description: "Open a URL in Morph's isolated offscreen background browser (never interrupts the user's browser or screen) and return the page title, final URL, and visible text.",
+            description: "Open a URL in Polar's own local isolated offscreen browser (MorphSandboxBrowser) for autonomous web tasks—never touches or interrupts the user's main browser—and return the page title, final URL, and visible text.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Morph's background browser.")])
+                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Polar's local isolated browser.")])
                 ]),
                 "required": .array([.string("url")])
             ])
         ),
         ToolSpec(
             name: "browser_read",
-            description: "Read the current page in Morph's isolated background browser: URL, title, visible text, and interactive elements with data-morph-idx selectors for clicking/typing.",
+            description: "Read the current page in Polar's own local isolated offscreen browser (MorphSandboxBrowser) for autonomous web tasks: URL, title, visible text, and interactive elements with data-morph-idx selectors. For the user's main browser, use read_browser_page.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -234,7 +234,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_click",
-            description: "Click a link, button, or element in Morph's isolated background browser by CSS selector, data-morph-idx (e.g. \"[3]\" or \"3\"), or visible text.",
+            description: "Click a link, button, or element in Polar's own local isolated offscreen browser (MorphSandboxBrowser) by CSS selector, data-morph-idx (e.g. \"[3]\" or \"3\"), or visible text.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -245,7 +245,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_type",
-            description: "Type text into an input/textarea in Morph's isolated background browser matching CSS selector, data-morph-idx, placeholder, or label, and optionally submit.",
+            description: "Type text into an input/textarea in Polar's own local isolated offscreen browser (MorphSandboxBrowser) matching CSS selector, data-morph-idx, placeholder, or label, and optionally submit.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -258,7 +258,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_scroll",
-            description: "Scroll Morph's isolated background browser vertically by delta_y pixels (positive scrolls down, negative scrolls up).",
+            description: "Scroll Polar's own local isolated offscreen browser (MorphSandboxBrowser) vertically by delta_y pixels (positive scrolls down, negative scrolls up).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -269,7 +269,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_back",
-            description: "Navigate back to the previous page in Morph's isolated background browser history.",
+            description: "Navigate back to the previous page in Polar's own local isolated offscreen browser (MorphSandboxBrowser) history.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
