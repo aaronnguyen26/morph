@@ -190,7 +190,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_browser_page",
-            description: "Read the active tab's URL, title, and visible page text from the user's main browser (frontmost browser if active, or configured default browser: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox, Zen, etc.), falling back to Accessibility/screen reading when AppleScript JS is unsupported. For Polar's own isolated background browser, use browser_read instead.",
+            description: "Read the active tab's URL, title, and visible page text from the user's main browser (frontmost browser if active, or configured default browser: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox, Zen, etc.), falling back to Accessibility/screen reading when AppleScript JS is unsupported. For Morph's own isolated background browser, use browser_read instead.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -214,18 +214,18 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_open",
-            description: "Open a URL in Polar's own local isolated offscreen browser (MorphSandboxBrowser) for autonomous web tasks—never touches or interrupts the user's main browser—and return the page title, final URL, and visible text.",
+            description: "Open a URL in Morph's own local isolated offscreen browser (MorphSandboxBrowser) for autonomous web tasks—never touches or interrupts the user's main browser—and return the page title, final URL, and visible text.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Polar's local isolated browser.")])
+                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Morph's local isolated browser.")])
                 ]),
                 "required": .array([.string("url")])
             ])
         ),
         ToolSpec(
             name: "browser_read",
-            description: "Read the current page in Polar's own local isolated offscreen browser (MorphSandboxBrowser) for autonomous web tasks: URL, title, visible text, and interactive elements with data-morph-idx selectors. For the user's main browser, use read_browser_page.",
+            description: "Read the current page in Morph's own local isolated offscreen browser (MorphSandboxBrowser) for autonomous web tasks: URL, title, visible text, and interactive elements with data-morph-idx selectors. For the user's main browser, use read_browser_page.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -234,7 +234,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_click",
-            description: "Click a link, button, or element in Polar's own local isolated offscreen browser (MorphSandboxBrowser) by CSS selector, data-morph-idx (e.g. \"[3]\" or \"3\"), or visible text.",
+            description: "Click a link, button, or element in Morph's own local isolated offscreen browser (MorphSandboxBrowser) by CSS selector, data-morph-idx (e.g. \"[3]\" or \"3\"), or visible text.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -245,7 +245,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_type",
-            description: "Type text into an input/textarea in Polar's own local isolated offscreen browser (MorphSandboxBrowser) matching CSS selector, data-morph-idx, placeholder, or label, and optionally submit.",
+            description: "Type text into an input/textarea in Morph's own local isolated offscreen browser (MorphSandboxBrowser) matching CSS selector, data-morph-idx, placeholder, or label, and optionally submit.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -258,7 +258,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_scroll",
-            description: "Scroll Polar's own local isolated offscreen browser (MorphSandboxBrowser) vertically by delta_y pixels (positive scrolls down, negative scrolls up).",
+            description: "Scroll Morph's own local isolated offscreen browser (MorphSandboxBrowser) vertically by delta_y pixels (positive scrolls down, negative scrolls up).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -269,7 +269,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_back",
-            description: "Navigate back to the previous page in Polar's own local isolated offscreen browser (MorphSandboxBrowser) history.",
+            description: "Navigate back to the previous page in Morph's own local isolated offscreen browser (MorphSandboxBrowser) history.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -278,7 +278,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_press_key",
-            description: "Press a keyboard key (e.g. 'Enter', 'Tab', 'Escape', 'ArrowDown', 'Space') in Polar's own local isolated offscreen browser (MorphSandboxBrowser).",
+            description: "Press a keyboard key (e.g. 'Enter', 'Tab', 'Escape', 'ArrowDown', 'Space') in Morph's own local isolated offscreen browser (MorphSandboxBrowser).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -289,7 +289,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_wait",
-            description: "Wait briefly (in milliseconds, clamped safely) for dynamic content or navigation to settle in Polar's own local isolated offscreen browser (MorphSandboxBrowser).",
+            description: "Wait briefly (in milliseconds, clamped safely) for dynamic content or navigation to settle in Morph's own local isolated offscreen browser (MorphSandboxBrowser).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -300,7 +300,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "browser_snapshot",
-            description: "Capture an offscreen PNG snapshot of Polar's own local isolated browser (MorphSandboxBrowser) without opening any window on the user's screen.",
+            description: "Capture an offscreen PNG snapshot of Morph's own local isolated browser (MorphSandboxBrowser) without opening any window on the user's screen.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -397,7 +397,7 @@ public enum AgentToolRegistry {
     ]
 
     /// Foreground desktop-hijacking and user-browser tools that must never be
-    /// exposed in Polar's default isolated sandbox toolset.
+    /// exposed in Morph's default isolated sandbox toolset.
     public static let userDesktopToolNames: Set<String> = [
         "mouse_move",
         "mouse_click",
@@ -419,7 +419,7 @@ public enum AgentToolRegistry {
     }
 
     /// Typed Ollama tool definitions for `OllamaClient`.
-    /// Defaults to Polar's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
+    /// Defaults to Morph's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
     public static func ollamaTools(includeUserDesktop: Bool = false) -> [OllamaTool] {
         filteredSpecs(includeUserDesktop: includeUserDesktop).map { spec in
             OllamaTool(
@@ -434,7 +434,7 @@ public enum AgentToolRegistry {
     }
 
     /// Untyped dictionary representation of Ollama tool definitions.
-    /// Defaults to Polar's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
+    /// Defaults to Morph's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
     public static func ollamaToolDefinitions(includeUserDesktop: Bool = false) -> [[String: Any]] {
         filteredSpecs(includeUserDesktop: includeUserDesktop).map { spec in
             [
@@ -544,7 +544,7 @@ public enum AgentToolRegistry {
         if !allowUserDesktop && userDesktopToolNames.contains(toolName) {
             return AgentToolResult(
                 success: false,
-                output: "Tool '\(toolName)' is disabled in Polar's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
+                output: "Tool '\(toolName)' is disabled in Morph's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
             )
         }
 

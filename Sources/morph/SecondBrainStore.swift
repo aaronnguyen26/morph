@@ -152,7 +152,7 @@ public final class SecondBrainStore: @unchecked Sendable {
         return entry
     }
 
-    /// Records a completed agent task summary/outcome as episodic memory so Polar learns across tasks.
+    /// Records a completed agent task summary/outcome as episodic memory so Morph learns across tasks.
     @discardableResult
     public func recordTaskOutcome(
         goal: String,
@@ -291,7 +291,7 @@ public final class SecondBrainStore: @unchecked Sendable {
         persistLocked()
     }
 
-    /// Formats a concise context block of relevant memories for injection into Polar's prompt.
+    /// Formats a concise context block of relevant memories for injection into Morph's prompt.
     public func formattedContextBlock(for query: String, limit: Int = 5) -> String? {
         let matches = recall(query: query, limit: limit)
         guard !matches.isEmpty else { return nil }

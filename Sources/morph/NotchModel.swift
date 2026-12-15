@@ -2,7 +2,7 @@ import Cocoa
 import SwiftUI
 import Combine
 
-/// Minimal state model for Morph's Spotlight-style floating bar and Polar agent runner.
+/// Minimal state model for Morph's Spotlight-style floating bar and Morph agent runner.
 @MainActor
 public final class NotchModel: ObservableObject {
     @Published public var isCommandBarPresented: Bool = false

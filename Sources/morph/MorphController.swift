@@ -2,7 +2,7 @@ import Cocoa
 import SwiftUI
 import Combine
 
-/// Controls Morph's Spotlight-style floating bar (`⌘⇧M` / menu bar) for Polar's Second Brain & Agent runner.
+/// Controls Morph's Spotlight-style floating bar (`⌘⇧M` / menu bar) for Morph's Second Brain & Agent runner.
 @MainActor
 public final class MorphController: NSObject {
     public private(set) static weak var shared: MorphController?

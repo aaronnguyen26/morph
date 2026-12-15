@@ -925,7 +925,7 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertFalse(readRes.summary.contains("hunter2"))
         XCTAssertFalse(readRes.summary.contains("Hidden Action"), "Hidden elements must be excluded")
 
-        let typeRes = await browser.typeText(selector: "Enter name", text: "Polar Agent", submit: false)
+        let typeRes = await browser.typeText(selector: "Enter name", text: "Morph Agent", submit: false)
         XCTAssertTrue(typeRes.ok, typeRes.summary)
 
         let selectRes = await browser.typeText(selector: "#roleSelect", text: "Editor", submit: false)
@@ -939,7 +939,7 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(clickRes.ok, clickRes.summary)
 
         let afterClickRead = await browser.readPage()
-        XCTAssertTrue(afterClickRead.summary.contains("Applied:Polar Agent:editor"))
+        XCTAssertTrue(afterClickRead.summary.contains("Applied:Morph Agent:editor"))
 
         let alertClick = await browser.click(target: "Trigger Alert")
         XCTAssertTrue(alertClick.ok, alertClick.summary)
@@ -968,13 +968,13 @@ final class AgentAutomationTests: XCTestCase {
     }
 
     func testAgentToolRegistryExecutesBrowserToolsInBackground() async {
-        let htmlPayload = Data("<title>Data Page</title><h1>Hello Polar</h1><button onclick=\"document.title='Clicked'\">Go</button>".utf8).base64EncodedString()
+        let htmlPayload = Data("<title>Data Page</title><h1>Hello Morph</h1><button onclick=\"document.title='Clicked'\">Go</button>".utf8).base64EncodedString()
         let openResult = await AgentToolRegistry.execute(
             toolName: "browser_open",
             arguments: ["url": .string("data:text/html;base64,\(htmlPayload)")]
         )
         XCTAssertTrue(openResult.success, openResult.output)
-        XCTAssertTrue(openResult.output.contains("Hello Polar"))
+        XCTAssertTrue(openResult.output.contains("Hello Morph"))
 
         let readResult = await AgentToolRegistry.execute(toolName: "browser_read", arguments: [:] as [String: JSONValue])
         XCTAssertTrue(readResult.success, readResult.output)
@@ -1205,7 +1205,7 @@ final class AgentAutomationTests: XCTestCase {
             .font: NSFont.systemFont(ofSize: 32, weight: .medium),
             .foregroundColor: NSColor.black
         ]
-        NSAttributedString(string: "Sub-second Polar Screen Vision Benchmark", attributes: attrs)
+        NSAttributedString(string: "Sub-second Morph Screen Vision Benchmark", attributes: attrs)
             .draw(at: NSPoint(x: 60, y: 600))
         NSGraphicsContext.restoreGraphicsState()
 
@@ -1215,7 +1215,7 @@ final class AgentAutomationTests: XCTestCase {
         let jpeg768 = try XCTUnwrap(OSAutomationTools.encodeJPEGData(from: cgImage, maxDimension: 768, quality: 0.72))
         let elapsedSeconds = Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000_000.0
 
-        XCTAssertTrue(ocrText.localizedCaseInsensitiveContains("Sub-second Polar Screen Vision"), "Got: \(ocrText)")
+        XCTAssertTrue(ocrText.localizedCaseInsensitiveContains("Sub-second Morph Screen Vision"), "Got: \(ocrText)")
         XCTAssertLessThan(elapsedSeconds, 1.0, "Fast OCR + 768px encode should complete in < 1s, took \(elapsedSeconds)s")
         let source = try XCTUnwrap(CGImageSourceCreateWithData(jpeg768 as CFData, nil))
         let decoded = try XCTUnwrap(CGImageSourceCreateImageAtIndex(source, 0, nil))

@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// Pure macOS Spotlight-style floating command bar (`⌘⇧M`) for Morph & Polar.
+/// Pure macOS Spotlight-style floating command bar (`⌘⇧M`) for Morph.
 public struct AgentPopupView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var agentRunner: AgentRunner
@@ -136,7 +136,7 @@ public struct AgentPopupView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Stop Polar")
+                .help("Stop Morph")
             } else if !isIdle {
                 Button {
                     clearSession()
@@ -222,7 +222,7 @@ public struct AgentPopupView: View {
         isPromptFocused = true
     }
 
-    /// Dismisses the Spotlight bar without cancelling an active background Polar task.
+    /// Dismisses the Spotlight bar without cancelling an active background Morph task.
     private func dismissPopup() {
         if let controller = MorphController.shared {
             controller.dismissAgentPopup()
@@ -266,7 +266,7 @@ public struct AgentPopupView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.mini)
-                                Text("Polar is working · Esc to hide")
+                                Text("Morph is working · Esc to hide")
                                     .font(.system(size: 12))
                                     .foregroundColor(secondaryText)
                             }
@@ -349,7 +349,7 @@ public struct AgentPopupView: View {
             }
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(sandboxBrowser.pageTitle?.isEmpty == false ? (sandboxBrowser.pageTitle ?? "") : "Polar Local Browser")
+                Text(sandboxBrowser.pageTitle?.isEmpty == false ? (sandboxBrowser.pageTitle ?? "") : "Morph Local Browser")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(primaryText)
                     .lineLimit(1)

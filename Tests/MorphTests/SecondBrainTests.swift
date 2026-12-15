@@ -81,7 +81,7 @@ final class SecondBrainTests: XCTestCase {
         )
         let project = store.remember(
             topic: "morph_repo",
-            content: "Swift 6 macOS Dynamic Island app with Polar local agent.",
+            content: "Swift 6 macOS Dynamic Island app with Morph local agent.",
             tags: ["swift", "morph"],
             source: "agent",
             kind: .projectNote

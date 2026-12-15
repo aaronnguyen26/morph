@@ -26,7 +26,7 @@ public final class MenuBarManager: NSObject {
         if let button = item.button {
             button.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "Morph")
             button.imagePosition = .imageLeft
-            button.toolTip = "Morph — Polar Second Brain & Agent (⌘⇧M)"
+            button.toolTip = "Morph — Second Brain & Agent (⌘⇧M)"
         }
 
         rebuildMenu()
@@ -50,7 +50,7 @@ public final class MenuBarManager: NSObject {
     public func rebuildMenu() {
         let menu = NSMenu()
 
-        let titleItem = NSMenuItem(title: "Morph — Polar Agent", action: nil, keyEquivalent: "")
+        let titleItem = NSMenuItem(title: "Morph Agent", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 

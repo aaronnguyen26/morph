@@ -8,11 +8,11 @@ import WebKit
 public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, ObservableObject {
     public static let shared = MorphSandboxBrowser()
 
-    /// Deterministic Morph-specific identifier for Polar's isolated persistent `WKWebsiteDataStore`
-    /// on macOS 14+, keeping Polar's cookies/sessions separate from the user's browsers.
+    /// Deterministic Morph-specific identifier for Morph's isolated persistent `WKWebsiteDataStore`
+    /// on macOS 14+, keeping Morph's cookies/sessions separate from the user's browsers.
     public static let persistentStoreIdentifier = UUID(uuidString: "A6E4F7D2-9C1B-4E8A-B3D5-6F2C1E9A4B80")!
 
-    /// Directory inside Polar's sandbox workspace where browser snapshots are written.
+    /// Directory inside Morph's sandbox workspace where browser snapshots are written.
     public static var defaultSnapshotDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".morph", isDirectory: true)

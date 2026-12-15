@@ -588,7 +588,7 @@ public final class AgentRunner: ObservableObject {
                 } else if !allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName) {
                     result = AgentToolResult(
                         success: false,
-                        output: "Tool '\(toolName)' is disabled in Polar's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
+                        output: "Tool '\(toolName)' is disabled in Morph's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
                     )
                 } else {
                     if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName) {
@@ -1019,7 +1019,7 @@ public final class AgentRunner: ObservableObject {
     private static func systemPrompt(allowUserDesktop: Bool) -> String {
         if allowUserDesktop {
             return """
-            You are Polar, an autonomous local macOS automation agent running via Ollama.
+            You are Morph, an autonomous local macOS automation agent running via Ollama.
 
             Choose the right tools autonomously for each step—no mode-switching is needed:
             - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for web research, navigation, and web interactions without interrupting the user's desktop.
@@ -1036,7 +1036,7 @@ public final class AgentRunner: ObservableObject {
         }
 
         return """
-        You are Polar, an autonomous local macOS agent operating strictly inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`).
+        You are Morph, an autonomous local macOS agent operating strictly inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`).
         NEVER touch, click, type into, or open windows on the user's visible desktop, mouse, keyboard, or main browser.
 
         Tool routing:
