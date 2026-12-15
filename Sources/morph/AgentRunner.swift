@@ -942,7 +942,7 @@ public final class AgentRunner: ObservableObject {
 
     Smart Routing:
     1. Isolated Background Computer First: ALWAYS use `browser_*` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`) for web browsing, opening URLs, reading profiles/pages, and clicking/typing on websites so the user's own browser, mouse, and screen are NEVER interrupted! Use `run_shell` (which defaults to `~/.morph/sandbox`) and `find_files` for local file/script work.
-    2. Live Desktop Only When Requested: Only use `open_app`, `open_url`, `mouse_click`, `type_text`, `press_key`, or `scroll` if the user explicitly asks to open or control an app on their live desktop. When reading what is already open on the user's live desktop, use `read_browser_page`, `read_screen_vision`, or `inspect_ui_elements`.
+    2. Live Desktop Only When Requested: Only use `open_app`, `open_url`, `mouse_click`, `type_text`, `press_key`, or `scroll` if the user explicitly asks to open or control an app on their live desktop. When reading what is already open on the user's live desktop, use `read_browser_page` (for browsers), `read_screen_vision` (for visual/media apps like Photos, Preview, or general screen content), or `inspect_ui_elements` (for interactive controls). If `inspect_ui_elements` fails or returns insufficient visual detail, call `read_screen_vision` instead of giving up.
     3. Second Brain Memory: Use `brain_recall` / `brain_list` when prior context, preferences, or project notes might help, and use `brain_remember` to persist durable facts, user preferences, or project notes across tasks.
 
     Rules:

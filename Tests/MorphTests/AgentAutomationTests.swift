@@ -779,4 +779,145 @@ final class AgentAutomationTests: XCTestCase {
 
         _ = await MorphSandboxBrowser.shared.resetSession()
     }
+
+    // MARK: - 6. Permission Probe & One-Time Prompt Gating
+
+    private final class MockPermissionProbeBackend: PermissionProbeBackend, @unchecked Sendable {
+        private let lock = NSLock()
+        var accessibilityTrusted: Bool
+        var preflightScreenCaptureTrusted: Bool
+        var shareableContentTrusted: Bool
+        private(set) var accessibilityPromptCount = 0
+        private(set) var screenCapturePromptCount = 0
+        private(set) var shareableContentProbeCount = 0
+
+        init(
+            accessibilityTrusted: Bool = false,
+            preflightScreenCaptureTrusted: Bool = false,
+            shareableContentTrusted: Bool = false
+        ) {
+            self.accessibilityTrusted = accessibilityTrusted
+            self.preflightScreenCaptureTrusted = preflightScreenCaptureTrusted
+            self.shareableContentTrusted = shareableContentTrusted
+        }
+
+        func isAccessibilityTrusted() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return accessibilityTrusted
+        }
+
+        func requestAccessibilityPrompt() -> Bool {
+            lock.lock()
+            accessibilityPromptCount += 1
+            let trusted = accessibilityTrusted
+            lock.unlock()
+            return trusted
+        }
+
+        func preflightScreenCapture() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return preflightScreenCaptureTrusted
+        }
+
+        func requestScreenCapturePrompt() -> Bool {
+            lock.lock()
+            screenCapturePromptCount += 1
+            let trusted = preflightScreenCaptureTrusted || shareableContentTrusted
+            lock.unlock()
+            return trusted
+        }
+
+        private func recordShareableContentProbe() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            shareableContentProbeCount += 1
+            return shareableContentTrusted
+        }
+
+        func probeShareableContent() async -> Bool {
+            recordShareableContentProbe()
+        }
+    }
+
+    func testPermissionCoordinatorTrustsShareableContentOverFalseCGPreflightAndCaches() async {
+        let suiteName = "morph.test.perms.cached.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockPermissionProbeBackend(
+            accessibilityTrusted: true,
+            preflightScreenCaptureTrusted: false,
+            shareableContentTrusted: true
+        )
+        let coordinator = MorphPermissionCoordinator(backend: backend, defaults: defaults)
+
+        let firstVerify = await coordinator.verifyScreenCaptureAccess()
+        let secondVerify = await coordinator.verifyScreenCaptureAccess()
+        XCTAssertTrue(firstVerify)
+        XCTAssertTrue(secondVerify)
+        XCTAssertEqual(backend.shareableContentProbeCount, 1, "Positive SCShareableContent probe should be cached")
+        XCTAssertTrue(coordinator.currentCachedScreenCaptureTrusted())
+
+        let requestResult = await coordinator.requestScreenCaptureIfNeeded()
+        XCTAssertTrue(requestResult)
+        XCTAssertEqual(backend.screenCapturePromptCount, 0, "Must never prompt when SCShareableContent succeeds")
+
+        let axResult = coordinator.requestAccessibilityIfNeeded()
+        XCTAssertTrue(axResult)
+        XCTAssertEqual(backend.accessibilityPromptCount, 0, "Must never prompt when Accessibility is already trusted")
+    }
+
+    func testPermissionCoordinatorPromptsOnlyOnceWhenTrulyUngranted() async {
+        let suiteName = "morph.test.perms.once.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockPermissionProbeBackend(
+            accessibilityTrusted: false,
+            preflightScreenCaptureTrusted: false,
+            shareableContentTrusted: false
+        )
+        let firstLaunchCoordinator = MorphPermissionCoordinator(backend: backend, defaults: defaults)
+
+        let screenFirst = await firstLaunchCoordinator.requestScreenCaptureIfNeeded()
+        let screenSecond = await firstLaunchCoordinator.requestScreenCaptureIfNeeded()
+        XCTAssertFalse(screenFirst)
+        XCTAssertFalse(screenSecond)
+        XCTAssertEqual(backend.screenCapturePromptCount, 1, "Screen Recording prompt must fire at most once")
+
+        let axFirst = firstLaunchCoordinator.requestAccessibilityIfNeeded()
+        let axSecond = firstLaunchCoordinator.requestAccessibilityIfNeeded()
+        XCTAssertFalse(axFirst)
+        XCTAssertFalse(axSecond)
+        XCTAssertEqual(backend.accessibilityPromptCount, 1, "Accessibility prompt must fire at most once")
+
+        // Simulate app relaunch with persisted UserDefaults
+        let relaunchedCoordinator = MorphPermissionCoordinator(backend: backend, defaults: defaults)
+        _ = await relaunchedCoordinator.requestScreenCaptureIfNeeded()
+        _ = relaunchedCoordinator.requestAccessibilityIfNeeded()
+        XCTAssertEqual(backend.screenCapturePromptCount, 1, "Must not re-prompt Screen Recording after relaunch")
+        XCTAssertEqual(backend.accessibilityPromptCount, 1, "Must not re-prompt Accessibility after relaunch")
+    }
+
+    func testScreenAndVisionToolsExecuteCleanlyInTestEnvironment() async {
+        let contextRes = await AgentToolRegistry.execute(toolName: "get_screen_context", arguments: [:])
+        XCTAssertTrue(contextRes.success, contextRes.output)
+        XCTAssertTrue(contextRes.output.contains("screen_capture_trusted: false"))
+
+        let inspectRes = await AgentToolRegistry.execute(
+            toolName: "inspect_ui_elements",
+            arguments: ["app_name": .string("Photos")]
+        )
+        XCTAssertTrue(inspectRes.success, inspectRes.output)
+        XCTAssertTrue(inspectRes.output.contains("Photos"))
+
+        let visionRes = await AgentToolRegistry.execute(
+            toolName: "read_screen_vision",
+            arguments: ["question": .string("Describe the latest picture")]
+        )
+        XCTAssertTrue(visionRes.success, visionRes.output)
+        XCTAssertTrue(visionRes.output.contains("Describe the latest picture"))
+    }
 }
