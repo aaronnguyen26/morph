@@ -1,19 +1,17 @@
 import SwiftUI
 import AppKit
 
-/// Pure macOS Spotlight-style floating command & Second Brain bar (`⌘⇧M`) for Polar.
+/// Pure macOS Spotlight-style floating command bar (`⌘⇧M`) for Morph & Polar.
 public struct AgentPopupView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var agentRunner: AgentRunner
     var onClose: () -> Void
 
     @State private var promptText: String = ""
-    @State private var selectedMode: CommandMode = .task
     @State private var expandedStepIDs: Set<UUID> = []
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
     @State private var copiedAnswer: Bool = false
-    @State private var brainSnapshot: BrainSnapshot = .empty
     @FocusState private var isPromptFocused: Bool
 
     public init(
@@ -24,48 +22,6 @@ public struct AgentPopupView: View {
         self.model = model
         self.agentRunner = agentRunner
         self.onClose = onClose
-    }
-
-    // MARK: - Modes
-
-    private enum CommandMode: String, CaseIterable, Identifiable {
-        case task = "Task"
-        case screen = "Screen"
-        case browser = "Browser"
-        case brain = "Brain"
-
-        var id: String { rawValue }
-
-        var iconName: String {
-            switch self {
-            case .task: return "sparkles"
-            case .screen: return "eye"
-            case .browser: return "globe"
-            case .brain: return "brain.head.profile"
-            }
-        }
-
-        var placeholder: String {
-            switch self {
-            case .task: return "Ask Polar or assign a task..."
-            case .screen: return "Ask Polar about what's on your screen..."
-            case .browser: return "Send Polar to browse in the background..."
-            case .brain: return "Recall or save a note to Second Brain..."
-            }
-        }
-
-        func formattedGoal(from input: String) -> String {
-            switch self {
-            case .task:
-                return input
-            case .screen:
-                return "[Focus: Screen Context / Vision] \(input)"
-            case .browser:
-                return "[Focus: Background Sandbox Browser] \(input)"
-            case .brain:
-                return "[Focus: Second Brain Memory] \(input)"
-            }
-        }
     }
 
     // MARK: - State Helpers
@@ -81,13 +37,7 @@ public struct AgentPopupView: View {
     public var body: some View {
         VStack(spacing: 0) {
             commandBar
-                .frame(height: 41)
-
-            Divider()
-                .overlay(borderHairline)
-
-            capabilityStrip
-                .frame(height: 26)
+                .frame(height: isIdle ? MorphController.agentPopupCompactHeight : 54)
 
             if !isIdle {
                 Divider()
@@ -107,14 +57,8 @@ public struct AgentPopupView: View {
             if agentRunner.availableModels.isEmpty {
                 Task { await agentRunner.refreshModels() }
             }
-            refreshBrainSnapshot()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 isPromptFocused = true
-            }
-        }
-        .onChange(of: agentRunner.isRunning) { _, running in
-            if !running {
-                refreshBrainSnapshot()
             }
         }
         .onChange(of: agentRunner.pendingApproval?.id) { _, _ in
@@ -151,17 +95,13 @@ public struct AgentPopupView: View {
         Color.white.opacity(0.08)
     }
 
-    private var activeChipFill: Color {
-        Color.white.opacity(0.16)
-    }
-
     // MARK: - Command Bar
 
     private var commandBar: some View {
         HStack(spacing: 10) {
             statusLeadingIcon
 
-            TextField(selectedMode.placeholder, text: $promptText)
+            TextField("Ask Morph to do anything...", text: $promptText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15.5, weight: .regular))
                 .foregroundColor(primaryText)
@@ -231,7 +171,7 @@ public struct AgentPopupView: View {
                 .controlSize(.small)
                 .frame(width: 18, height: 18)
         } else {
-            Image(systemName: selectedMode.iconName)
+            Image(systemName: "sparkles")
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundColor(secondaryText)
                 .frame(width: 18, height: 18)
@@ -263,83 +203,13 @@ public struct AgentPopupView: View {
         )
     }
 
-    // MARK: - Capability & Second Brain Strip
-
-    private var capabilityStrip: some View {
-        HStack(spacing: 6) {
-            ForEach(CommandMode.allCases) { mode in
-                let isSelected = selectedMode == mode
-                Button {
-                    selectedMode = mode
-                    isPromptFocused = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: mode.iconName)
-                            .font(.system(size: 9.5, weight: .medium))
-                        Text(mode.rawValue)
-                            .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                    }
-                    .foregroundColor(isSelected ? primaryText : secondaryText)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(isSelected ? activeChipFill : Color.clear)
-                    )
-                }
-                .buttonStyle(.plain)
-            }
-
-            Spacer(minLength: 8)
-
-            secondBrainAndBackgroundIndicator
-        }
-        .padding(.horizontal, 14)
-    }
-
-    @ViewBuilder
-    private var secondBrainAndBackgroundIndicator: some View {
-        if agentRunner.isRunning {
-            HStack(spacing: 5) {
-                Circle()
-                    .fill(Color.accentColor)
-                    .frame(width: 5, height: 5)
-                Text("Background · Esc to hide")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(secondaryText)
-            }
-        } else if brainSnapshot.count > 0 {
-            HStack(spacing: 5) {
-                Image(systemName: "brain")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(tertiaryText)
-                Text(brainStatusLabel)
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(tertiaryText)
-                    .lineLimit(1)
-            }
-        } else {
-            Text("⏎ Run · Esc Hide")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(tertiaryText)
-        }
-    }
-
-    private var brainStatusLabel: String {
-        if let latest = brainSnapshot.recentTopic, !latest.isEmpty {
-            return "\(brainSnapshot.count) memories · \(latest)"
-        }
-        return "\(brainSnapshot.count) \(brainSnapshot.count == 1 ? "memory" : "memories")"
-    }
-
     // MARK: - Actions
 
     private func submitPrompt() {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
         expandedStepIDs.removeAll()
-        let goal = selectedMode.formattedGoal(from: trimmed)
-        _ = agentRunner.submit(goal: goal)
+        _ = agentRunner.submit(goal: trimmed)
     }
 
     private func clearSession() {
@@ -349,7 +219,6 @@ public struct AgentPopupView: View {
         isApprovalExpanded = false
         isErrorExpanded = false
         isPromptFocused = true
-        refreshBrainSnapshot()
     }
 
     /// Dismisses the Spotlight bar without cancelling an active background Polar task.
@@ -358,15 +227,6 @@ public struct AgentPopupView: View {
             controller.dismissAgentPopup()
         } else {
             onClose()
-        }
-    }
-
-    private func refreshBrainSnapshot() {
-        Task.detached(priority: .utility) {
-            let snapshot = BrainSnapshot.loadFromDisk()
-            await MainActor.run {
-                brainSnapshot = snapshot
-            }
         }
     }
 
@@ -400,7 +260,7 @@ public struct AgentPopupView: View {
                             HStack(spacing: 8) {
                                 ProgressView()
                                     .controlSize(.mini)
-                                Text("Polar is working…")
+                                Text("Polar is working · Esc to hide")
                                     .font(.system(size: 12))
                                     .foregroundColor(secondaryText)
                             }
@@ -798,87 +658,6 @@ private enum ToolPresentation {
         default:
             return Metadata(label: toolName, icon: "wrench.and.screwdriver")
         }
-    }
-}
-
-// MARK: - Lightweight Second Brain Status Reader
-
-private struct BrainSnapshot: Sendable {
-    let count: Int
-    let recentTopic: String?
-
-    static let empty = BrainSnapshot(count: 0, recentTopic: nil)
-
-    static func loadFromDisk() -> BrainSnapshot {
-        let brainDir = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".morph", isDirectory: true)
-            .appendingPathComponent("brain", isDirectory: true)
-
-        guard let files = try? FileManager.default.contentsOfDirectory(
-            at: brainDir,
-            includingPropertiesForKeys: [.contentModificationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return .empty
-        }
-
-        let jsonFiles = files.filter { $0.pathExtension.lowercased() == "json" }
-        guard !jsonFiles.isEmpty else { return .empty }
-
-        var totalCount = 0
-        var latestDate: Date = .distantPast
-        var latestTopic: String?
-
-        for file in jsonFiles {
-            guard let data = try? Data(contentsOf: file),
-                  let raw = try? JSONSerialization.jsonObject(with: data) else {
-                continue
-            }
-
-            if let array = raw as? [[String: Any]] {
-                totalCount += array.count
-                for item in array {
-                    if let topic = extractTopic(from: item),
-                       let modDate = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate),
-                       modDate >= latestDate {
-                        latestDate = modDate
-                        latestTopic = topic
-                    }
-                }
-            } else if let dict = raw as? [String: Any] {
-                if let entries = dict["memories"] as? [[String: Any]] ?? dict["items"] as? [[String: Any]] {
-                    totalCount += entries.count
-                    if let last = entries.last, let topic = extractTopic(from: last) {
-                        latestTopic = topic
-                    }
-                } else {
-                    totalCount += 1
-                    if let topic = extractTopic(from: dict),
-                       let modDate = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate),
-                       modDate >= latestDate {
-                        latestDate = modDate
-                        latestTopic = topic
-                    }
-                }
-            }
-        }
-
-        if let topic = latestTopic, topic.count > 26 {
-            latestTopic = String(topic.prefix(23)) + "..."
-        }
-        return BrainSnapshot(count: totalCount, recentTopic: latestTopic)
-    }
-
-    private static func extractTopic(from dict: [String: Any]) -> String? {
-        for key in ["topic", "key", "title", "summary", "content"] {
-            if let value = dict[key] as? String {
-                let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
-                    return trimmed
-                }
-            }
-        }
-        return nil
     }
 }
 
