@@ -47,6 +47,11 @@ check_absent "NSApp.activate(ignoringOtherApps: true)" "Sources/morph/NotchPanel
 check_absent "NSScreen.screens[0]" "Sources/morph/MorphController.swift" "use safe NSScreen.screens.first fallback"
 check_absent "AXIsProcessTrustedWithOptions" "Sources/morph/main.swift" "no eager Accessibility modal prompt on launch"
 check_absent "\"✓\"" "Sources/morph/MenuBarManager.swift" "use native NSMenuItem.state instead of checkmark prefix"
+check_absent "Color.purple" "Sources/morph/AgentPopupView.swift" "no purple accents in minimalist monochrome UI"
+check_absent "Color.indigo" "Sources/morph/AgentPopupView.swift" "no indigo accents in minimalist monochrome UI"
+check_absent "Circle().fill(Color.green" "Sources/morph/AgentPopupView.swift" "no green-dot model badge regression"
+check_absent "isOllamaReachable ? Color.green" "Sources/morph/AgentPopupView.swift" "no green-dot Ollama reachability badge regression"
+check_absent "\"You are Polar\"" "Sources/morph/AgentRunner.swift" "always name the AI Morph, never Polar"
 
 if [ "$LINT_FAILURES" -ne 0 ]; then
     echo "❌ Structural lint failed with $LINT_FAILURES violation(s)."
