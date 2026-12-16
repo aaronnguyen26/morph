@@ -326,7 +326,7 @@ public struct AgentPopupView: View {
     }
 
     private var shouldShowMiniBrowserBar: Bool {
-        if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy || sandboxBrowser.isInteractiveWindowPresented {
+        if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy || sandboxBrowser.isInteractiveWindowPresented || sandboxBrowser.needsUserSignIn {
             return true
         }
         if hasActiveBrowserStep, let url = sandboxBrowser.currentURL, !url.isEmpty, url != "about:blank" {
@@ -342,6 +342,8 @@ public struct AgentPopupView: View {
             }
             return "Morph Local Browser"
         }()
+
+        let highlightSignIn = sandboxBrowser.needsUserSignIn && !sandboxBrowser.isInteractiveWindowPresented
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -392,21 +394,32 @@ public struct AgentPopupView: View {
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: sandboxBrowser.isInteractiveWindowPresented ? "xmark.circle" : "person.crop.circle.badge.checkmark")
+                        Image(systemName: sandboxBrowser.isInteractiveWindowPresented
+                              ? "xmark.circle"
+                              : (highlightSignIn ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle.badge.checkmark"))
                             .font(.system(size: 9.5, weight: .semibold))
-                        Text(sandboxBrowser.isInteractiveWindowPresented ? "Close Window" : "Sign In")
-                            .font(.system(size: 10.5, weight: .medium))
+                        Text(sandboxBrowser.isInteractiveWindowPresented
+                             ? "Close Window"
+                             : (highlightSignIn ? "Sign In Required" : "Sign In"))
+                            .font(.system(size: 10.5, weight: highlightSignIn ? .semibold : .medium))
                     }
-                    .foregroundColor(sandboxBrowser.isInteractiveWindowPresented ? primaryText : secondaryText)
+                    .foregroundColor((sandboxBrowser.isInteractiveWindowPresented || highlightSignIn) ? primaryText : secondaryText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(sandboxBrowser.isInteractiveWindowPresented ? Color.white.opacity(0.14) : subtleHoverFill)
+                            .fill(
+                                sandboxBrowser.isInteractiveWindowPresented
+                                    ? Color.white.opacity(0.14)
+                                    : (highlightSignIn ? Color.orange.opacity(0.26) : subtleHoverFill)
+                            )
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(borderHairline, lineWidth: 1)
+                            .strokeBorder(
+                                highlightSignIn ? Color.orange.opacity(0.55) : borderHairline,
+                                lineWidth: 1
+                            )
                     )
                 }
                 .buttonStyle(.plain)

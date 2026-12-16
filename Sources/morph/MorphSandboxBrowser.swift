@@ -9,6 +9,10 @@ import WebKit
 public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, ObservableObject {
     public static let shared = MorphSandboxBrowser()
 
+    /// Standard macOS Safari User-Agent so Google Sign-In (`accounts.google.com`) and modern web apps
+    /// treat Morph's isolated `WKWebView` as a supported Safari browser.
+    public static let defaultSafariUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+
     /// Deterministic Morph-specific identifier for Morph's isolated persistent `WKWebsiteDataStore`
     /// on macOS 14+, keeping Morph's cookies/sessions separate from the user's browsers.
     public static let persistentStoreIdentifier = UUID(uuidString: "A6E4F7D2-9C1B-4E8A-B3D5-6F2C1E9A4B80")!
@@ -38,6 +42,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     @Published public private(set) var lastSnapshotPath: String?
     @Published public private(set) var snapshotVersion: Int = 0
     @Published public private(set) var isInteractiveWindowPresented: Bool = false
+    @Published public private(set) var needsUserSignIn: Bool = false
 
     private let webView: WKWebView
     private var navigationContinuation: CheckedContinuation<Result<Void, Error>, Never>?
@@ -54,6 +59,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         config.websiteDataStore = websiteDataStore
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
         self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
+        self.webView.customUserAgent = Self.defaultSafariUserAgent
         self.webView.allowsBackForwardNavigationGestures = false
         super.init()
         self.webView.navigationDelegate = self
@@ -385,6 +391,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
         lastSnapshotImage = nil
         lastSnapshotPath = nil
+        needsUserSignIn = false
         snapshotVersion += 1
         syncPublishedState()
         return (true, "Sandbox browser session reset (cookies/storage cleared, navigated to about:blank).")
@@ -401,12 +408,17 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             const title = document.title || '';
             const href = location.href || '';
             const root = document.body || document.documentElement;
-            const text = root ? ((root.innerText || root.textContent || '').trim()) : '';
+            const bodyText = root ? ((root.innerText || root.textContent || '').trim()) : '';
+            \(Self.signInDetectionJS(textVar: "bodyText"))
             return JSON.stringify({
                 title,
                 url: href,
-                text: text.slice(0, \(maxTextLength)),
-                truncated: text.length > \(maxTextLength)
+                text: bodyText.slice(0, \(maxTextLength)),
+                truncated: bodyText.length > \(maxTextLength),
+                textLength: bodyText.length,
+                hasPasswordInput,
+                hasSignInCues,
+                hasAuthenticatedCues
             });
         })()
         """
@@ -415,18 +427,35 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             let raw = try await webView.evaluateJavaScript(js) as? String ?? "{}"
             guard let data = raw.data(using: .utf8),
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return (true, "Loaded \(webView.url?.absoluteString ?? fallbackURL)\nTitle: \(webView.title ?? "")")
+                needsUserSignIn = Self.isSignInHost(webView.url ?? URL(string: fallbackURL))
+                let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.\n" : ""
+                return (true, "\(signInPrefix)Loaded \(webView.url?.absoluteString ?? fallbackURL)\nTitle: \(webView.title ?? "")")
             }
             let title = (obj["title"] as? String) ?? ""
             let finalURL = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? fallbackURL)
             let text = (obj["text"] as? String) ?? ""
             let truncated = (obj["truncated"] as? Bool) ?? false
+            let textLength = (obj["textLength"] as? Int) ?? text.count
+            let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+            let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
+            let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
+
+            needsUserSignIn = evaluateNeedsUserSignIn(
+                urlString: finalURL,
+                hasVisiblePasswordInput: hasPasswordInput,
+                hasSignInCues: hasSignInCues,
+                hasAuthenticatedCues: hasAuthenticatedCues,
+                visibleTextLength: textLength
+            )
+            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.\n" : ""
             let suffix = truncated ? "\n... [truncated]" : ""
-            return (true, "Title: \(title)\nURL: \(finalURL)\n\nVisible Text:\n\(text)\(suffix)")
+            return (true, "\(signInPrefix)Title: \(title)\nURL: \(finalURL)\n\nVisible Text:\n\(text)\(suffix)")
         } catch {
             let finalURL = webView.url?.absoluteString ?? fallbackURL
             let title = webView.title ?? ""
-            return (true, "Loaded \(finalURL) (Title: \(title)), but failed to extract body text: \(error.localizedDescription)")
+            needsUserSignIn = Self.isSignInHost(URL(string: finalURL))
+            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.\n" : ""
+            return (true, "\(signInPrefix)Loaded \(finalURL) (Title: \(title)), but failed to extract body text: \(error.localizedDescription)")
         }
     }
 
@@ -512,7 +541,12 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 title,
                 text: bodyText.slice(0, 3000),
                 truncated: bodyText.length > 3000,
-                elements
+                textLength: bodyText.length,
+                elements,
+                ...( (() => {
+                    \(Self.signInDetectionJS(textVar: "bodyText"))
+                    return { hasPasswordInput, hasSignInCues, hasAuthenticatedCues };
+                })() )
             });
         })()
         """
@@ -528,15 +562,31 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             let title = (obj["title"] as? String) ?? (webView.title ?? "")
             let text = (obj["text"] as? String) ?? ""
             let truncated = (obj["truncated"] as? Bool) ?? false
+            let textLength = (obj["textLength"] as? Int) ?? text.count
             let elements = (obj["elements"] as? [String]) ?? []
+            let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+            let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
+            let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
 
-            var lines: [String] = [
+            needsUserSignIn = evaluateNeedsUserSignIn(
+                urlString: url,
+                hasVisiblePasswordInput: hasPasswordInput,
+                hasSignInCues: hasSignInCues,
+                hasAuthenticatedCues: hasAuthenticatedCues,
+                visibleTextLength: textLength
+            )
+
+            var lines: [String] = []
+            if needsUserSignIn {
+                lines.append("[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.")
+            }
+            lines.append(contentsOf: [
                 "Title: \(title)",
                 "URL: \(url)",
                 "",
                 "Visible Text:",
                 text.isEmpty ? "(empty)" : (truncated ? "\(text)\n... [truncated]" : text)
-            ]
+            ])
 
             if (!elements.isEmpty) {
                 lines.append("")
@@ -1170,6 +1220,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     // MARK: - WKNavigationDelegate
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        needsUserSignIn = Self.isSignInHost(webView.url)
         syncPublishedState()
     }
 
@@ -1178,6 +1229,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         resolvePendingNavigation(with: .success(()))
         if !wasAwaitingNavigation {
             Task { @MainActor [weak self] in
+                await self?.refreshSignInStateFromDOM()
                 await self?.captureAutomaticSnapshot()
             }
         }
@@ -1246,6 +1298,101 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     // MARK: - Helpers
+
+    /// Returns `true` when `url` is a dedicated authentication / SSO host (e.g. `accounts.google.com`).
+    public static func isSignInHost(_ url: URL?) -> Bool {
+        guard let host = url?.host?.lowercased(), !host.isEmpty else { return false }
+        let knownSignInHosts = [
+            "accounts.google.com",
+            "accounts.youtube.com",
+            "login.microsoftonline.com",
+            "login.live.com",
+            "appleid.apple.com"
+        ]
+        if knownSignInHosts.contains(host) || host.hasSuffix(".accounts.google.com") {
+            return true
+        }
+        if host.hasSuffix(".auth0.com") || host.hasSuffix(".okta.com") {
+            return true
+        }
+        if host.hasSuffix("google.com"), let path = url?.path.lowercased() {
+            if path.contains("/v3/signin") || path.contains("/servicelogin") {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func signInDetectionJS(textVar: String) -> String {
+        """
+        const isVisibleSignInInput = (el) => {
+            if (!el || el.hasAttribute('hidden')) return false;
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+            const rect = el.getBoundingClientRect();
+            return rect.width > 0 || rect.height > 0;
+        };
+        const hasPasswordInput = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisibleSignInInput);
+        const lowerAuthText = ((document.title || '') + ' ' + \(textVar)).toLowerCase();
+        const hasSignInCues = /\\b(sign in|log in|signin|login|enter your password|continue with google|use your google account)\\b/.test(lowerAuthText);
+        const hasAuthenticatedCues = /\\b(sign out|log out|logout)\\b/.test(lowerAuthText);
+        """
+    }
+
+    private func evaluateNeedsUserSignIn(
+        urlString: String,
+        hasVisiblePasswordInput: Bool,
+        hasSignInCues: Bool,
+        hasAuthenticatedCues: Bool,
+        visibleTextLength: Int
+    ) -> Bool {
+        if Self.isSignInHost(URL(string: urlString)) {
+            return true
+        }
+        if hasVisiblePasswordInput && hasSignInCues && !hasAuthenticatedCues && visibleTextLength < 4000 {
+            return true
+        }
+        return false
+    }
+
+    private func refreshSignInStateFromDOM() async {
+        if Self.isSignInHost(webView.url) {
+            needsUserSignIn = true
+            return
+        }
+        let js = """
+        (() => {
+            const root = document.body || document.documentElement;
+            const bodyText = root ? ((root.innerText || root.textContent || '').trim()) : '';
+            \(Self.signInDetectionJS(textVar: "bodyText"))
+            return JSON.stringify({
+                url: location.href || '',
+                textLength: bodyText.length,
+                hasPasswordInput,
+                hasSignInCues,
+                hasAuthenticatedCues
+            });
+        })()
+        """
+        guard let raw = try? await webView.evaluateJavaScript(js) as? String,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            needsUserSignIn = Self.isSignInHost(webView.url)
+            return
+        }
+        let urlString = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? "")
+        let textLength = (obj["textLength"] as? Int) ?? 0
+        let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+        let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
+        let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
+        needsUserSignIn = evaluateNeedsUserSignIn(
+            urlString: urlString,
+            hasVisiblePasswordInput: hasPasswordInput,
+            hasSignInCues: hasSignInCues,
+            hasAuthenticatedCues: hasAuthenticatedCues,
+            visibleTextLength: textLength
+        )
+    }
 
     private func jsStringLiteral(_ value: String) -> String {
         if let data = try? JSONEncoder().encode(value),
