@@ -448,6 +448,110 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "ext_list_tabs",
+            description: "List open tabs in the user's logged-in browser via Morph Browser Extension (zero API keys, no focus stealing).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "ext_open_tab",
+            description: "Open a URL in a background tab (active: false) in the user's logged-in browser via Morph Browser Extension.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object(["type": .string("string"), "description": .string("Full URL to open in a background tab.")])
+                ]),
+                "required": .array([.string("url")])
+            ])
+        ),
+        ToolSpec(
+            name: "ext_read_tab",
+            description: "Read URL, title, visible text, and interactive elements from a tab in the user's logged-in browser via Morph Browser Extension.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tab_id": .object(["type": .string("integer"), "description": .string("Optional tab ID from ext_list_tabs or ext_open_tab (defaults to active tab).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "ext_click",
+            description: "Click an element by CSS selector or visible text inside a tab via Morph Browser Extension.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tab_id": .object(["type": .string("integer"), "description": .string("Target tab ID.")]),
+                    "target": .object(["type": .string("string"), "description": .string("CSS selector or visible text of the element to click.")])
+                ]),
+                "required": .array([.string("tab_id"), .string("target")])
+            ])
+        ),
+        ToolSpec(
+            name: "ext_type",
+            description: "Type text into an input element inside a tab via Morph Browser Extension.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tab_id": .object(["type": .string("integer"), "description": .string("Target tab ID.")]),
+                    "selector": .object(["type": .string("string"), "description": .string("CSS selector of the input or editable element.")]),
+                    "text": .object(["type": .string("string"), "description": .string("Text to type.")]),
+                    "submit": .object(["type": .string("boolean"), "description": .string("Whether to submit/press Enter after typing (default: false).")])
+                ]),
+                "required": .array([.string("tab_id"), .string("selector"), .string("text")])
+            ])
+        ),
+        ToolSpec(
+            name: "ext_close_tab",
+            description: "Close a browser tab by ID via Morph Browser Extension.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "tab_id": .object(["type": .string("integer"), "description": .string("Tab ID to close.")])
+                ]),
+                "required": .array([.string("tab_id")])
+            ])
+        ),
+        ToolSpec(
+            name: "notes_search",
+            description: "Search Apple Notes on this Mac by keyword without stealing focus (zero API keys).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Keyword or phrase to search in Apple Notes.")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of matching notes to return (default: 10).")])
+                ]),
+                "required": .array([.string("query")])
+            ])
+        ),
+        ToolSpec(
+            name: "notes_create",
+            description: "Create a new Apple Note on this Mac without stealing focus (zero API keys).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "title": .object(["type": .string("string"), "description": .string("Title of the note.")]),
+                    "body": .object(["type": .string("string"), "description": .string("Body text of the note.")])
+                ]),
+                "required": .array([.string("title"), .string("body")])
+            ])
+        ),
+        ToolSpec(
+            name: "contacts_search",
+            description: "Search Apple Contacts on this Mac for people, emails, or phone numbers (zero API keys).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Name, email, or phone fragment to search in Contacts.")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of contacts to return (default: 10).")])
+                ]),
+                "required": .array([.string("query")])
+            ])
+        ),
+        ToolSpec(
             name: "brain_remember",
             description: "Save a persistent fact, user preference, project note, or insight into Morph's local Second Brain (~/.morph/brain/) so it is remembered across future tasks.",
             parameters: .object([
@@ -984,6 +1088,95 @@ public enum AgentToolRegistry {
                 return AgentToolResult(success: false, output: "Google Drive search failed: \(error.localizedDescription)")
             }
 
+        case "ext_list_tabs":
+            do {
+                let output = try await MorphExtensionBridge.shared.listTabs()
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Browser extension error: \(error.localizedDescription)")
+            }
+
+        case "ext_open_tab":
+            guard let url = stringArg(arguments, keys: ["url"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'url' for ext_open_tab.")
+            }
+            do {
+                let output = try await MorphExtensionBridge.shared.openBackgroundTab(url: url)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Browser extension error: \(error.localizedDescription)")
+            }
+
+        case "ext_read_tab":
+            let tabId = intArg(arguments, keys: ["tab_id", "tabId"])
+            do {
+                let output = try await MorphExtensionBridge.shared.readTab(tabId: tabId)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Browser extension error: \(error.localizedDescription)")
+            }
+
+        case "ext_click":
+            guard let tabId = intArg(arguments, keys: ["tab_id", "tabId"]),
+                  let target = stringArg(arguments, keys: ["target", "selector"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('tab_id', 'target') for ext_click.")
+            }
+            do {
+                let output = try await MorphExtensionBridge.shared.clickInTab(tabId: tabId, target: target)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Browser extension error: \(error.localizedDescription)")
+            }
+
+        case "ext_type":
+            guard let tabId = intArg(arguments, keys: ["tab_id", "tabId"]),
+                  let selector = stringArg(arguments, keys: ["selector", "target"]),
+                  let text = stringArg(arguments, keys: ["text"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('tab_id', 'selector', 'text') for ext_type.")
+            }
+            let submit = boolArg(arguments, keys: ["submit"]) ?? false
+            do {
+                let output = try await MorphExtensionBridge.shared.typeInTab(tabId: tabId, selector: selector, text: text, submit: submit)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Browser extension error: \(error.localizedDescription)")
+            }
+
+        case "ext_close_tab":
+            guard let tabId = intArg(arguments, keys: ["tab_id", "tabId"]) else {
+                return AgentToolResult(success: false, output: "Missing required integer parameter 'tab_id' for ext_close_tab.")
+            }
+            do {
+                let output = try await MorphExtensionBridge.shared.closeTab(tabId: tabId)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Browser extension error: \(error.localizedDescription)")
+            }
+
+        case "notes_search":
+            guard let query = stringArg(arguments, keys: ["query", "q"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'query' for notes_search.")
+            }
+            let limit = intArg(arguments, keys: ["limit"]) ?? 10
+            let result = await NativeLocalDataBridge.shared.searchNotes(query: query, limit: limit)
+            return AgentToolResult(success: result.ok, output: result.output)
+
+        case "notes_create":
+            guard let title = stringArg(arguments, keys: ["title"]),
+                  let body = stringArg(arguments, keys: ["body", "content"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('title', 'body') for notes_create.")
+            }
+            let result = await NativeLocalDataBridge.shared.createNote(title: title, body: body)
+            return AgentToolResult(success: result.ok, output: result.output)
+
+        case "contacts_search":
+            guard let query = stringArg(arguments, keys: ["query", "q"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'query' for contacts_search.")
+            }
+            let limit = intArg(arguments, keys: ["limit"]) ?? 10
+            let result = await NativeLocalDataBridge.shared.searchContacts(query: query, limit: limit)
+            return AgentToolResult(success: result.ok, output: result.output)
+
         case "brain_remember":
             guard let topic = stringArg(arguments, keys: ["topic", "key"]),
                   let content = stringArg(arguments, keys: ["content", "value", "note"]) else {
@@ -1068,6 +1261,10 @@ public enum AgentToolRegistry {
 
     private static func requiredConnector(for toolName: String) -> ConnectorID? {
         switch toolName {
+        case "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab":
+            return .browserExtension
+        case "notes_search", "notes_create", "contacts_search":
+            return .localMacData
         case "browser_history", "browser_bookmarks":
             return .browserData
         case "read_screen_vision":

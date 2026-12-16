@@ -29,6 +29,9 @@ public final class MorphController: NSObject {
         setupPanel()
         setupObservers()
         setupClickOutsideMonitor()
+        if !MorphEnvironment.isTestingEnvironment {
+            MorphExtensionBridge.shared.start()
+        }
     }
 
     public var isAgentPopupOpen: Bool {
@@ -250,6 +253,7 @@ public final class MorphController: NSObject {
             clickOutsideMonitor = nil
         }
         cancellables.removeAll()
+        MorphExtensionBridge.shared.stop()
         settingsWindow?.close()
         settingsWindow = nil
         panel?.dismissToBackground()

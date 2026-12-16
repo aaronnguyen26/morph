@@ -191,6 +191,15 @@ final class AgentAutomationTests: XCTestCase {
             "gmail_search",
             "gmail_read",
             "drive_search",
+            "ext_list_tabs",
+            "ext_open_tab",
+            "ext_read_tab",
+            "ext_click",
+            "ext_type",
+            "ext_close_tab",
+            "notes_search",
+            "notes_create",
+            "contacts_search",
             "read_browser_page",
             "brain_remember",
             "brain_recall",
@@ -337,6 +346,15 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_search", arguments: ["query": .string("invoice")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_read", arguments: ["id": .string("msg-1")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "drive_search", arguments: ["query": .string("roadmap")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_list_tabs", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_open_tab", arguments: ["url": .string("https://mail.google.com")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_read_tab", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_click", arguments: ["tab_id": .int(1), "target": .string("button")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_type", arguments: ["tab_id": .int(1), "selector": .string("input"), "text": .string("hi")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_close_tab", arguments: ["tab_id": .int(1)]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "notes_search", arguments: ["query": .string("meeting")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "notes_create", arguments: ["title": .string("Todo"), "body": .string("Buy milk")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "contacts_search", arguments: ["query": .string("Alice")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "compose_email",
@@ -1717,19 +1735,38 @@ final class AgentAutomationTests: XCTestCase {
             XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
         }
 
-        // Verify browserData and screenVision tools also respect ConnectorsStore toggles
+        // Verify browserData, screenVision, browserExtension, and localMacData tools also respect ConnectorsStore toggles
         await ConnectorsStore.shared.setEnabled(.browserData, enabled: false)
         await ConnectorsStore.shared.setEnabled(.screenVision, enabled: false)
+        await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: false)
+        await ConnectorsStore.shared.setEnabled(.localMacData, enabled: false)
 
-        for toolName in ["browser_history", "browser_bookmarks", "read_screen_vision"] {
-            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: [:] as [String: JSONValue])
+        let zeroKeyGatedTools: [(String, [String: JSONValue])] = [
+            ("browser_history", [:]),
+            ("browser_bookmarks", [:]),
+            ("read_screen_vision", [:]),
+            ("ext_list_tabs", [:]),
+            ("ext_open_tab", ["url": .string("https://example.com")]),
+            ("ext_read_tab", [:]),
+            ("ext_click", ["tab_id": .int(1), "target": .string("button")]),
+            ("ext_type", ["tab_id": .int(1), "selector": .string("input"), "text": .string("hi")]),
+            ("ext_close_tab", ["tab_id": .int(1)]),
+            ("notes_search", ["query": .string("meeting")]),
+            ("notes_create", ["title": .string("Test"), "body": .string("Body")]),
+            ("contacts_search", ["query": .string("Alice")])
+        ]
+
+        for (toolName, args) in zeroKeyGatedTools {
+            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args)
             XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
             XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
         }
 
-        // Restore default enabled states for browserData and screenVision
+        // Restore default enabled states for zero-key connectors
         await ConnectorsStore.shared.setEnabled(.browserData, enabled: true)
         await ConnectorsStore.shared.setEnabled(.screenVision, enabled: true)
+        await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: true)
+        await ConnectorsStore.shared.setEnabled(.localMacData, enabled: true)
     }
 }
 

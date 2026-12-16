@@ -4,51 +4,59 @@ import EventKit
 import Foundation
 
 public enum ConnectorID: String, CaseIterable, Codable, Identifiable, Sendable {
+    case browserExtension
     case calendar
     case reminders
+    case browserData
+    case localMacData
+    case screenVision
     case gmail
     case googleDrive
-    case browserData
-    case screenVision
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
+        case .browserExtension: return "Browser Bridge (Zero-Key)"
         case .calendar: return "Calendar"
         case .reminders: return "Reminders"
+        case .browserData: return "Browser History & Bookmarks"
+        case .localMacData: return "Mac Notes & Contacts"
+        case .screenVision: return "Screen Reading"
         case .gmail: return "Gmail"
         case .googleDrive: return "Google Drive"
-        case .browserData: return "Browser History & Bookmarks"
-        case .screenVision: return "Screen Reading"
         }
     }
 
     public var subtitle: String {
         switch self {
+        case .browserExtension: return "Logged-in background tabs via browser extension"
         case .calendar: return "Apple Calendar & Google Calendar"
         case .reminders: return "Apple Reminders"
+        case .browserData: return "Local Browser Data Bridge"
+        case .localMacData: return "Apple Notes & Contacts (no API key)"
+        case .screenVision: return "ScreenCaptureKit + Vision OCR"
         case .gmail: return "Google OAuth API"
         case .googleDrive: return "Google OAuth API"
-        case .browserData: return "Local Browser Data Bridge"
-        case .screenVision: return "ScreenCaptureKit + Vision OCR"
         }
     }
 
     public var systemImage: String {
         switch self {
+        case .browserExtension: return "puzzlepiece.extension"
         case .calendar: return "calendar"
         case .reminders: return "checklist"
+        case .browserData: return "clock.arrow.circlepath"
+        case .localMacData: return "note.text"
+        case .screenVision: return "eye"
         case .gmail: return "envelope"
         case .googleDrive: return "externaldrive.badge.icloud"
-        case .browserData: return "clock.arrow.circlepath"
-        case .screenVision: return "eye"
         }
     }
 
     public var defaultEnabled: Bool {
         switch self {
-        case .browserData, .screenVision:
+        case .browserExtension, .browserData, .localMacData, .screenVision:
             return true
         case .calendar, .reminders, .gmail, .googleDrive:
             return false
@@ -63,7 +71,7 @@ public enum ConnectorID: String, CaseIterable, Codable, Identifiable, Sendable {
             return ["https://www.googleapis.com/auth/drive.readonly"]
         case .calendar:
             return ["https://www.googleapis.com/auth/calendar.events"]
-        case .reminders, .browserData, .screenVision:
+        case .browserExtension, .reminders, .browserData, .localMacData, .screenVision:
             return []
         }
     }
@@ -112,6 +120,7 @@ public final class ConnectorsStore: ObservableObject {
 
     private let storageURL: URL
     private let oauthConnector: GoogleOAuthConnector
+    private var cancellables = Set<AnyCancellable>()
 
     public init(
         storageURL: URL? = nil,
@@ -151,6 +160,13 @@ public final class ConnectorsStore: ObservableObject {
         self.googleAccountEmail = loadedEmail
         self.statuses = [:]
         refreshStatuses()
+
+        MorphExtensionBridge.shared.$isConnected
+            .dropFirst()
+            .sink { [weak self] _ in
+                self?.refreshStatuses()
+            }
+            .store(in: &cancellables)
     }
 
     public func isEnabled(_ id: ConnectorID) -> Bool {
@@ -177,6 +193,11 @@ public final class ConnectorsStore: ObservableObject {
         statuses[id] = .connecting
 
         switch id {
+        case .browserExtension:
+            if !MorphExtensionBridge.shared.isRunning && !MorphEnvironment.isTestingEnvironment {
+                MorphExtensionBridge.shared.start()
+            }
+            statuses[.browserExtension] = evaluatePassiveStatus(for: .browserExtension)
         case .calendar:
             await connectCalendar()
         case .reminders:
@@ -185,6 +206,8 @@ public final class ConnectorsStore: ObservableObject {
             await connectGoogleConnector(id)
         case .browserData:
             statuses[.browserData] = .connected(detail: "Local Browser Data")
+        case .localMacData:
+            statuses[.localMacData] = .connected(detail: "Apple Notes & Contacts")
         case .screenVision:
             if CGPreflightScreenCaptureAccess() {
                 statuses[.screenVision] = .connected(detail: "Screen Reading")
@@ -233,6 +256,13 @@ public final class ConnectorsStore: ObservableObject {
 
     private func evaluatePassiveStatus(for id: ConnectorID) -> ConnectorStatus {
         switch id {
+        case .browserExtension:
+            if MorphExtensionBridge.shared.isConnected {
+                let browser = MorphExtensionBridge.shared.connectedBrowser ?? "Extension Connected"
+                return .connected(detail: browser)
+            }
+            return .needsSetup("Load Extension")
+
         case .calendar:
             let auth = EKEventStore.authorizationStatus(for: .event)
             if auth == .fullAccess {
@@ -264,6 +294,9 @@ public final class ConnectorsStore: ObservableObject {
 
         case .browserData:
             return .connected(detail: "Local Browser Data")
+
+        case .localMacData:
+            return .connected(detail: "Apple Notes & Contacts")
 
         case .screenVision:
             return CGPreflightScreenCaptureAccess()

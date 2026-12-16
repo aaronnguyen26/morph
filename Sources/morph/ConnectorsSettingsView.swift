@@ -5,12 +5,29 @@ import AppKit
 public struct ConnectorsSettingsView: View {
     @ObservedObject private var store = ConnectorsStore.shared
     @ObservedObject private var theme = MorphTheme.shared
+    @ObservedObject private var extBridge = MorphExtensionBridge.shared
 
+    @State private var isOAuthAdvancedExpanded: Bool = false
     @State private var isOAuthSetupExpanded: Bool = false
+    @State private var copiedExtensionPath: Bool = false
     @State private var clientIdInput: String = ""
     @State private var clientSecretInput: String = ""
     @State private var oauthFeedback: String?
     @State private var oauthFeedbackIsError: Bool = false
+
+    private static let zeroKeyConnectors: [ConnectorID] = [
+        .browserExtension,
+        .calendar,
+        .reminders,
+        .browserData,
+        .localMacData,
+        .screenVision
+    ]
+
+    private static let oauthConnectors: [ConnectorID] = [
+        .gmail,
+        .googleDrive
+    ]
 
     public init() {}
 
@@ -27,7 +44,7 @@ public struct ConnectorsSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     connectorsSection
-                    oauthSetupSection
+                    googleOAuthAdvancedSection
                 }
                 .padding(20)
             }
@@ -103,8 +120,13 @@ public struct ConnectorsSettingsView: View {
     // MARK: - Connectors List
 
     private var connectorsSection: some View {
-        VStack(spacing: 8) {
-            ForEach(ConnectorID.allCases) { connector in
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Zero-Key Integrations")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(theme.textSecondary)
+                .padding(.horizontal, 2)
+
+            ForEach(Self.zeroKeyConnectors) { connector in
                 connectorRow(for: connector)
             }
         }
@@ -145,7 +167,25 @@ public struct ConnectorsSettingsView: View {
                     .controlSize(.small)
             }
 
-            if let detailMessage = actionDetailMessage(for: status) {
+            if connector == .browserExtension {
+                HStack(spacing: 8) {
+                    Text(extBridge.isConnected
+                         ? "Live in \(extBridge.connectedBrowser ?? "browser") — background tabs ready."
+                         : "Load unpacked extension folder in Chrome/Polar Extensions (Developer mode).")
+                        .font(.system(size: 11))
+                        .foregroundColor(extBridge.isConnected ? theme.textSecondary : .orange)
+                        .lineLimit(2)
+
+                    Spacer()
+
+                    Button(copiedExtensionPath ? "Copied!" : "Copy Extension Folder") {
+                        copyExtensionFolderPath()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.leading, 42)
+            } else if let detailMessage = actionDetailMessage(for: status) {
                 HStack(spacing: 8) {
                     Text(detailMessage)
                         .font(.system(size: 11))
@@ -206,8 +246,9 @@ public struct ConnectorsSettingsView: View {
             .background(Capsule(style: .continuous).fill(theme.badgeBackground))
         case .connected:
             badgePill(text: "Connected", dotColor: .green, textColor: theme.badgeText)
-        case .needsSetup:
-            badgePill(text: "Permission Needed", dotColor: .orange, textColor: .orange)
+        case .needsSetup(let reason):
+            let badgeText = connector == .browserExtension && !reason.isEmpty ? reason : "Permission Needed"
+            badgePill(text: badgeText, dotColor: .orange, textColor: .orange)
         case .error:
             badgePill(text: "Error", dotColor: .red, textColor: .red)
         }
@@ -275,7 +316,55 @@ public struct ConnectorsSettingsView: View {
         }
     }
 
-    // MARK: - Google OAuth Client Setup
+    // MARK: - Google OAuth (Optional API Key)
+
+    private var googleOAuthAdvancedSection: some View {
+        DisclosureGroup(isExpanded: $isOAuthAdvancedExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(Self.oauthConnectors) { connector in
+                    connectorRow(for: connector)
+                }
+
+                oauthSetupSection
+            }
+            .padding(.top, 10)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                Text("Google OAuth (Optional API Key)")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                Spacer()
+                Text(store.googleAccountEmail ?? (GoogleOAuthConnector.shared.hasClientCredentials() ? "Configured" : "Optional"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(store.googleAccountEmail != nil ? .green : theme.textTertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(theme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private func copyExtensionFolderPath() {
+        let path = extBridge.extensionBundlePath
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(path, forType: .string)
+        copiedExtensionPath = true
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_800_000_000)
+            copiedExtensionPath = false
+        }
+    }
 
     private var oauthSetupSection: some View {
         DisclosureGroup(isExpanded: $isOAuthSetupExpanded) {

@@ -883,7 +883,34 @@ private enum ToolPresentation {
             return Metadata(label: "Read Email", icon: "envelope.open")
         case "drive_search":
             return Metadata(label: "Search Drive", icon: "externaldrive")
+        case "ext_list_tabs":
+            return Metadata(label: "List Browser Tabs", icon: "puzzlepiece.extension")
+        case "ext_open_tab":
+            return Metadata(label: "Open Background Tab", icon: "plus.square.on.square")
+        case "ext_read_tab":
+            return Metadata(label: "Read Extension Tab", icon: "doc.text.magnifyingglass")
+        case "ext_click":
+            return Metadata(label: "Extension Click", icon: "cursorarrow.click")
+        case "ext_type":
+            return Metadata(label: "Extension Type", icon: "keyboard")
+        case "ext_close_tab":
+            return Metadata(label: "Close Browser Tab", icon: "xmark.square")
+        case "notes_search":
+            return Metadata(label: "Search Notes", icon: "note.text")
+        case "notes_create":
+            return Metadata(label: "Create Note", icon: "square.and.pencil")
+        case "contacts_search":
+            return Metadata(label: "Search Contacts", icon: "person.crop.circle")
         default:
+            if toolName.hasPrefix("ext_") {
+                return Metadata(label: "Browser Bridge", icon: "puzzlepiece.extension")
+            }
+            if toolName.hasPrefix("notes_") {
+                return Metadata(label: "Apple Notes", icon: "note.text")
+            }
+            if toolName.hasPrefix("contacts_") {
+                return Metadata(label: "Apple Contacts", icon: "person.crop.circle")
+            }
             if toolName.hasPrefix("calendar_") {
                 return Metadata(label: "Calendar", icon: "calendar")
             }
