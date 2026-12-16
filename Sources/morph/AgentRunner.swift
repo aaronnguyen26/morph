@@ -740,7 +740,7 @@ public final class AgentRunner: ObservableObject {
 
     public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
         switch toolName {
-        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "browser_snapshot", "find_files":
+        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "browser_snapshot", "browser_history", "browser_bookmarks", "find_files":
             return true
         case "run_shell":
             guard let command = arguments["command"]?.stringValue else { return false }
@@ -1044,7 +1044,8 @@ public final class AgentRunner: ObservableObject {
         NEVER switch the user's windows, open tabs in the user's main browser, or hijack the user's raw mouse cursor, keyboard, or visible desktop.
 
         Tool routing:
-        - ALL web, Gmail, Drive, and account tasks (including personal/logged-in requests like "my Gmail", "my email", "my Drive", "my account", or general web research): run exclusively inside Morph's own `MorphSandboxBrowser` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`).
+        - User browser context (strictly read-only, never steals focus or opens windows): use `browser_history` and `browser_bookmarks` to inspect the user's visited sites, URLs, and bookmarks, and `read_browser_page` only when reading an already-open tab in the user's browser.
+        - ALL active web, Gmail, Drive, and account navigation/interaction (including personal/logged-in requests like "my Gmail", "my email", "my Drive", "my account", or general web research): run exclusively inside Morph's own `MorphSandboxBrowser` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`).
         - Sign-in required: if `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, ask the user to click **Sign In** on Morph's Local Browser preview once so Morph's persistent mini-computer keeps the session.
         - Files, scripts & local compute: use `run_shell` (defaults to `~/.morph/sandbox`), `find_files`, and Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`).
         - Subtasks: use `delegate_subtask` for independent multi-step subtasks.

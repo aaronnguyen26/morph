@@ -1,6 +1,7 @@
 import XCTest
 import AppKit
 import CoreGraphics
+import SQLite3
 @testable import morph
 
 @MainActor
@@ -181,6 +182,9 @@ final class AgentAutomationTests: XCTestCase {
             "browser_press_key",
             "browser_wait",
             "browser_snapshot",
+            "browser_history",
+            "browser_bookmarks",
+            "read_browser_page",
             "brain_remember",
             "brain_recall",
             "brain_list",
@@ -205,7 +209,7 @@ final class AgentAutomationTests: XCTestCase {
         // Executing any foreground desktop-hijacking or main-browser tool without explicit allowUserDesktop must fail cleanly
         for blockedTool in [
             "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements",
-            "open_url", "read_browser_page", "main_browser_click", "main_browser_type"
+            "open_url", "main_browser_click", "main_browser_type"
         ] {
             let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue])
             XCTAssertFalse(res.success, "\(blockedTool) must be blocked by default")
@@ -279,8 +283,10 @@ final class AgentAutomationTests: XCTestCase {
 
         XCTAssertTrue(Set(capturedToolNames).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
         XCTAssertTrue(capturedToolNames.contains("browser_open"))
+        XCTAssertTrue(capturedToolNames.contains("browser_history"))
+        XCTAssertTrue(capturedToolNames.contains("browser_bookmarks"))
+        XCTAssertTrue(capturedToolNames.contains("read_browser_page"))
         XCTAssertFalse(capturedToolNames.contains("open_url"))
-        XCTAssertFalse(capturedToolNames.contains("read_browser_page"))
         XCTAssertFalse(capturedToolNames.contains("main_browser_click"))
         XCTAssertFalse(capturedToolNames.contains("main_browser_type"))
         XCTAssertEqual(executedTools, ["browser_open"])
@@ -308,7 +314,6 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "mouse_click", arguments: ["x": .double(100), "y": .double(100)]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_app", arguments: ["name": .string("Safari")]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_click", arguments: ["target": .string("Inbox")]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_type", arguments: ["selector": .string("input"), "text": .string("hi")]))
 
@@ -316,6 +321,9 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_open", arguments: ["url": .string("https://example.com")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_read", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_history", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_bookmarks", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "compose_email",
             arguments: ["to": .string("a@example.com"), "subject": .string("Draft"), "body": .string("Hello"), "send": .bool(false)]
@@ -1398,11 +1406,13 @@ final class AgentAutomationTests: XCTestCase {
     func testToolRegistryDescriptionsDistinguishMainBrowserFromSandboxBrowser() {
         let defaultTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
         XCTAssertNil(defaultTools["open_url"])
-        XCTAssertNil(defaultTools["read_browser_page"])
+        XCTAssertTrue(defaultTools["read_browser_page"]?.contains("Strictly read-only") == true)
         XCTAssertNil(defaultTools["main_browser_click"])
         XCTAssertNil(defaultTools["main_browser_type"])
         XCTAssertTrue(defaultTools["browser_open"]?.contains("MorphSandboxBrowser") == true)
         XCTAssertTrue(defaultTools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+        XCTAssertTrue(defaultTools["browser_history"]?.contains("browser history") == true)
+        XCTAssertTrue(defaultTools["browser_bookmarks"]?.contains("browser bookmarks") == true)
 
         let allTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0.function.description) })
         XCTAssertTrue(allTools["open_url"]?.contains("default main browser") == true)
@@ -1564,6 +1574,111 @@ final class AgentAutomationTests: XCTestCase {
         let testNodePaths = MorphMiniComputer.provisionNode()
         XCTAssertTrue(shellResult.output.contains(testNodePaths.workspaceURL.path), shellResult.output)
         XCTAssertTrue(shellResult.output.contains("\(testNodePaths.homeURL.path)|\(testNodePaths.tmpURL.path)"), shellResult.output)
+    }
+
+    func testMorphBrowserDataBridgeReadsHistoryAndBookmarksSafely() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("morph-browser-bridge-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let polarRoot = tempRoot.appendingPathComponent("com.polar.browser.host", isDirectory: true)
+        let defaultDir = polarRoot.appendingPathComponent("Default", isDirectory: true)
+        let workDir = polarRoot.appendingPathComponent("Profile 4", isDirectory: true)
+        try fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+
+        let localState: [String: Any] = [
+            "profile": [
+                "last_active_profiles": ["Default", "Profile 4"],
+                "info_cache": [
+                    "Default": ["name": "Personal"],
+                    "Profile 4": ["name": "Work"]
+                ]
+            ]
+        ]
+        let localStateData = try JSONSerialization.data(withJSONObject: localState)
+        try localStateData.write(to: polarRoot.appendingPathComponent("Local State"))
+
+        // Create SQLite History DB in Default profile
+        let historyURL = defaultDir.appendingPathComponent("History")
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(historyURL.path, &db), SQLITE_OK)
+        defer { if let db { sqlite3_close(db) } }
+
+        let createSQL = "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);"
+        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
+        let insertSQL = """
+        INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES
+        ('https://mail.google.com/mail/u/0/#inbox', 'Inbox - Gmail', 12, 13380000000000000),
+        ('https://github.com/aaron/morph', 'Morph Repo', 5, 13379000000000000);
+        """
+        XCTAssertEqual(sqlite3_exec(db, insertSQL, nil, nil, nil), SQLITE_OK)
+
+        // Create Bookmarks JSON in Default and AccountBookmarks in Profile 4
+        let defaultBookmarks: [String: Any] = [
+            "roots": [
+                "bookmark_bar": [
+                    "type": "folder",
+                    "name": "Bookmarks Bar",
+                    "children": [
+                        ["type": "url", "name": "Gmail", "url": "https://mail.google.com"],
+                        [
+                            "type": "folder",
+                            "name": "Dev",
+                            "children": [
+                                ["type": "url", "name": "Swift Docs", "url": "https://swift.org/documentation"]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: defaultBookmarks)
+            .write(to: defaultDir.appendingPathComponent("Bookmarks"))
+
+        let workBookmarks: [String: Any] = [
+            "roots": [
+                "bookmark_bar": [
+                    "type": "folder",
+                    "name": "Bookmarks Bar",
+                    "children": [
+                        ["type": "url", "name": "Linear", "url": "https://linear.app"]
+                    ]
+                ]
+            ]
+        ]
+        try JSONSerialization.data(withJSONObject: workBookmarks)
+            .write(to: workDir.appendingPathComponent("AccountBookmarks"))
+
+        let roots = [MorphBrowserDataBridge.BrowserDataRoot(browserName: "Polar", directoryURL: polarRoot)]
+        let profiles = MorphBrowserDataBridge.discoverProfiles(roots: roots)
+        XCTAssertEqual(profiles.map(\.displayName), ["Personal", "Work"])
+
+        let allHistory = MorphBrowserDataBridge.readHistory(roots: roots)
+        XCTAssertEqual(allHistory.count, 2)
+        XCTAssertEqual(allHistory.first?.url, "https://mail.google.com/mail/u/0/#inbox")
+        XCTAssertEqual(allHistory.first?.profileName, "Personal")
+        XCTAssertNotNil(allHistory.first?.lastVisitDate)
+
+        let gmailHistory = MorphBrowserDataBridge.readHistory(query: "gmail", roots: roots)
+        XCTAssertEqual(gmailHistory.count, 1)
+        XCTAssertEqual(gmailHistory.first?.title, "Inbox - Gmail")
+
+        let allBookmarks = MorphBrowserDataBridge.readBookmarks(roots: roots)
+        XCTAssertEqual(allBookmarks.count, 3)
+
+        let devBookmarks = MorphBrowserDataBridge.readBookmarks(query: "swift", profile: "Personal", roots: roots)
+        XCTAssertEqual(devBookmarks.count, 1)
+        XCTAssertEqual(devBookmarks.first?.folderPath, "Bookmarks Bar/Dev")
+
+        let historyToolOut = MorphBrowserDataBridge.formatHistoryToolResult(query: "morph", roots: roots)
+        XCTAssertTrue(historyToolOut.success)
+        XCTAssertTrue(historyToolOut.output.contains("https://github.com/aaron/morph"))
+
+        let bookmarksToolOut = MorphBrowserDataBridge.formatBookmarksToolResult(profile: "Work", roots: roots)
+        XCTAssertTrue(bookmarksToolOut.success)
+        XCTAssertTrue(bookmarksToolOut.output.contains("https://linear.app"))
     }
 }
 

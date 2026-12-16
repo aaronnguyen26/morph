@@ -190,7 +190,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_browser_page",
-            description: "Read the active tab's URL, title, and visible page text from the user's main logged-in browser (frontmost browser if active, or configured default browser: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Polar, Firefox, Zen, etc.), falling back to Accessibility/screen reading when AppleScript JS is unsupported. For Morph's own isolated background browser, use browser_read instead.",
+            description: "Strictly read-only: read the already-open active tab's URL, title, and visible page text from the user's main logged-in browser (Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Polar, Firefox, Zen, etc.) without ever stealing focus, switching windows, or opening tabs. For Morph's own isolated background browser, use browser_read instead.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -336,6 +336,34 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "browser_history",
+            description: "Read the user's local browser history (visited URLs, page titles, visit counts, and timestamps) from readable local browser profiles (e.g. Polar, Chrome, Arc, Brave, Edge) without touching or switching any windows.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Optional case-insensitive filter matching URL or page title.")]),
+                    "browser": .object(["type": .string("string"), "description": .string("Optional browser name filter (e.g. 'Polar', 'Google Chrome', 'Arc').")]),
+                    "profile": .object(["type": .string("string"), "description": .string("Optional profile name or directory filter (e.g. 'Personal', 'Work', 'Default').")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of entries to return (default: 25, max: 100).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "browser_bookmarks",
+            description: "Read the user's local browser bookmarks (titles, URLs, folders, and profiles) from readable local browser profiles (e.g. Polar, Chrome, Arc, Brave, Edge) without touching or switching any windows.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Optional case-insensitive filter matching bookmark title, URL, or folder.")]),
+                    "browser": .object(["type": .string("string"), "description": .string("Optional browser name filter (e.g. 'Polar', 'Google Chrome', 'Arc').")]),
+                    "profile": .object(["type": .string("string"), "description": .string("Optional profile name or directory filter (e.g. 'Personal', 'Work', 'Default').")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of bookmarks to return (default: 50, max: 200).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
             name: "brain_remember",
             description: "Save a persistent fact, user preference, project note, or insight into Morph's local Second Brain (~/.morph/brain/) so it is remembered across future tasks.",
             parameters: .object([
@@ -435,7 +463,6 @@ public enum AgentToolRegistry {
         "open_app",
         "inspect_ui_elements",
         "open_url",
-        "read_browser_page",
         "main_browser_click",
         "main_browser_type"
     ]
@@ -753,6 +780,30 @@ public enum AgentToolRegistry {
             let path = stringArg(arguments, keys: ["path"])
             let (ok, _, summary) = await MorphSandboxBrowser.shared.captureSnapshot(toPath: path)
             return AgentToolResult(success: ok, output: summary)
+
+        case "browser_history":
+            let query = stringArg(arguments, keys: ["query", "q"])
+            let browser = stringArg(arguments, keys: ["browser"])
+            let profile = stringArg(arguments, keys: ["profile"])
+            let limit = intArg(arguments, keys: ["limit"]) ?? 25
+            return MorphBrowserDataBridge.formatHistoryToolResult(
+                query: query,
+                browser: browser,
+                profile: profile,
+                limit: limit
+            )
+
+        case "browser_bookmarks":
+            let query = stringArg(arguments, keys: ["query", "q"])
+            let browser = stringArg(arguments, keys: ["browser"])
+            let profile = stringArg(arguments, keys: ["profile"])
+            let limit = intArg(arguments, keys: ["limit"]) ?? 50
+            return MorphBrowserDataBridge.formatBookmarksToolResult(
+                query: query,
+                browser: browser,
+                profile: profile,
+                limit: limit
+            )
 
         case "brain_remember":
             guard let topic = stringArg(arguments, keys: ["topic", "key"]),
