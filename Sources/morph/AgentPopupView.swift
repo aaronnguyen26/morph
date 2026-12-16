@@ -326,7 +326,7 @@ public struct AgentPopupView: View {
     }
 
     private var shouldShowMiniBrowserBar: Bool {
-        if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy {
+        if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy || sandboxBrowser.isInteractiveWindowPresented {
             return true
         }
         if hasActiveBrowserStep, let url = sandboxBrowser.currentURL, !url.isEmpty, url != "about:blank" {
@@ -383,6 +383,34 @@ public struct AgentPopupView: View {
                     ProgressView()
                         .controlSize(.mini)
                 }
+
+                Button {
+                    if sandboxBrowser.isInteractiveWindowPresented {
+                        sandboxBrowser.dismissInteractiveWindow()
+                    } else {
+                        sandboxBrowser.presentInteractiveWindow()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: sandboxBrowser.isInteractiveWindowPresented ? "xmark.circle" : "person.crop.circle.badge.checkmark")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(sandboxBrowser.isInteractiveWindowPresented ? "Close Window" : "Sign In")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundColor(sandboxBrowser.isInteractiveWindowPresented ? primaryText : secondaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(sandboxBrowser.isInteractiveWindowPresented ? Color.white.opacity(0.14) : subtleHoverFill)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(borderHairline, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Open Morph's local browser window to inspect or sign into accounts")
 
                 if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy {
                     Button {
@@ -754,6 +782,10 @@ private enum ToolPresentation {
             return Metadata(label: "Inspect UI", icon: "square.dashed")
         case "read_browser_page":
             return Metadata(label: "Active Browser", icon: "safari")
+        case "main_browser_click":
+            return Metadata(label: "Main Browser Click", icon: "cursorarrow.click")
+        case "main_browser_type":
+            return Metadata(label: "Main Browser Type", icon: "keyboard")
         case "browser_open":
             return Metadata(label: "Open Page", icon: "globe")
         case "browser_read":

@@ -3,9 +3,10 @@ import Foundation
 import WebKit
 
 /// Morph's isolated, offscreen virtual browser (`1280x800` `WKWebView`).
-/// Never shown in a window and never steals focus from the user's live desktop.
+/// Runs offscreen by default without stealing focus, and can temporarily attach to
+/// a dedicated interactive sign-in / debug window while preserving its persistent data store.
 @MainActor
-public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, ObservableObject {
+public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, ObservableObject {
     public static let shared = MorphSandboxBrowser()
 
     /// Deterministic Morph-specific identifier for Morph's isolated persistent `WKWebsiteDataStore`
@@ -36,12 +37,17 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     @Published public private(set) var lastSnapshotImage: NSImage?
     @Published public private(set) var lastSnapshotPath: String?
     @Published public private(set) var snapshotVersion: Int = 0
+    @Published public private(set) var isInteractiveWindowPresented: Bool = false
 
     private let webView: WKWebView
     private var navigationContinuation: CheckedContinuation<Result<Void, Error>, Never>?
     private var navigationTimeoutTask: Task<Void, Never>?
     private var lastDialogMessage: String?
     private var sessionGeneration: Int = 0
+    private var interactiveWindow: NSWindow?
+    private var interactiveURLField: NSTextField?
+    private var interactiveBackButton: NSButton?
+    private var interactiveForwardButton: NSButton?
 
     public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
         let config = WKWebViewConfiguration()
@@ -76,6 +82,211 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     public var canGoForward: Bool {
         webView.canGoForward
+    }
+
+    // MARK: - Interactive Sign-In / Debug Window
+
+    /// Temporarily attaches Morph's persistent `WKWebView` to a dedicated sign-in / debug `NSWindow`
+    /// so the user can inspect pages or log into accounts directly without wiping cookies/session.
+    public func presentInteractiveWindow(initialURL: String? = nil) {
+        if let existing = interactiveWindow {
+            if !MorphEnvironment.isTestingEnvironment {
+                existing.makeKeyAndOrderFront(nil)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if let initialURL = initialURL?.trimmingCharacters(in: .whitespacesAndNewlines), !initialURL.isEmpty {
+                Task { @MainActor [weak self] in
+                    _ = await self?.open(urlString: initialURL)
+                }
+            }
+            return
+        }
+
+        let windowRect = NSRect(x: 0, y: 0, width: 1120, height: 740)
+        let window = NSWindow(
+            contentRect: windowRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = interactiveWindowTitle()
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 640, height: 420)
+        window.center()
+        window.delegate = self
+
+        let contentRoot = NSView(frame: windowRect)
+
+        let toolbar = NSView()
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.wantsLayer = true
+        toolbar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+
+        let separator = NSBox()
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        separator.boxType = .separator
+
+        let backButton = NSButton(
+            image: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back") ?? NSImage(),
+            target: self,
+            action: #selector(interactiveGoBack(_:))
+        )
+        backButton.bezelStyle = .texturedRounded
+        backButton.isEnabled = webView.canGoBack
+
+        let forwardButton = NSButton(
+            image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Forward") ?? NSImage(),
+            target: self,
+            action: #selector(interactiveGoForward(_:))
+        )
+        forwardButton.bezelStyle = .texturedRounded
+        forwardButton.isEnabled = webView.canGoForward
+
+        let reloadButton = NSButton(
+            image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Reload") ?? NSImage(),
+            target: self,
+            action: #selector(interactiveReload(_:))
+        )
+        reloadButton.bezelStyle = .texturedRounded
+
+        let urlField = NSTextField()
+        urlField.placeholderString = "Enter URL to sign in or debug (e.g. https://accounts.google.com)"
+        urlField.bezelStyle = .roundedBezel
+        urlField.lineBreakMode = .byTruncatingTail
+        urlField.target = self
+        urlField.action = #selector(interactiveURLSubmitted(_:))
+        urlField.stringValue = webView.url?.absoluteString ?? ""
+        urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        urlField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let doneButton = NSButton(title: "Done", target: self, action: #selector(interactiveDone(_:)))
+        doneButton.bezelStyle = .rounded
+
+        let stack = NSStackView(views: [backButton, forwardButton, reloadButton, urlField, doneButton])
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+
+        toolbar.addSubview(stack)
+        toolbar.addSubview(separator)
+
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = false
+
+        contentRoot.addSubview(toolbar)
+        contentRoot.addSubview(webView)
+
+        NSLayoutConstraint.activate([
+            toolbar.topAnchor.constraint(equalTo: contentRoot.topAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: contentRoot.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: contentRoot.trailingAnchor),
+            toolbar.heightAnchor.constraint(equalToConstant: 42),
+
+            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
+            stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
+
+            separator.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor),
+            separator.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
+            separator.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor),
+
+            webView.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            webView.leadingAnchor.constraint(equalTo: contentRoot.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: contentRoot.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: contentRoot.bottomAnchor)
+        ])
+
+        window.contentView = contentRoot
+        self.interactiveWindow = window
+        self.interactiveURLField = urlField
+        self.interactiveBackButton = backButton
+        self.interactiveForwardButton = forwardButton
+        self.isInteractiveWindowPresented = true
+
+        if !MorphEnvironment.isTestingEnvironment {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
+
+        if let initialURL = initialURL?.trimmingCharacters(in: .whitespacesAndNewlines), !initialURL.isEmpty {
+            Task { @MainActor [weak self] in
+                _ = await self?.open(urlString: initialURL)
+            }
+        }
+    }
+
+    /// Detaches Morph's `WKWebView` from the interactive window back into offscreen mode
+    /// (`isAttachedToWindow == false`) without clearing cookies or storage.
+    public func dismissInteractiveWindow() {
+        guard let window = interactiveWindow else {
+            if isInteractiveWindowPresented {
+                detachWebViewFromInteractiveWindow()
+            }
+            return
+        }
+        window.close()
+        if interactiveWindow != nil {
+            detachWebViewFromInteractiveWindow()
+        }
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard let closingWindow = notification.object as? NSWindow,
+              closingWindow === interactiveWindow else { return }
+        detachWebViewFromInteractiveWindow()
+    }
+
+    private func detachWebViewFromInteractiveWindow() {
+        webView.removeFromSuperview()
+        webView.translatesAutoresizingMaskIntoConstraints = true
+        webView.autoresizingMask = []
+        webView.frame = CGRect(x: 0, y: 0, width: 1280, height: 800)
+
+        if let window = interactiveWindow {
+            window.delegate = nil
+            window.contentView = nil
+        }
+        interactiveWindow = nil
+        interactiveURLField = nil
+        interactiveBackButton = nil
+        interactiveForwardButton = nil
+        isInteractiveWindowPresented = false
+        syncPublishedState()
+
+        Task { @MainActor [weak self] in
+            await self?.captureAutomaticSnapshot()
+        }
+    }
+
+    private func interactiveWindowTitle() -> String {
+        if let title = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return "Morph Local Browser — \(title)"
+        }
+        return "Morph Local Browser — Sign In & Debug"
+    }
+
+    @objc private func interactiveGoBack(_ sender: Any?) {
+        _ = webView.goBack()
+    }
+
+    @objc private func interactiveGoForward(_ sender: Any?) {
+        _ = webView.goForward()
+    }
+
+    @objc private func interactiveReload(_ sender: Any?) {
+        _ = webView.reload()
+    }
+
+    @objc private func interactiveURLSubmitted(_ sender: NSTextField) {
+        let entered = sender.stringValue
+        Task { @MainActor [weak self] in
+            _ = await self?.open(urlString: entered)
+        }
+    }
+
+    @objc private func interactiveDone(_ sender: Any?) {
+        dismissInteractiveWindow()
     }
 
     // MARK: - Public Browser Actions
@@ -890,6 +1101,13 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         currentURL = webView.url?.absoluteString
         pageTitle = webView.title
         isBusy = webView.isLoading
+        interactiveBackButton?.isEnabled = webView.canGoBack
+        interactiveForwardButton?.isEnabled = webView.canGoForward
+        interactiveWindow?.title = interactiveWindowTitle()
+        if let urlField = interactiveURLField,
+           interactiveWindow?.firstResponder !== urlField.currentEditor() {
+            urlField.stringValue = webView.url?.absoluteString ?? ""
+        }
     }
 
     // MARK: - Navigation Awaiting
@@ -950,6 +1168,10 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     // MARK: - WKNavigationDelegate
+
+    public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        syncPublishedState()
+    }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let wasAwaitingNavigation = (navigationContinuation != nil)
