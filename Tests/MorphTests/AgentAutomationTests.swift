@@ -166,6 +166,10 @@ final class AgentAutomationTests: XCTestCase {
         let defaultNames = Set(defaultTools.map(\.function.name))
 
         let expectedSandbox: Set<String> = [
+            "open_url",
+            "read_browser_page",
+            "main_browser_click",
+            "main_browser_type",
             "compose_email",
             "run_shell",
             "clipboard_read",
@@ -203,7 +207,7 @@ final class AgentAutomationTests: XCTestCase {
 
     func testDefaultToolsetBlocksUserDesktopToolsAndRoutesBrowserToSandbox() async {
         // Executing any foreground desktop-hijacking tool without explicit allowUserDesktop must fail cleanly
-        for blockedTool in ["mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "open_url", "read_browser_page", "inspect_ui_elements"] {
+        for blockedTool in ["mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements"] {
             let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue])
             XCTAssertFalse(res.success, "\(blockedTool) must be blocked by default")
             XCTAssertTrue(res.output.contains("isolated sandbox mode"), "\(blockedTool) output: \(res.output)")
@@ -211,14 +215,14 @@ final class AgentAutomationTests: XCTestCase {
 
         // AgentRunner with default settings strips UserDesktop tools from Ollama request and blocks hallucinated calls
         var capturedToolNames: [String] = []
-        let hallucinatedOpenURL = """
+        let hallucinatedMouseClick = """
         {
           "model": "qwen3.8:27b",
           "message": {
             "role": "assistant",
             "content": "",
             "tool_calls": [
-              { "function": { "name": "open_url", "arguments": { "url": "https://example.com" } } }
+              { "function": { "name": "mouse_click", "arguments": { "x": 100, "y": 200 } } }
             ]
           },
           "done": true
@@ -254,7 +258,7 @@ final class AgentAutomationTests: XCTestCase {
                    let tools = json["tools"] as? [[String: Any]] {
                     capturedToolNames = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
                 }
-                return (Data(hallucinatedOpenURL.utf8), Self.okHTTPResponse(url: req.url!))
+                return (Data(hallucinatedMouseClick.utf8), Self.okHTTPResponse(url: req.url!))
             },
             { req in (Data(sandboxBrowserOpen.utf8), Self.okHTTPResponse(url: req.url!)) },
             { req in (Data(finalJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
@@ -276,9 +280,13 @@ final class AgentAutomationTests: XCTestCase {
 
         XCTAssertTrue(Set(capturedToolNames).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
         XCTAssertTrue(capturedToolNames.contains("browser_open"))
+        XCTAssertTrue(capturedToolNames.contains("open_url"))
+        XCTAssertTrue(capturedToolNames.contains("read_browser_page"))
+        XCTAssertTrue(capturedToolNames.contains("main_browser_click"))
+        XCTAssertTrue(capturedToolNames.contains("main_browser_type"))
         XCTAssertEqual(executedTools, ["browser_open"])
         XCTAssertEqual(runner.steps.count, 2)
-        XCTAssertEqual(runner.steps[0].toolName, "open_url")
+        XCTAssertEqual(runner.steps[0].toolName, "mouse_click")
         XCTAssertEqual(runner.steps[0].status, .failed)
         XCTAssertEqual(runner.steps[1].toolName, "browser_open")
         XCTAssertEqual(runner.steps[1].status, .succeeded)
@@ -297,10 +305,15 @@ final class AgentAutomationTests: XCTestCase {
             arguments: ["to": .string("a@example.com"), "subject": .string("Hi"), "body": .string("Test"), "send": .bool(true)]
         ))
 
-        // Foreground UserDesktop tools must always be gated behind explicit approval
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
+        // Foreground UserDesktop cursor/keyboard/app tools must always be gated behind explicit approval
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "mouse_click", arguments: ["x": .double(100), "y": .double(100)]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_app", arguments: ["name": .string("Safari")]))
+
+        // Sanctioned main-browser and isolated sandbox actions must NOT be flagged
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_click", arguments: ["target": .string("Inbox")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_type", arguments: ["selector": .string("input"), "text": .string("hi")]))
 
         // Safe read-only / isolated sandbox / draft actions must NOT be flagged
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
@@ -1387,15 +1400,85 @@ final class AgentAutomationTests: XCTestCase {
 
     func testToolRegistryDescriptionsDistinguishMainBrowserFromSandboxBrowser() {
         let defaultTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
-        XCTAssertNil(defaultTools["open_url"])
-        XCTAssertNil(defaultTools["read_browser_page"])
+        XCTAssertTrue(defaultTools["open_url"]?.contains("default main browser") == true)
+        XCTAssertTrue(defaultTools["read_browser_page"]?.contains("main logged-in browser") == true)
+        XCTAssertTrue(defaultTools["read_browser_page"]?.contains("browser_read") == true)
+        XCTAssertTrue(defaultTools["main_browser_click"]?.contains("main logged-in browser") == true)
+        XCTAssertTrue(defaultTools["main_browser_type"]?.contains("main logged-in browser") == true)
         XCTAssertTrue(defaultTools["browser_open"]?.contains("MorphSandboxBrowser") == true)
         XCTAssertTrue(defaultTools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+    }
 
-        let fullTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0.function.description) })
-        XCTAssertTrue(fullTools["open_url"]?.contains("default main browser") == true)
-        XCTAssertTrue(fullTools["read_browser_page"]?.contains("main browser") == true)
-        XCTAssertTrue(fullTools["read_browser_page"]?.contains("browser_read") == true)
+    func testMainBrowserClickTypeAndOpenTabScriptsAndErrors() async {
+        let chrome = OSAutomationTools.BrowserCandidate(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        let safari = OSAutomationTools.BrowserCandidate(appName: "Safari", bundleIdentifier: "com.apple.Safari")
+        let polar = OSAutomationTools.BrowserCandidate(appName: "Polar", bundleIdentifier: "com.polar.browser")
+        let notes = OSAutomationTools.BrowserCandidate(appName: "Notes", bundleIdentifier: "com.apple.Notes")
+
+        // 1. Background tab scripts never call activate
+        let safariTarget = OSAutomationTools.BrowserTarget(appName: "Safari", bundleIdentifier: "com.apple.Safari", kind: .safari)
+        let safariTabScript = OSAutomationTools.browserOpenTabAppleScript(for: safariTarget, urlString: "https://mail.google.com")
+        XCTAssertNotNil(safariTabScript)
+        XCTAssertFalse(safariTabScript?.contains("activate") == true)
+        XCTAssertTrue(safariTabScript?.contains("make new tab") == true)
+
+        let chromeTarget = OSAutomationTools.BrowserTarget(appName: "Google Chrome", bundleIdentifier: "com.google.Chrome", kind: .chromium)
+        let chromeTabScript = OSAutomationTools.browserOpenTabAppleScript(for: chromeTarget, urlString: "https://mail.google.com")
+        XCTAssertNotNil(chromeTabScript)
+        XCTAssertFalse(chromeTabScript?.contains("activate") == true)
+        XCTAssertTrue(chromeTabScript?.contains("make new tab") == true)
+
+        // 2. mainBrowserClick on Chromium executes JS without activate
+        let capturedScripts = LockedBox<[String]>([])
+        let clickRes = await OSAutomationTools.mainBrowserClick(
+            target: "Compose",
+            appName: nil,
+            frontmostApp: notes,
+            defaultBrowser: chrome,
+            runningApps: [chrome, notes],
+            appleScriptRunner: { script in
+                capturedScripts.withLock { $0.append(script) }
+                return "clicked:div:Compose"
+            }
+        )
+        XCTAssertTrue(clickRes.success)
+        XCTAssertTrue(clickRes.output.contains("Google Chrome"))
+        XCTAssertFalse(capturedScripts.value[0].contains("activate"))
+        XCTAssertTrue(capturedScripts.value[0].contains("execute active tab of front window javascript"))
+
+        // 3. mainBrowserType on Safari handles "Allow JavaScript from Apple Events" disabled error clearly
+        let jsDisabledRes = await OSAutomationTools.mainBrowserType(
+            selector: "input[name='q']",
+            text: "from:alice",
+            submit: true,
+            appName: nil,
+            frontmostApp: notes,
+            defaultBrowser: safari,
+            runningApps: [safari, notes],
+            appleScriptRunner: { _ in
+                "__JS_ERROR__:-1728:Safari got an error: Allow JavaScript from Apple Events is turned off."
+            }
+        )
+        XCTAssertFalse(jsDisabledRes.success)
+        XCTAssertTrue(jsDisabledRes.output.contains("Allow JavaScript from Apple Events"))
+
+        // 4. Polar (fallbackOnly) returns clear unsupported message without invoking AppleScript
+        let polarScripts = LockedBox<[String]>([])
+        let polarClickRes = await OSAutomationTools.mainBrowserClick(
+            target: "Compose",
+            appName: nil,
+            frontmostApp: notes,
+            defaultBrowser: polar,
+            runningApps: [polar, notes],
+            appleScriptRunner: { script in
+                polarScripts.withLock { $0.append(script) }
+                return nil
+            }
+        )
+        XCTAssertFalse(polarClickRes.success)
+        XCTAssertEqual(polarScripts.value, [])
+        XCTAssertTrue(polarClickRes.output.contains("Polar"))
+        XCTAssertTrue(polarClickRes.output.contains("MorphSandboxBrowser"))
     }
 
     // MARK: - 14. Mini-Computer Node & Automatic Browser Snapshots
