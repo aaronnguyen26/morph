@@ -20,6 +20,7 @@ public final class MorphController: NSObject {
     private var currentTargetScreen: NSScreen?
     private var cancellables = Set<AnyCancellable>()
     private var clickOutsideMonitor: Any?
+    public private(set) var settingsWindow: NSWindow?
 
     public init(model: NotchModel? = nil) {
         self.model = model ?? NotchModel()
@@ -201,12 +202,56 @@ public final class MorphController: NSObject {
         }
     }
 
+    public func presentConnectorsSettings() {
+        if isAgentPopupOpen {
+            dismissAgentPopup(restorePreviousApp: false)
+        }
+
+        let window: NSWindow
+        if let existing = settingsWindow {
+            window = existing
+        } else {
+            let contentView = ConnectorsSettingsView()
+            let hosting = NSHostingView(rootView: contentView)
+            let rect = NSRect(x: 0, y: 0, width: 540, height: 560)
+            let newWindow = NSWindow(
+                contentRect: rect,
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            newWindow.title = "Morph — Connectors & Settings"
+            newWindow.isReleasedWhenClosed = false
+            newWindow.contentView = hosting
+            newWindow.center()
+            self.settingsWindow = newWindow
+            window = newWindow
+        }
+
+        if let screen = targetScreen() {
+            let visible = screen.visibleFrame
+            let size = window.frame.size
+            let x = floor(visible.midX - (size.width / 2))
+            let y = floor(visible.midY - (size.height / 2))
+            window.setFrameOrigin(NSPoint(x: x, y: y))
+        } else {
+            window.center()
+        }
+
+        if !MorphEnvironment.isTestingEnvironment {
+            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
     public func teardown() {
         if let monitor = clickOutsideMonitor {
             NSEvent.removeMonitor(monitor)
             clickOutsideMonitor = nil
         }
         cancellables.removeAll()
+        settingsWindow?.close()
+        settingsWindow = nil
         panel?.dismissToBackground()
     }
 }

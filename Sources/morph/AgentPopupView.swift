@@ -157,6 +157,8 @@ public struct AgentPopupView: View {
             } else {
                 modelBadge
             }
+
+            settingsButton
         }
         .padding(.horizontal, 16)
     }
@@ -203,6 +205,23 @@ public struct AgentPopupView: View {
             Capsule(style: .continuous)
                 .fill(Color.white.opacity(0.05))
         )
+    }
+
+    private var settingsButton: some View {
+        Button {
+            MorphController.shared?.presentConnectorsSettings()
+        } label: {
+            Image(systemName: "gearshape")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(tertiaryText)
+                .frame(width: 24, height: 24)
+                .background(
+                    Circle()
+                        .fill(Color.white.opacity(0.05))
+                )
+        }
+        .buttonStyle(.plain)
+        .help("Connectors & Settings (⌘,)")
     }
 
     // MARK: - Actions
@@ -850,7 +869,33 @@ private enum ToolPresentation {
             return Metadata(label: "Press Key", icon: "command")
         case "delegate_subtask":
             return Metadata(label: "Subtask", icon: "arrow.triangle.branch")
+        case "calendar_list":
+            return Metadata(label: "List Calendar", icon: "calendar")
+        case "calendar_create":
+            return Metadata(label: "Create Event", icon: "calendar.badge.plus")
+        case "reminders_list":
+            return Metadata(label: "List Reminders", icon: "checklist")
+        case "reminders_create":
+            return Metadata(label: "Create Reminder", icon: "bell.badge")
+        case "gmail_search":
+            return Metadata(label: "Search Gmail", icon: "envelope")
+        case "gmail_read":
+            return Metadata(label: "Read Email", icon: "envelope.open")
+        case "drive_search":
+            return Metadata(label: "Search Drive", icon: "externaldrive")
         default:
+            if toolName.hasPrefix("calendar_") {
+                return Metadata(label: "Calendar", icon: "calendar")
+            }
+            if toolName.hasPrefix("reminders_") {
+                return Metadata(label: "Reminders", icon: "checklist")
+            }
+            if toolName.hasPrefix("gmail_") {
+                return Metadata(label: "Gmail", icon: "envelope")
+            }
+            if toolName.hasPrefix("drive_") {
+                return Metadata(label: "Google Drive", icon: "externaldrive")
+            }
             return Metadata(label: toolName, icon: "wrench.and.screwdriver")
         }
     }

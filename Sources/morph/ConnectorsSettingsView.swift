@@ -1,0 +1,394 @@
+import SwiftUI
+import AppKit
+
+/// Clean macOS Settings view for toggling Morph's native and Google Workspace connectors.
+public struct ConnectorsSettingsView: View {
+    @ObservedObject private var store = ConnectorsStore.shared
+    @ObservedObject private var theme = MorphTheme.shared
+
+    @State private var isOAuthSetupExpanded: Bool = false
+    @State private var clientIdInput: String = ""
+    @State private var clientSecretInput: String = ""
+    @State private var oauthFeedback: String?
+    @State private var oauthFeedbackIsError: Bool = false
+
+    public init() {}
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 14)
+
+            Divider()
+                .overlay(theme.hairlineBorder)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    connectorsSection
+                    oauthSetupSection
+                }
+                .padding(20)
+            }
+        }
+        .frame(minWidth: 520, idealWidth: 540, minHeight: 500, idealHeight: 560)
+        .background(theme.canvasBackground)
+        .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
+        .onAppear {
+            store.refreshStatuses()
+            loadExistingClientID()
+        }
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+                .frame(width: 34, height: 34)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(theme.cardBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Connectors & Settings")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                Text("Switch on direct integrations so Morph acts without browser login walls.")
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.textSecondary)
+            }
+
+            Spacer()
+
+            if let email = store.googleAccountEmail, !email.isEmpty {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(email)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                    Button("Sign Out") {
+                        store.signOutGoogle()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.leading, 4)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.cardBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    // MARK: - Connectors List
+
+    private var connectorsSection: some View {
+        VStack(spacing: 8) {
+            ForEach(ConnectorID.allCases) { connector in
+                connectorRow(for: connector)
+            }
+        }
+    }
+
+    private func connectorRow(for connector: ConnectorID) -> some View {
+        let status = store.status(for: connector)
+        let isEnabled = store.isEnabled(connector)
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                Image(systemName: connector.systemImage)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(isEnabled ? theme.textPrimary : theme.textTertiary)
+                    .frame(width: 30, height: 30)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(theme.cardBackgroundSubtle)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(connector.displayName)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+                    Text(connector.subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 8)
+
+                statusBadge(for: connector, status: status)
+
+                Toggle("", isOn: toggleBinding(for: connector))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+            }
+
+            if let detailMessage = actionDetailMessage(for: status) {
+                HStack(spacing: 8) {
+                    Text(detailMessage)
+                        .font(.system(size: 11))
+                        .foregroundColor(detailColor(for: status))
+                        .lineLimit(2)
+
+                    Spacer()
+
+                    if shouldShowConnectButton(for: status) {
+                        Button(actionButtonTitle(for: status)) {
+                            Task { await store.connect(connector) }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(.leading, 42)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(theme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private func toggleBinding(for connector: ConnectorID) -> Binding<Bool> {
+        Binding(
+            get: { store.isEnabled(connector) },
+            set: { newValue in
+                Task {
+                    await store.setEnabled(connector, enabled: newValue)
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func statusBadge(for connector: ConnectorID, status: ConnectorStatus) -> some View {
+        switch status {
+        case .off:
+            badgePill(text: "Off", dotColor: theme.textTertiary, textColor: theme.textTertiary)
+        case .connecting:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Connecting")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Capsule(style: .continuous).fill(theme.badgeBackground))
+        case .connected:
+            badgePill(text: "Connected", dotColor: .green, textColor: theme.badgeText)
+        case .needsSetup:
+            badgePill(text: "Permission Needed", dotColor: .orange, textColor: .orange)
+        case .error:
+            badgePill(text: "Error", dotColor: .red, textColor: .red)
+        }
+    }
+
+    private func badgePill(text: String, dotColor: Color, textColor: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(textColor)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(
+            Capsule(style: .continuous)
+                .fill(theme.badgeBackground)
+        )
+    }
+
+    private func actionDetailMessage(for status: ConnectorStatus) -> String? {
+        switch status {
+        case .connected(let detail):
+            return detail.isEmpty ? nil : detail
+        case .needsSetup(let reason):
+            return reason.isEmpty ? nil : reason
+        case .error(let message):
+            return message.isEmpty ? nil : message
+        case .off, .connecting:
+            return nil
+        }
+    }
+
+    private func detailColor(for status: ConnectorStatus) -> Color {
+        switch status {
+        case .needsSetup:
+            return .orange
+        case .error:
+            return .red
+        default:
+            return theme.textSecondary
+        }
+    }
+
+    private func shouldShowConnectButton(for status: ConnectorStatus) -> Bool {
+        switch status {
+        case .needsSetup, .error:
+            return true
+        case .off, .connecting, .connected:
+            return false
+        }
+    }
+
+    private func actionButtonTitle(for status: ConnectorStatus) -> String {
+        switch status {
+        case .needsSetup:
+            return "Connect"
+        case .error:
+            return "Retry"
+        default:
+            return "Connect"
+        }
+    }
+
+    // MARK: - Google OAuth Client Setup
+
+    private var oauthSetupSection: some View {
+        DisclosureGroup(isExpanded: $isOAuthSetupExpanded) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Store a Google OAuth Desktop Client ID (and optional Client Secret) in macOS Keychain so Gmail, Google Drive, and Google Calendar connect in one click.")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Client ID")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    TextField("1234567890-abc.apps.googleusercontent.com", text: $clientIdInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Client Secret (Optional)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    SecureField("Optional for Desktop PKCE clients", text: $clientSecretInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12, design: .monospaced))
+                }
+
+                HStack(spacing: 10) {
+                    Button("Save to Keychain") {
+                        saveOAuthClientConfig()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if GoogleOAuthConnector.shared.hasClientCredentials() {
+                        Button("Clear Saved Client") {
+                            clearOAuthClientConfig()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Spacer()
+                }
+
+                if let feedback = oauthFeedback, !feedback.isEmpty {
+                    Text(feedback)
+                        .font(.system(size: 11))
+                        .foregroundColor(oauthFeedbackIsError ? .red : .green)
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "key.fill")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                Text("Google OAuth Client Setup")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                Spacer()
+                Text(GoogleOAuthConnector.shared.hasClientCredentials() ? "Configured" : "Not Set")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(GoogleOAuthConnector.shared.hasClientCredentials() ? .green : theme.textTertiary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(theme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private func loadExistingClientID() {
+        if clientIdInput.isEmpty, let existing = GoogleOAuthConnector.shared.configuredClientID() {
+            clientIdInput = existing
+        }
+    }
+
+    private func saveOAuthClientConfig() {
+        let trimmedID = clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSecret = clientSecretInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try GoogleOAuthConnector.shared.saveClientCredentials(
+                clientId: trimmedID,
+                clientSecret: trimmedSecret.isEmpty ? nil : trimmedSecret
+            )
+            oauthFeedback = "Saved Google OAuth client credentials to Keychain."
+            oauthFeedbackIsError = false
+            store.refreshStatuses()
+        } catch {
+            oauthFeedback = error.localizedDescription
+            oauthFeedbackIsError = true
+        }
+    }
+
+    private func clearOAuthClientConfig() {
+        do {
+            try GoogleOAuthConnector.shared.clearClientCredentials()
+            clientIdInput = ""
+            clientSecretInput = ""
+            oauthFeedback = "Cleared saved Google OAuth client credentials."
+            oauthFeedbackIsError = false
+            store.refreshStatuses()
+        } catch {
+            oauthFeedback = error.localizedDescription
+            oauthFeedbackIsError = true
+        }
+    }
+}

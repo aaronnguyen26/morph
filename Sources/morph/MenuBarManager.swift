@@ -82,6 +82,14 @@ public final class MenuBarManager: NSObject {
         openAgentItem.target = self
         menu.addItem(openAgentItem)
 
+        let settingsItem = NSMenuItem(
+            title: "Connectors & Settings...",
+            action: #selector(openConnectorsSettings),
+            keyEquivalent: ","
+        )
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let themeSubmenu = NSMenu()
@@ -121,6 +129,10 @@ public final class MenuBarManager: NSObject {
     @objc private func toggleAgentPopup() {
         controller.toggleAgentPopup()
         rebuildMenu()
+    }
+
+    @objc private func openConnectorsSettings() {
+        controller.presentConnectorsSettings()
     }
 
     @objc private func selectThemeMode(_ sender: NSMenuItem) {
