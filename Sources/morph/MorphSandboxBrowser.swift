@@ -53,6 +53,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     private var interactiveURLField: NSTextField?
     private var interactiveBackButton: NSButton?
     private var interactiveForwardButton: NSButton?
+    nonisolated(unsafe) private var willTerminateObserver: NSObjectProtocol?
 
     public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
         let config = WKWebViewConfiguration()
@@ -64,6 +65,23 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         super.init()
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
+        if websiteDataStore.isPersistent {
+            self.willTerminateObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    await self?.flushPersistentStorage()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = willTerminateObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     public var isUsingNonPersistentDataStore: Bool {
@@ -261,6 +279,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         syncPublishedState()
 
         Task { @MainActor [weak self] in
+            await self?.flushPersistentStorage()
+            await self?.refreshSignInStateFromDOM()
             await self?.captureAutomaticSnapshot()
         }
     }
@@ -1227,8 +1247,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         let wasAwaitingNavigation = (navigationContinuation != nil)
         resolvePendingNavigation(with: .success(()))
-        if !wasAwaitingNavigation {
-            Task { @MainActor [weak self] in
+        Task { @MainActor [weak self] in
+            await self?.flushPersistentStorage()
+            if !wasAwaitingNavigation {
                 await self?.refreshSignInStateFromDOM()
                 await self?.captureAutomaticSnapshot()
             }
@@ -1299,23 +1320,39 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     // MARK: - Helpers
 
-    /// Returns `true` when `url` is a dedicated authentication / SSO host (e.g. `accounts.google.com`).
+    /// Flushes pending cookies in `WKHTTPCookieStore` so the WebKit networking process
+    /// commits session updates to the persistent `WKWebsiteDataStore` on disk.
+    public func flushPersistentStorage() async {
+        let store = webView.configuration.websiteDataStore
+        guard store.isPersistent else { return }
+        _ = await store.httpCookieStore.allCookies()
+    }
+
+    /// Returns `true` when `url` is a dedicated authentication / SSO login-wall URL (e.g. `accounts.google.com/v3/signin`).
     public static func isSignInHost(_ url: URL?) -> Bool {
         guard let host = url?.host?.lowercased(), !host.isEmpty else { return false }
-        let knownSignInHosts = [
-            "accounts.google.com",
-            "accounts.youtube.com",
+        let path = url?.path.lowercased() ?? ""
+        if host == "accounts.google.com" || host == "accounts.youtube.com" || host.hasSuffix(".accounts.google.com") {
+            if path.contains("/manageaccount") || path.contains("/signout") {
+                return false
+            }
+            return path.isEmpty || path == "/" || path.contains("/signin") || path.contains("/v3/signin")
+                || path.contains("/servicelogin") || path.contains("/interactivelogin")
+                || path.contains("/accountchooser") || path.contains("/o/oauth2")
+        }
+        let dedicatedLoginHosts = [
             "login.microsoftonline.com",
             "login.live.com",
             "appleid.apple.com"
         ]
-        if knownSignInHosts.contains(host) || host.hasSuffix(".accounts.google.com") {
-            return true
+        if dedicatedLoginHosts.contains(host) {
+            return !path.contains("/logout") && !path.contains("/signout")
         }
         if host.hasSuffix(".auth0.com") || host.hasSuffix(".okta.com") {
-            return true
+            return path.isEmpty || path == "/" || path.contains("/login") || path.contains("/signin")
+                || path.contains("/oauth2") || path.contains("/authorize")
         }
-        if host.hasSuffix("google.com"), let path = url?.path.lowercased() {
+        if host.hasSuffix("google.com") {
             if path.contains("/v3/signin") || path.contains("/servicelogin") {
                 return true
             }
@@ -1326,16 +1363,29 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     private static func signInDetectionJS(textVar: String) -> String {
         """
         const isVisibleSignInInput = (el) => {
-            if (!el || el.hasAttribute('hidden')) return false;
-            const style = window.getComputedStyle(el);
-            if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+            if (!el) return false;
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+                if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+                const style = window.getComputedStyle(cur);
+                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.01) return false;
+                cur = cur.parentElement;
+            }
             const rect = el.getBoundingClientRect();
-            return rect.width > 0 || rect.height > 0;
+            return rect.width >= 20 && rect.height >= 10;
         };
-        const hasPasswordInput = Array.from(document.querySelectorAll('input[type="password"]')).some(isVisibleSignInInput);
-        const lowerAuthText = ((document.title || '') + ' ' + \(textVar)).toLowerCase();
+        const visiblePasswordInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisibleSignInInput);
+        const hasPasswordInput = visiblePasswordInputs.length > 0;
+        const formText = visiblePasswordInputs
+            .map((el) => {
+                const container = el.closest('form, main, [role="main"], section, dialog') || el.parentElement;
+                return container ? (container.innerText || container.textContent || '') : '';
+            })
+            .join(' ');
+        const lowerAuthText = ((document.title || '') + ' ' + formText).toLowerCase();
         const hasSignInCues = /\\b(sign in|log in|signin|login|enter your password|continue with google|use your google account)\\b/.test(lowerAuthText);
-        const hasAuthenticatedCues = /\\b(sign out|log out|logout)\\b/.test(lowerAuthText);
+        const lowerBodyText = ((document.title || '') + ' ' + \(textVar)).toLowerCase();
+        const hasAuthenticatedCues = /\\b(sign out|log out|logout)\\b/.test(lowerBodyText);
         """
     }
 
@@ -1349,7 +1399,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if Self.isSignInHost(URL(string: urlString)) {
             return true
         }
-        if hasVisiblePasswordInput && hasSignInCues && !hasAuthenticatedCues && visibleTextLength < 4000 {
+        if hasVisiblePasswordInput && hasSignInCues && !hasAuthenticatedCues && visibleTextLength < 2500 {
             return true
         }
         return false

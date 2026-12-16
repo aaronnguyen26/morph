@@ -343,7 +343,8 @@ public struct AgentPopupView: View {
             return "Morph Local Browser"
         }()
 
-        let highlightSignIn = sandboxBrowser.needsUserSignIn && !sandboxBrowser.isInteractiveWindowPresented
+        let hasValidURL = !(sandboxBrowser.currentURL ?? "").isEmpty && sandboxBrowser.currentURL != "about:blank"
+        let highlightSignIn = sandboxBrowser.needsUserSignIn && hasValidURL && !sandboxBrowser.isInteractiveWindowPresented
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
