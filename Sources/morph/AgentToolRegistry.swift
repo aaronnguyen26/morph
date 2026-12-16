@@ -422,9 +422,9 @@ public enum AgentToolRegistry {
         )
     ]
 
-    /// Foreground desktop-hijacking tools (raw cursor/keyboard/app/AX) that must stay
-    /// gated behind `allowUserDesktop`. Sanctioned main-browser tools (`open_url`,
-    /// `read_browser_page`, `main_browser_click`, `main_browser_type`) are exposed by default.
+    /// Foreground desktop-hijacking and user main-browser tools that must stay
+    /// gated behind `allowUserDesktop` so Morph never switches the user's windows
+    /// or opens tabs in the user's main browser by default.
     public static let userDesktopToolNames: Set<String> = [
         "mouse_move",
         "mouse_click",
@@ -433,7 +433,11 @@ public enum AgentToolRegistry {
         "type_text",
         "press_key",
         "open_app",
-        "inspect_ui_elements"
+        "inspect_ui_elements",
+        "open_url",
+        "read_browser_page",
+        "main_browser_click",
+        "main_browser_type"
     ]
 
     private static func filteredSpecs(includeUserDesktop: Bool) -> [ToolSpec] {

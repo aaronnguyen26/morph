@@ -166,10 +166,6 @@ final class AgentAutomationTests: XCTestCase {
         let defaultNames = Set(defaultTools.map(\.function.name))
 
         let expectedSandbox: Set<String> = [
-            "open_url",
-            "read_browser_page",
-            "main_browser_click",
-            "main_browser_type",
             "compose_email",
             "run_shell",
             "clipboard_read",
@@ -206,8 +202,11 @@ final class AgentAutomationTests: XCTestCase {
     }
 
     func testDefaultToolsetBlocksUserDesktopToolsAndRoutesBrowserToSandbox() async {
-        // Executing any foreground desktop-hijacking tool without explicit allowUserDesktop must fail cleanly
-        for blockedTool in ["mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements"] {
+        // Executing any foreground desktop-hijacking or main-browser tool without explicit allowUserDesktop must fail cleanly
+        for blockedTool in [
+            "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements",
+            "open_url", "read_browser_page", "main_browser_click", "main_browser_type"
+        ] {
             let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue])
             XCTAssertFalse(res.success, "\(blockedTool) must be blocked by default")
             XCTAssertTrue(res.output.contains("isolated sandbox mode"), "\(blockedTool) output: \(res.output)")
@@ -280,10 +279,10 @@ final class AgentAutomationTests: XCTestCase {
 
         XCTAssertTrue(Set(capturedToolNames).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
         XCTAssertTrue(capturedToolNames.contains("browser_open"))
-        XCTAssertTrue(capturedToolNames.contains("open_url"))
-        XCTAssertTrue(capturedToolNames.contains("read_browser_page"))
-        XCTAssertTrue(capturedToolNames.contains("main_browser_click"))
-        XCTAssertTrue(capturedToolNames.contains("main_browser_type"))
+        XCTAssertFalse(capturedToolNames.contains("open_url"))
+        XCTAssertFalse(capturedToolNames.contains("read_browser_page"))
+        XCTAssertFalse(capturedToolNames.contains("main_browser_click"))
+        XCTAssertFalse(capturedToolNames.contains("main_browser_type"))
         XCTAssertEqual(executedTools, ["browser_open"])
         XCTAssertEqual(runner.steps.count, 2)
         XCTAssertEqual(runner.steps[0].toolName, "mouse_click")
@@ -305,15 +304,13 @@ final class AgentAutomationTests: XCTestCase {
             arguments: ["to": .string("a@example.com"), "subject": .string("Hi"), "body": .string("Test"), "send": .bool(true)]
         ))
 
-        // Foreground UserDesktop cursor/keyboard/app tools must always be gated behind explicit approval
+        // Foreground UserDesktop cursor/keyboard/app/main-browser tools must always be gated behind explicit approval
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "mouse_click", arguments: ["x": .double(100), "y": .double(100)]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_app", arguments: ["name": .string("Safari")]))
-
-        // Sanctioned main-browser and isolated sandbox actions must NOT be flagged
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_click", arguments: ["target": .string("Inbox")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_type", arguments: ["selector": .string("input"), "text": .string("hi")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_click", arguments: ["target": .string("Inbox")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_type", arguments: ["selector": .string("input"), "text": .string("hi")]))
 
         // Safe read-only / isolated sandbox / draft actions must NOT be flagged
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
@@ -1400,13 +1397,19 @@ final class AgentAutomationTests: XCTestCase {
 
     func testToolRegistryDescriptionsDistinguishMainBrowserFromSandboxBrowser() {
         let defaultTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
-        XCTAssertTrue(defaultTools["open_url"]?.contains("default main browser") == true)
-        XCTAssertTrue(defaultTools["read_browser_page"]?.contains("main logged-in browser") == true)
-        XCTAssertTrue(defaultTools["read_browser_page"]?.contains("browser_read") == true)
-        XCTAssertTrue(defaultTools["main_browser_click"]?.contains("main logged-in browser") == true)
-        XCTAssertTrue(defaultTools["main_browser_type"]?.contains("main logged-in browser") == true)
+        XCTAssertNil(defaultTools["open_url"])
+        XCTAssertNil(defaultTools["read_browser_page"])
+        XCTAssertNil(defaultTools["main_browser_click"])
+        XCTAssertNil(defaultTools["main_browser_type"])
         XCTAssertTrue(defaultTools["browser_open"]?.contains("MorphSandboxBrowser") == true)
         XCTAssertTrue(defaultTools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+
+        let allTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0.function.description) })
+        XCTAssertTrue(allTools["open_url"]?.contains("default main browser") == true)
+        XCTAssertTrue(allTools["read_browser_page"]?.contains("main logged-in browser") == true)
+        XCTAssertTrue(allTools["read_browser_page"]?.contains("browser_read") == true)
+        XCTAssertTrue(allTools["main_browser_click"]?.contains("main logged-in browser") == true)
+        XCTAssertTrue(allTools["main_browser_type"]?.contains("main logged-in browser") == true)
     }
 
     func testMainBrowserClickTypeAndOpenTabScriptsAndErrors() async {

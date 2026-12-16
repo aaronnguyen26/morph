@@ -588,7 +588,7 @@ public final class AgentRunner: ObservableObject {
                 } else if !allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName) {
                     result = AgentToolResult(
                         success: false,
-                        output: "Tool '\(toolName)' is disabled in Morph's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
+                        output: "Tool '\(toolName)' is disabled in Morph's isolated mini-computer mode. Run all web, Gmail, Drive, and account tasks exclusively in MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`). If `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, ask the user to click Sign In on Morph's Local Browser preview once."
                     )
                 } else {
                     if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName) {
@@ -1040,12 +1040,12 @@ public final class AgentRunner: ObservableObject {
         }
 
         return """
-        You are Morph, an autonomous local macOS agent operating inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`) with sanctioned access to the user's main logged-in browser.
-        NEVER hijack the user's raw mouse cursor, keyboard, or visible desktop windows.
+        You are Morph, an autonomous local macOS agent operating strictly inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`).
+        NEVER switch the user's windows, open tabs in the user's main browser, or hijack the user's raw mouse cursor, keyboard, or visible desktop.
 
         Tool routing:
-        - Personal & logged-in requests ("my Gmail", "my email", "my Drive", "my account", "my history", "my open tab"): use the user's main logged-in browser tools (`open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`) which operate via sanctioned background tab / AppleScript JS without hijacking the cursor.
-        - General/anonymous web tasks ("open a browser", "search ...", "go to ...", "check website ..."): use your local offscreen `MorphSandboxBrowser` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`).
+        - ALL web, Gmail, Drive, and account tasks (including personal/logged-in requests like "my Gmail", "my email", "my Drive", "my account", or general web research): run exclusively inside Morph's own `MorphSandboxBrowser` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`).
+        - Sign-in required: if `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, ask the user to click **Sign In** on Morph's Local Browser preview once so Morph's persistent mini-computer keeps the session.
         - Files, scripts & local compute: use `run_shell` (defaults to `~/.morph/sandbox`), `find_files`, and Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`).
         - Subtasks: use `delegate_subtask` for independent multi-step subtasks.
 
