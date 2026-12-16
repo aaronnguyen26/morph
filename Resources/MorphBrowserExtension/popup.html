@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Morph Browser Bridge</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 280px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #141518;
+      color: #f3f4f6;
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .title {
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.08);
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: #ef4444;
+    }
+    .dot.connected {
+      background: #22c55e;
+    }
+    .card {
+      background: rgba(255, 255, 255, 0.05);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 6px;
+      font-size: 12px;
+    }
+    .row:last-child {
+      margin-bottom: 0;
+    }
+    .label {
+      color: #9ca3af;
+    }
+    .value {
+      color: #e5e7eb;
+      text-align: right;
+      word-break: break-all;
+    }
+    .error {
+      color: #fca5a5;
+      font-size: 11px;
+      margin-top: 6px;
+      display: none;
+    }
+    button {
+      width: 100%;
+      padding: 8px 10px;
+      border: none;
+      border-radius: 7px;
+      background: #3b82f6;
+      color: #ffffff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button:hover {
+      background: #2563eb;
+    }
+    .hint {
+      margin-top: 10px;
+      font-size: 11px;
+      color: #9ca3af;
+      line-height: 1.4;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">Morph Browser Bridge</div>
+    <div class="badge">
+      <span id="status-dot" class="dot"></span>
+      <span id="status-text">Disconnected</span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row">
+      <span class="label">Endpoint</span>
+      <span id="bridge-url" class="value">http://127.0.0.1:48291</span>
+    </div>
+    <div class="row">
+      <span class="label">Browser</span>
+      <span id="browser-name" class="value">—</span>
+    </div>
+    <div class="row">
+      <span class="label">Last Heartbeat</span>
+      <span id="last-heartbeat" class="value">—</span>
+    </div>
+    <div id="error-box" class="error"></div>
+  </div>
+
+  <button id="reconnect-btn" type="button">Reconnect Now</button>
+
+  <div class="hint">
+    Zero API keys required. Morph uses this local bridge to read and act in background tabs without stealing focus.
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

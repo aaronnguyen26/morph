@@ -1,0 +1,24 @@
+{
+  "manifest_version": 3,
+  "name": "Morph Browser Bridge",
+  "version": "1.0.0",
+  "description": "Zero-key local bridge for Morph to read and act inside background tabs of your logged-in browser.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "activeTab",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Morph Browser Bridge"
+  }
+}
