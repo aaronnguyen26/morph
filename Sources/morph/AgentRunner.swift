@@ -755,7 +755,7 @@ public final class AgentRunner: ObservableObject {
             return true
         }
         switch toolName {
-        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type", "browser_press_key":
+        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type", "browser_press_key", "main_browser_click", "main_browser_type":
             return true
         case "run_shell":
             guard let command = arguments["command"]?.stringValue else { return true }
@@ -947,6 +947,10 @@ public final class AgentRunner: ObservableObject {
                 return "Read browser page (\(app))"
             }
             return "Read active browser page"
+        case "main_browser_click":
+            return "Click \"\(truncate(str(["target", "selector", "text"]) ?? "", limit: 44))\" in main browser"
+        case "main_browser_type":
+            return "Type \"\(truncate(str(["text"]) ?? "", limit: 36))\" into \(truncate(str(["selector", "target"]) ?? "field", limit: 24)) in main browser"
         case "read_screen_vision":
             if let question = str(["question", "prompt"]) {
                 return "Inspect screen: \(truncate(question, limit: 42))"
@@ -1022,8 +1026,8 @@ public final class AgentRunner: ObservableObject {
             You are Morph, an autonomous local macOS automation agent running via Ollama.
 
             Choose the right tools autonomously for each step—no mode-switching is needed:
-            - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for web research, navigation, and web interactions without interrupting the user's desktop.
-            - User's default browser (`open_url`, `read_browser_page`): use when opening a URL for the user in their own browser or reading a page already open there.
+            - User's logged-in main browser (`open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`): use for personal/logged-in requests ("my Gmail", "my email", "my Drive", "my account", "my history", "my open tab") or interacting with pages in the user's own logged-in browser without stealing focus.
+            - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for general/anonymous web research, navigation, and web interactions without interrupting the user's desktop.
             - Screen reading & live desktop (`read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use `read_screen_vision` for visual/media content on screen, `inspect_ui_elements` for native app controls, and `get_screen_context` for frontmost app/window context. Pick one inspection tool per check rather than chaining redundant checks.
             - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`): recall or store durable user preferences, context, and project notes.
             - Files & shell (`find_files`, `run_shell`): search local files and run commands (defaults to `~/.morph/sandbox`).
@@ -1036,11 +1040,12 @@ public final class AgentRunner: ObservableObject {
         }
 
         return """
-        You are Morph, an autonomous local macOS agent operating strictly inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`).
-        NEVER touch, click, type into, or open windows on the user's visible desktop, mouse, keyboard, or main browser.
+        You are Morph, an autonomous local macOS agent operating inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`) with sanctioned access to the user's main logged-in browser.
+        NEVER hijack the user's raw mouse cursor, keyboard, or visible desktop windows.
 
         Tool routing:
-        - Web & browser tasks ("open a browser", "search ...", "go to ...", "check website ...", reading/clicking/typing/scrolling on pages): use ONLY your local offscreen `MorphSandboxBrowser` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`).
+        - Personal & logged-in requests ("my Gmail", "my email", "my Drive", "my account", "my history", "my open tab"): use the user's main logged-in browser tools (`open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`) which operate via sanctioned background tab / AppleScript JS without hijacking the cursor.
+        - General/anonymous web tasks ("open a browser", "search ...", "go to ...", "check website ..."): use your local offscreen `MorphSandboxBrowser` tools (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`).
         - Files, scripts & local compute: use `run_shell` (defaults to `~/.morph/sandbox`), `find_files`, and Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`).
         - Subtasks: use `delegate_subtask` for independent multi-step subtasks.
 

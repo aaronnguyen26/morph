@@ -783,8 +783,21 @@ public enum OSAutomationTools {
         }
     }
 
-    /// Opens a URL in the default browser using `NSWorkspace.shared` (with `/usr/bin/open` fallback).
+    /// Opens a URL in the user's main browser (preferring a background tab without stealing focus
+    /// when supported) using `mainBrowserOpenTab`.
     public static func openURL(_ urlString: String) -> AgentToolResult {
+        mainBrowserOpenTab(urlString, appName: nil, background: true)
+    }
+
+    /// Opens an http, https, mailto, or file URL in the user's main browser.
+    /// For http/https URLs when a Chromium or Safari browser is running, opens a new tab via
+    /// AppleScript without calling `activate` so focus is not stolen. Otherwise uses `/usr/bin/open -g`
+    /// (background launch) with `NSWorkspace.shared.open` fallback.
+    public static func mainBrowserOpenTab(
+        _ urlString: String,
+        appName: String? = nil,
+        background: Bool = true
+    ) -> AgentToolResult {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
@@ -799,23 +812,48 @@ public enum OSAutomationTools {
             return AgentToolResult(success: true, output: "[TestMode] Would open URL '\(url.absoluteString)'.")
         }
 
-        if NSWorkspace.shared.open(url) {
-            return AgentToolResult(success: true, output: "Opened URL: \(url.absoluteString)")
+        if background && (scheme == "http" || scheme == "https") {
+            let env: (frontmostApp: BrowserCandidate?, defaultBrowser: BrowserCandidate?, runningApps: [BrowserCandidate])
+            if Thread.isMainThread {
+                env = MainActor.assumeIsolated { liveBrowserEnvironment() }
+            } else {
+                env = DispatchQueue.main.sync {
+                    MainActor.assumeIsolated { liveBrowserEnvironment() }
+                }
+            }
+
+            if case .success(let target) = resolveBrowserTarget(
+                appName: appName,
+                frontmostApp: env.frontmostApp,
+                defaultBrowser: env.defaultBrowser,
+                runningApps: env.runningApps
+            ), let script = browserOpenTabAppleScript(for: target, urlString: url.absoluteString),
+               MorphAppleScriptRunner.run(script, timeout: 4.0) == "ok" {
+                return AgentToolResult(
+                    success: true,
+                    output: "Opened URL in background tab of \(target.appName): \(url.absoluteString)"
+                )
+            }
         }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = [url.absoluteString]
+        proc.arguments = background ? ["-g", url.absoluteString] : [url.absoluteString]
         do {
             try proc.run()
             proc.waitUntilExit()
             if proc.terminationStatus == 0 {
                 return AgentToolResult(success: true, output: "Opened URL: \(url.absoluteString)")
             }
-            return AgentToolResult(success: false, output: "Failed to open URL '\(url.absoluteString)' (exit \(proc.terminationStatus)).")
         } catch {
-            return AgentToolResult(success: false, output: "Failed to open URL '\(url.absoluteString)': \(error.localizedDescription)")
+            // Fall through to NSWorkspace.shared.open
         }
+
+        if NSWorkspace.shared.open(url) {
+            return AgentToolResult(success: true, output: "Opened URL: \(url.absoluteString)")
+        }
+
+        return AgentToolResult(success: false, output: "Failed to open URL '\(url.absoluteString)'.")
     }
 
     /// Composes an email draft via AppleScript Mail.app or `mailto:` URL fallback.
@@ -1264,6 +1302,12 @@ public enum OSAutomationTools {
             bundleIdentifiers: ["com.kagi.kagimacos"],
             aliases: ["orion"],
             kind: .fallbackOnly
+        ),
+        BrowserDescriptor(
+            appName: "Polar",
+            bundleIdentifiers: ["com.polar.browser"],
+            aliases: ["polar", "polar browser"],
+            kind: .fallbackOnly
         )
     ]
 
@@ -1574,6 +1618,363 @@ public enum OSAutomationTools {
             \(textSection)
             """
         )
+    }
+
+    /// Escapes a string for embedding inside an AppleScript double-quoted string literal.
+    private static func escapeForAppleScriptString(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+    }
+
+    /// Escapes a string for embedding inside a JavaScript single-quoted string literal.
+    private static func escapeForJSString(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+    }
+
+    /// Builds an AppleScript that opens `urlString` in a new tab of `target` without calling `activate`.
+    public static func browserOpenTabAppleScript(for target: BrowserTarget, urlString: String) -> String? {
+        let escaped = escapeForAppleScriptString(urlString)
+        switch target.kind {
+        case .safari:
+            return """
+            tell application "\(target.appName)"
+                try
+                    if (count of windows) = 0 then
+                        make new document with properties {URL:"\(escaped)"}
+                    else
+                        tell front window to make new tab with properties {URL:"\(escaped)"}
+                    end if
+                    return "ok"
+                on error
+                    return "err"
+                end try
+            end tell
+            """
+        case .chromium:
+            return """
+            tell application "\(target.appName)"
+                try
+                    if (count of windows) = 0 then
+                        make new window
+                        set URL of active tab of front window to "\(escaped)"
+                    else
+                        tell front window to make new tab with properties {URL:"\(escaped)"}
+                    end if
+                    return "ok"
+                on error
+                    return "err"
+                end try
+            end tell
+            """
+        case .fallbackOnly:
+            return nil
+        }
+    }
+
+    /// Builds an AppleScript that executes `javascript` in the active tab of `target` without calling `activate`.
+    public static func browserExecuteJSAppleScript(for target: BrowserTarget, javascript: String) -> String? {
+        let escapedJS = escapeForAppleScriptString(javascript)
+        switch target.kind {
+        case .safari:
+            return """
+            tell application "\(target.appName)"
+                if (count of windows) = 0 then return "__NO_WINDOW__"
+                try
+                    set jsResult to do JavaScript "\(escapedJS)" in current tab of front window
+                    if jsResult is missing value then return ""
+                    return jsResult as text
+                on error errMsg number errNum
+                    return "__JS_ERROR__:" & errNum & ":" & errMsg
+                end try
+            end tell
+            """
+        case .chromium:
+            return """
+            tell application "\(target.appName)"
+                if (count of windows) = 0 then return "__NO_WINDOW__"
+                try
+                    set jsResult to execute active tab of front window javascript "\(escapedJS)"
+                    if jsResult is missing value then return ""
+                    return jsResult as text
+                on error errMsg number errNum
+                    return "__JS_ERROR__:" & errNum & ":" & errMsg
+                end try
+            end tell
+            """
+        case .fallbackOnly:
+            return nil
+        }
+    }
+
+    /// Clicks an element (by CSS selector or visible text/label) in the active tab of the user's main browser
+    /// via sanctioned AppleScript JavaScript execution without stealing focus.
+    public static func mainBrowserClick(
+        target selectorOrText: String,
+        appName: String? = nil
+    ) async -> AgentToolResult {
+        let trimmed = selectorOrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AgentToolResult(success: false, output: "Missing non-empty 'target' for main_browser_click.")
+        }
+        if MorphEnvironment.isTestingEnvironment {
+            return AgentToolResult(success: true, output: "[TestMode] Clicked '\(trimmed)' in main browser.")
+        }
+
+        let env = await MainActor.run { liveBrowserEnvironment() }
+        return await mainBrowserClick(
+            target: trimmed,
+            appName: appName,
+            frontmostApp: env.frontmostApp,
+            defaultBrowser: env.defaultBrowser,
+            runningApps: env.runningApps,
+            appleScriptRunner: { script in
+                await Task.detached(priority: .userInitiated) {
+                    MorphAppleScriptRunner.run(script, timeout: 4.0)
+                }.value
+            }
+        )
+    }
+
+    /// Testable core implementation of `mainBrowserClick`.
+    public static func mainBrowserClick(
+        target selectorOrText: String,
+        appName: String? = nil,
+        frontmostApp: BrowserCandidate?,
+        defaultBrowser: BrowserCandidate?,
+        runningApps: [BrowserCandidate],
+        appleScriptRunner: @Sendable (String) async -> String?
+    ) async -> AgentToolResult {
+        let trimmed = selectorOrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AgentToolResult(success: false, output: "Missing non-empty 'target' for main_browser_click.")
+        }
+
+        let escapedTarget = escapeForJSString(trimmed)
+        let js = """
+        (function() {
+            var q = '\(escapedTarget)';
+            var el = null;
+            try { el = document.querySelector(q); } catch (e) {}
+            if (!el) {
+                var lower = q.toLowerCase();
+                var candidates = Array.from(document.querySelectorAll('a, button, [role="button"], input[type="submit"], input[type="button"], [tabindex]'));
+                el = candidates.find(function(c) {
+                    var txt = (c.innerText || c.textContent || c.getAttribute('aria-label') || c.getAttribute('title') || c.value || '').trim().toLowerCase();
+                    return txt === lower;
+                }) || candidates.find(function(c) {
+                    var txt = (c.innerText || c.textContent || c.getAttribute('aria-label') || c.getAttribute('title') || c.value || '').trim().toLowerCase();
+                    return txt.indexOf(lower) !== -1;
+                });
+            }
+            if (!el) return '__NOT_FOUND__';
+            if (typeof el.scrollIntoView === 'function') el.scrollIntoView({block: 'center', inline: 'center'});
+            if (typeof el.focus === 'function') el.focus();
+            el.click();
+            var label = (el.innerText || el.getAttribute('aria-label') || el.tagName || '').trim().slice(0, 60);
+            return 'clicked:' + el.tagName.toLowerCase() + ':' + label;
+        })();
+        """
+
+        return await runMainBrowserJS(
+            javascript: js,
+            appName: appName,
+            frontmostApp: frontmostApp,
+            defaultBrowser: defaultBrowser,
+            runningApps: runningApps,
+            appleScriptRunner: appleScriptRunner,
+            onResult: { result, target in
+                if result == "__NOT_FOUND__" {
+                    return AgentToolResult(success: false, output: "No matching element '\(trimmed)' found in \(target.appName) active tab.")
+                }
+                return AgentToolResult(success: true, output: "Clicked '\(trimmed)' in \(target.appName) (\(result)).")
+            }
+        )
+    }
+
+    /// Types text into an input/textarea/contenteditable element in the active tab of the user's main browser
+    /// via sanctioned AppleScript JavaScript execution without stealing focus.
+    public static func mainBrowserType(
+        selector: String,
+        text: String,
+        submit: Bool = false,
+        appName: String? = nil
+    ) async -> AgentToolResult {
+        let trimmedSelector = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSelector.isEmpty else {
+            return AgentToolResult(success: false, output: "Missing non-empty 'selector' for main_browser_type.")
+        }
+        if MorphEnvironment.isTestingEnvironment {
+            return AgentToolResult(success: true, output: "[TestMode] Typed into '\(trimmedSelector)' in main browser (submit: \(submit)).")
+        }
+
+        let env = await MainActor.run { liveBrowserEnvironment() }
+        return await mainBrowserType(
+            selector: trimmedSelector,
+            text: text,
+            submit: submit,
+            appName: appName,
+            frontmostApp: env.frontmostApp,
+            defaultBrowser: env.defaultBrowser,
+            runningApps: env.runningApps,
+            appleScriptRunner: { script in
+                await Task.detached(priority: .userInitiated) {
+                    MorphAppleScriptRunner.run(script, timeout: 4.0)
+                }.value
+            }
+        )
+    }
+
+    /// Testable core implementation of `mainBrowserType`.
+    public static func mainBrowserType(
+        selector: String,
+        text: String,
+        submit: Bool = false,
+        appName: String? = nil,
+        frontmostApp: BrowserCandidate?,
+        defaultBrowser: BrowserCandidate?,
+        runningApps: [BrowserCandidate],
+        appleScriptRunner: @Sendable (String) async -> String?
+    ) async -> AgentToolResult {
+        let trimmedSelector = selector.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedSelector.isEmpty else {
+            return AgentToolResult(success: false, output: "Missing non-empty 'selector' for main_browser_type.")
+        }
+
+        let escapedSel = escapeForJSString(trimmedSelector)
+        let escapedText = escapeForJSString(text)
+        let submitLiteral = submit ? "true" : "false"
+        let js = """
+        (function() {
+            var q = '\(escapedSel)';
+            var val = '\(escapedText)';
+            var shouldSubmit = \(submitLiteral);
+            var el = null;
+            try { el = document.querySelector(q); } catch (e) {}
+            if (!el) {
+                var lower = q.toLowerCase();
+                var inputs = Array.from(document.querySelectorAll('input, textarea, [contenteditable="true"]'));
+                el = inputs.find(function(c) {
+                    var attrs = [c.getAttribute('placeholder'), c.getAttribute('aria-label'), c.getAttribute('name'), c.id].filter(Boolean).join(' ').toLowerCase();
+                    return attrs.indexOf(lower) !== -1;
+                });
+            }
+            if (!el) return '__NOT_FOUND__';
+            if (typeof el.focus === 'function') el.focus();
+            if (el.isContentEditable) {
+                el.textContent = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+            } else {
+                var proto = el.tagName === 'TEXTAREA' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+                var desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                if (desc && typeof desc.set === 'function') {
+                    desc.set.call(el, val);
+                } else {
+                    el.value = val;
+                }
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            if (shouldSubmit) {
+                el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                if (el.form && typeof el.form.requestSubmit === 'function') {
+                    el.form.requestSubmit();
+                } else if (el.form && typeof el.form.submit === 'function') {
+                    el.form.submit();
+                }
+            }
+            return 'typed:' + el.tagName.toLowerCase();
+        })();
+        """
+
+        return await runMainBrowserJS(
+            javascript: js,
+            appName: appName,
+            frontmostApp: frontmostApp,
+            defaultBrowser: defaultBrowser,
+            runningApps: runningApps,
+            appleScriptRunner: appleScriptRunner,
+            onResult: { result, target in
+                if result == "__NOT_FOUND__" {
+                    return AgentToolResult(success: false, output: "No matching input element '\(trimmedSelector)' found in \(target.appName) active tab.")
+                }
+                return AgentToolResult(success: true, output: "Typed into '\(trimmedSelector)' in \(target.appName) (\(result), submit: \(submit)).")
+            }
+        )
+    }
+
+    private static func runMainBrowserJS(
+        javascript: String,
+        appName: String?,
+        frontmostApp: BrowserCandidate?,
+        defaultBrowser: BrowserCandidate?,
+        runningApps: [BrowserCandidate],
+        appleScriptRunner: @Sendable (String) async -> String?,
+        onResult: (String, BrowserTarget) -> AgentToolResult
+    ) async -> AgentToolResult {
+        let resolution = resolveBrowserTarget(
+            appName: appName,
+            frontmostApp: frontmostApp,
+            defaultBrowser: defaultBrowser,
+            runningApps: runningApps
+        )
+
+        let target: BrowserTarget
+        switch resolution {
+        case .success(let resolved):
+            target = resolved
+        case .failure(let error):
+            return AgentToolResult(success: false, output: error.message)
+        }
+
+        guard let script = browserExecuteJSAppleScript(for: target, javascript: javascript) else {
+            return AgentToolResult(
+                success: false,
+                output: "Direct JavaScript automation is not supported for \(target.appName) (no AppleScript JavaScript dictionary). Use Safari or a Chromium browser (Chrome, Arc, Brave, Edge, Dia, Vivaldi, Opera) with 'Allow JavaScript from Apple Events' enabled, or use MorphSandboxBrowser (`browser_open` / `browser_click` / `browser_type`)."
+            )
+        }
+
+        guard let output = await appleScriptRunner(script) else {
+            return AgentToolResult(
+                success: false,
+                output: "Failed to run JavaScript in \(target.appName) via AppleScript."
+            )
+        }
+
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "__NO_WINDOW__" {
+            return AgentToolResult(success: false, output: "\(target.appName) has no open windows.")
+        }
+        if trimmed.hasPrefix("__JS_ERROR__:") {
+            let detail = String(trimmed.dropFirst("__JS_ERROR__:".count))
+            let lower = detail.lowercased()
+            if lower.contains("allow javascript from apple events")
+                || lower.contains("apple events")
+                || lower.contains("not allowed")
+                || lower.contains("-1728")
+                || lower.contains("-10004") {
+                if target.kind == .safari {
+                    return AgentToolResult(
+                        success: false,
+                        output: "JavaScript from Apple Events is disabled in Safari. Enable Develop > Allow JavaScript from Apple Events in Safari and retry."
+                    )
+                }
+                return AgentToolResult(
+                    success: false,
+                    output: "JavaScript from Apple Events is disabled in \(target.appName). Enable View > Developer > Allow JavaScript from Apple Events in \(target.appName) and retry."
+                )
+            }
+            return AgentToolResult(success: false, output: "JavaScript error in \(target.appName): \(detail)")
+        }
+
+        return onResult(trimmed, target)
     }
 
     private static func fallbackReadBrowserWithoutAppleScript(browserName: String) async -> AgentToolResult {

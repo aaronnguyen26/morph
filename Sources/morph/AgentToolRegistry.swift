@@ -190,13 +190,39 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_browser_page",
-            description: "Read the active tab's URL, title, and visible page text from the user's main browser (frontmost browser if active, or configured default browser: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox, Zen, etc.), falling back to Accessibility/screen reading when AppleScript JS is unsupported. For Morph's own isolated background browser, use browser_read instead.",
+            description: "Read the active tab's URL, title, and visible page text from the user's main logged-in browser (frontmost browser if active, or configured default browser: Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Polar, Firefox, Zen, etc.), falling back to Accessibility/screen reading when AppleScript JS is unsupported. For Morph's own isolated background browser, use browser_read instead.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (e.g. Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Firefox). Defaults to the frontmost browser or configured default browser.")])
+                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (e.g. Google Chrome, Arc, Brave Browser, Microsoft Edge, Dia, Vivaldi, Opera, Safari, Polar, Firefox). Defaults to the frontmost browser or configured default browser.")])
                 ]),
                 "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "main_browser_click",
+            description: "Click a link, button, or element in the active tab of the user's main logged-in browser (Chromium/Safari) via sanctioned AppleScript JavaScript without stealing focus. Requires 'Allow JavaScript from Apple Events' to be enabled. For Morph's isolated offscreen browser, use browser_click.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object(["type": .string("string"), "description": .string("CSS selector, visible text, or aria-label of the element to click.")]),
+                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (defaults to frontmost or configured default browser).")])
+                ]),
+                "required": .array([.string("target")])
+            ])
+        ),
+        ToolSpec(
+            name: "main_browser_type",
+            description: "Type text into an input, textarea, or contenteditable field in the active tab of the user's main logged-in browser (Chromium/Safari) via sanctioned AppleScript JavaScript without stealing focus, and optionally submit. Requires 'Allow JavaScript from Apple Events' to be enabled. For Morph's isolated offscreen browser, use browser_type.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "selector": .object(["type": .string("string"), "description": .string("CSS selector, placeholder, aria-label, or name of the input field.")]),
+                    "text": .object(["type": .string("string"), "description": .string("Text to enter into the field.")]),
+                    "submit": .object(["type": .string("boolean"), "description": .string("Whether to submit/press Enter after typing (default: false).")]),
+                    "app_name": .object(["type": .string("string"), "description": .string("Optional browser name (defaults to frontmost or configured default browser).")])
+                ]),
+                "required": .array([.string("selector"), .string("text")])
             ])
         ),
         ToolSpec(
@@ -396,8 +422,9 @@ public enum AgentToolRegistry {
         )
     ]
 
-    /// Foreground desktop-hijacking and user-browser tools that must never be
-    /// exposed in Morph's default isolated sandbox toolset.
+    /// Foreground desktop-hijacking tools (raw cursor/keyboard/app/AX) that must stay
+    /// gated behind `allowUserDesktop`. Sanctioned main-browser tools (`open_url`,
+    /// `read_browser_page`, `main_browser_click`, `main_browser_type`) are exposed by default.
     public static let userDesktopToolNames: Set<String> = [
         "mouse_move",
         "mouse_click",
@@ -406,8 +433,6 @@ public enum AgentToolRegistry {
         "type_text",
         "press_key",
         "open_app",
-        "open_url",
-        "read_browser_page",
         "inspect_ui_elements"
     ]
 
@@ -645,6 +670,22 @@ public enum AgentToolRegistry {
         case "read_browser_page":
             let appName = stringArg(arguments, keys: ["app_name", "appName"])
             return await OSAutomationTools.readBrowserPage(appName: appName)
+
+        case "main_browser_click":
+            guard let target = stringArg(arguments, keys: ["target", "selector", "text"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'target' for main_browser_click.")
+            }
+            let appName = stringArg(arguments, keys: ["app_name", "appName"])
+            return await OSAutomationTools.mainBrowserClick(target: target, appName: appName)
+
+        case "main_browser_type":
+            guard let selector = stringArg(arguments, keys: ["selector", "target"]),
+                  let text = stringArg(arguments, keys: ["text"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameters 'selector' and 'text' for main_browser_type.")
+            }
+            let submit = boolArg(arguments, keys: ["submit"]) ?? false
+            let appName = stringArg(arguments, keys: ["app_name", "appName"])
+            return await OSAutomationTools.mainBrowserType(selector: selector, text: text, submit: submit, appName: appName)
 
         case "read_screen_vision":
             let question = stringArg(arguments, keys: ["question", "prompt"])
