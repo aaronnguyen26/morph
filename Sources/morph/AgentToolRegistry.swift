@@ -364,6 +364,90 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "calendar_list",
+            description: "List upcoming Apple Calendar and Google Calendar events directly via Morph's Calendar connector (no browser needed).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "days_ahead": .object(["type": .string("integer"), "description": .string("Number of days ahead to fetch events for (default: 7).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "calendar_create",
+            description: "Create a new Apple Calendar event directly via Morph's Calendar connector.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "title": .object(["type": .string("string"), "description": .string("Title/summary of the calendar event.")]),
+                    "start_iso": .object(["type": .string("string"), "description": .string("Event start time in ISO 8601 format (e.g. '2026-12-16T10:00:00-08:00').")]),
+                    "end_iso": .object(["type": .string("string"), "description": .string("Event end time in ISO 8601 format (e.g. '2026-12-16T11:00:00-08:00').")]),
+                    "notes": .object(["type": .string("string"), "description": .string("Optional event notes or description.")])
+                ]),
+                "required": .array([.string("title"), .string("start_iso"), .string("end_iso")])
+            ])
+        ),
+        ToolSpec(
+            name: "reminders_list",
+            description: "List Apple Reminders directly via Morph's Reminders connector (no browser needed).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "include_completed": .object(["type": .string("boolean"), "description": .string("Whether to include completed reminders (default: false).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "reminders_create",
+            description: "Create a new Apple Reminder directly via Morph's Reminders connector.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "title": .object(["type": .string("string"), "description": .string("Title of the reminder.")]),
+                    "due_iso": .object(["type": .string("string"), "description": .string("Optional due date/time in ISO 8601 format.")]),
+                    "notes": .object(["type": .string("string"), "description": .string("Optional reminder notes.")])
+                ]),
+                "required": .array([.string("title")])
+            ])
+        ),
+        ToolSpec(
+            name: "gmail_search",
+            description: "Search the user's Gmail messages directly via Google OAuth API (no browser login wall).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Gmail search query (e.g. 'from:alice subject:invoice', or empty for recent messages).")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of messages to return (default: 10).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "gmail_read",
+            description: "Read the full headers and body of a specific Gmail message by ID via Google OAuth API.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "id": .object(["type": .string("string"), "description": .string("Gmail message ID returned by gmail_search.")])
+                ]),
+                "required": .array([.string("id")])
+            ])
+        ),
+        ToolSpec(
+            name: "drive_search",
+            description: "Search the user's Google Drive files directly via Google OAuth API (no browser login wall).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("File name or content search query (or empty for recent files).")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of files to return (default: 15).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
             name: "brain_remember",
             description: "Save a persistent fact, user preference, project note, or insight into Morph's local Second Brain (~/.morph/brain/) so it is remembered across future tasks.",
             parameters: .object([
@@ -604,6 +688,16 @@ public enum AgentToolRegistry {
             )
         }
 
+        if let connector = requiredConnector(for: toolName) {
+            let isEnabled = await MainActor.run { ConnectorsStore.shared.isEnabled(connector) }
+            if !isEnabled {
+                return AgentToolResult(
+                    success: false,
+                    output: "Connector '\(connector.displayName)' is currently turned off. Open Connectors & Settings (⌘,) and flip the '\(connector.displayName)' switch to enable '\(toolName)'."
+                )
+            }
+        }
+
         switch toolName {
         case "mouse_move":
             guard let x = doubleArg(arguments, keys: ["x"]),
@@ -805,6 +899,91 @@ public enum AgentToolRegistry {
                 limit: limit
             )
 
+        case "calendar_list":
+            let daysAhead = intArg(arguments, keys: ["days_ahead", "daysAhead"]) ?? 7
+            do {
+                let output = try await NativeConnectorsService.shared.listCalendarEvents(daysAhead: daysAhead)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Calendar list failed: \(error.localizedDescription)")
+            }
+
+        case "calendar_create":
+            guard let title = stringArg(arguments, keys: ["title", "summary"]),
+                  let startISO = stringArg(arguments, keys: ["start_iso", "startISO", "start"]),
+                  let endISO = stringArg(arguments, keys: ["end_iso", "endISO", "end"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('title', 'start_iso', 'end_iso') for calendar_create.")
+            }
+            let notes = stringArg(arguments, keys: ["notes", "description"])
+            do {
+                let output = try await NativeConnectorsService.shared.createCalendarEvent(
+                    title: title,
+                    startISO: startISO,
+                    endISO: endISO,
+                    notes: notes
+                )
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Calendar event creation failed: \(error.localizedDescription)")
+            }
+
+        case "reminders_list":
+            let includeCompleted = boolArg(arguments, keys: ["include_completed", "includeCompleted"]) ?? false
+            do {
+                let output = try await NativeConnectorsService.shared.listReminders(includeCompleted: includeCompleted)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Reminders list failed: \(error.localizedDescription)")
+            }
+
+        case "reminders_create":
+            guard let title = stringArg(arguments, keys: ["title"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameter 'title' for reminders_create.")
+            }
+            let dueISO = stringArg(arguments, keys: ["due_iso", "dueISO", "due"])
+            let notes = stringArg(arguments, keys: ["notes"])
+            do {
+                let output = try await NativeConnectorsService.shared.createReminder(
+                    title: title,
+                    dueISO: dueISO,
+                    notes: notes
+                )
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Reminder creation failed: \(error.localizedDescription)")
+            }
+
+        case "gmail_search":
+            let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
+            let limit = intArg(arguments, keys: ["limit"]) ?? 10
+            do {
+                let output = try await NativeConnectorsService.shared.searchGmail(query: query, limit: limit)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Gmail search failed: \(error.localizedDescription)")
+            }
+
+        case "gmail_read":
+            guard let id = stringArg(arguments, keys: ["id", "message_id", "messageId"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameter 'id' for gmail_read.")
+            }
+            do {
+                let output = try await NativeConnectorsService.shared.readGmailMessage(id: id)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Gmail read failed: \(error.localizedDescription)")
+            }
+
+        case "drive_search":
+            let query = stringArg(arguments, keys: ["query", "q"]) ?? ""
+            let limit = intArg(arguments, keys: ["limit"]) ?? 15
+            do {
+                let output = try await NativeConnectorsService.shared.searchDriveFiles(query: query, limit: limit)
+                return AgentToolResult(success: true, output: output)
+            } catch {
+                return AgentToolResult(success: false, output: "Google Drive search failed: \(error.localizedDescription)")
+            }
+
         case "brain_remember":
             guard let topic = stringArg(arguments, keys: ["topic", "key"]),
                   let content = stringArg(arguments, keys: ["content", "value", "note"]) else {
@@ -882,6 +1061,27 @@ public enum AgentToolRegistry {
 
         default:
             return AgentToolResult(success: false, output: "Unknown tool '\(toolName)'.")
+        }
+    }
+
+    // MARK: - Connector Gating Helper
+
+    private static func requiredConnector(for toolName: String) -> ConnectorID? {
+        switch toolName {
+        case "browser_history", "browser_bookmarks":
+            return .browserData
+        case "read_screen_vision":
+            return .screenVision
+        case "gmail_search", "gmail_read":
+            return .gmail
+        case "drive_search":
+            return .googleDrive
+        case "calendar_list", "calendar_create":
+            return .calendar
+        case "reminders_list", "reminders_create":
+            return .reminders
+        default:
+            return nil
         }
     }
 

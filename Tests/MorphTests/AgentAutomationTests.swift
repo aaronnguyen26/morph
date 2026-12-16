@@ -184,6 +184,13 @@ final class AgentAutomationTests: XCTestCase {
             "browser_snapshot",
             "browser_history",
             "browser_bookmarks",
+            "calendar_list",
+            "calendar_create",
+            "reminders_list",
+            "reminders_create",
+            "gmail_search",
+            "gmail_read",
+            "drive_search",
             "read_browser_page",
             "brain_remember",
             "brain_recall",
@@ -323,6 +330,13 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_read", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_history", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_bookmarks", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "calendar_list", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "calendar_create", arguments: ["title": .string("Sync"), "start_iso": .string("2026-12-16T10:00:00Z"), "end_iso": .string("2026-12-16T11:00:00Z")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "reminders_list", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "reminders_create", arguments: ["title": .string("Buy milk")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_search", arguments: ["query": .string("invoice")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_read", arguments: ["id": .string("msg-1")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "drive_search", arguments: ["query": .string("roadmap")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "compose_email",
@@ -1679,6 +1693,43 @@ final class AgentAutomationTests: XCTestCase {
         let bookmarksToolOut = MorphBrowserDataBridge.formatBookmarksToolResult(profile: "Work", roots: roots)
         XCTAssertTrue(bookmarksToolOut.success)
         XCTAssertTrue(bookmarksToolOut.output.contains("https://linear.app"))
+    }
+
+    func testConnectorBackedToolsRespectConnectorsStoreToggles() async {
+        // Ensure calendar, reminders, gmail, googleDrive are disabled
+        for id in [ConnectorID.calendar, .reminders, .gmail, .googleDrive] {
+            await ConnectorsStore.shared.setEnabled(id, enabled: false)
+        }
+
+        let gatedTools: [(String, [String: JSONValue])] = [
+            ("calendar_list", [:]),
+            ("calendar_create", ["title": .string("Sync"), "start_iso": .string("2026-12-16T10:00:00Z"), "end_iso": .string("2026-12-16T11:00:00Z")]),
+            ("reminders_list", [:]),
+            ("reminders_create", ["title": .string("Buy milk")]),
+            ("gmail_search", ["query": .string("test")]),
+            ("gmail_read", ["id": .string("123")]),
+            ("drive_search", ["query": .string("notes")])
+        ]
+
+        for (toolName, args) in gatedTools {
+            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args)
+            XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
+            XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
+        }
+
+        // Verify browserData and screenVision tools also respect ConnectorsStore toggles
+        await ConnectorsStore.shared.setEnabled(.browserData, enabled: false)
+        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: false)
+
+        for toolName in ["browser_history", "browser_bookmarks", "read_screen_vision"] {
+            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: [:] as [String: JSONValue])
+            XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
+            XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
+        }
+
+        // Restore default enabled states for browserData and screenVision
+        await ConnectorsStore.shared.setEnabled(.browserData, enabled: true)
+        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: true)
     }
 }
 
