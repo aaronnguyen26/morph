@@ -87,32 +87,28 @@ public struct ConnectorsSettingsView: View {
             Spacer()
 
             if let email = store.googleAccountEmail, !email.isEmpty {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(Color.green)
-                        .frame(width: 6, height: 6)
+                HStack(spacing: 8) {
                     Text(email)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11.5, weight: .regular))
                         .foregroundColor(theme.textSecondary)
                         .lineLimit(1)
                     Button("Sign Out") {
                         store.signOutGoogle()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
-                    .padding(.leading, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(theme.cardBackground)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                )
             }
         }
     }
@@ -122,13 +118,28 @@ public struct ConnectorsSettingsView: View {
     private var connectorsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Zero-Key Integrations")
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundColor(theme.textSecondary)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.textTertiary)
                 .padding(.horizontal, 2)
 
-            ForEach(Self.zeroKeyConnectors) { connector in
-                connectorRow(for: connector)
+            VStack(spacing: 0) {
+                ForEach(Array(Self.zeroKeyConnectors.enumerated()), id: \.element.id) { index, connector in
+                    connectorRow(for: connector)
+                    if index < Self.zeroKeyConnectors.count - 1 {
+                        Divider()
+                            .overlay(theme.hairlineSubtle)
+                            .padding(.leading, 54)
+                    }
+                }
             }
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(theme.cardBackground)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+            )
         }
     }
 
@@ -139,17 +150,17 @@ public struct ConnectorsSettingsView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Image(systemName: connector.systemImage)
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundColor(isEnabled ? theme.textPrimary : theme.textTertiary)
-                    .frame(width: 30, height: 30)
+                    .frame(width: 28, height: 28)
                     .background(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
                             .fill(theme.cardBackgroundSubtle)
                     )
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(connector.displayName)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.textPrimary)
                     Text(connector.subtitle)
                         .font(.system(size: 11.5))
@@ -159,7 +170,10 @@ public struct ConnectorsSettingsView: View {
 
                 Spacer(minLength: 8)
 
-                statusBadge(for: connector, status: status)
+                if case .connecting = status {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
 
                 Toggle("", isOn: toggleBinding(for: connector))
                     .toggleStyle(.switch)
@@ -171,20 +185,31 @@ public struct ConnectorsSettingsView: View {
                 HStack(spacing: 8) {
                     Text(extBridge.isConnected
                          ? "Live in \(extBridge.connectedBrowser ?? "browser") — background tabs ready."
-                         : "Load unpacked extension folder in Chrome/Polar Extensions (Developer mode).")
+                         : "Load unpacked extension folder in Chrome Extensions (Developer mode).")
                         .font(.system(size: 11))
-                        .foregroundColor(extBridge.isConnected ? theme.textSecondary : .orange)
+                        .foregroundColor(extBridge.isConnected ? theme.textSecondary : theme.semanticWarning)
                         .lineLimit(2)
 
                     Spacer()
 
-                    Button(copiedExtensionPath ? "Copied!" : "Copy Extension Folder") {
+                    Button(copiedExtensionPath ? "Copied" : "Copy Extension Folder") {
                         copyExtensionFolderPath()
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
                 }
-                .padding(.leading, 42)
+                .padding(.leading, 40)
             } else if let detailMessage = actionDetailMessage(for: status) {
                 HStack(spacing: 8) {
                     Text(detailMessage)
@@ -198,23 +223,26 @@ public struct ConnectorsSettingsView: View {
                         Button(actionButtonTitle(for: status)) {
                             Task { await store.connect(connector) }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(theme.inactivePillBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        )
                     }
                 }
-                .padding(.leading, 42)
+                .padding(.leading, 40)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(theme.cardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-        )
     }
 
     private func toggleBinding(for connector: ConnectorID) -> Binding<Bool> {
@@ -225,50 +253,6 @@ public struct ConnectorsSettingsView: View {
                     await store.setEnabled(connector, enabled: newValue)
                 }
             }
-        )
-    }
-
-    @ViewBuilder
-    private func statusBadge(for connector: ConnectorID, status: ConnectorStatus) -> some View {
-        switch status {
-        case .off:
-            badgePill(text: "Off", dotColor: theme.textTertiary, textColor: theme.textTertiary)
-        case .connecting:
-            HStack(spacing: 5) {
-                ProgressView()
-                    .controlSize(.mini)
-                Text("Connecting")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(theme.textSecondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Capsule(style: .continuous).fill(theme.badgeBackground))
-        case .connected:
-            badgePill(text: "Connected", dotColor: .green, textColor: theme.badgeText)
-        case .needsSetup(let reason):
-            let badgeText = connector == .browserExtension && !reason.isEmpty ? reason : "Permission Needed"
-            badgePill(text: badgeText, dotColor: .orange, textColor: .orange)
-        case .error:
-            badgePill(text: "Error", dotColor: .red, textColor: .red)
-        }
-    }
-
-    private func badgePill(text: String, dotColor: Color, textColor: Color) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-            Text(text)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(textColor)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
-        .background(
-            Capsule(style: .continuous)
-                .fill(theme.badgeBackground)
         )
     }
 
@@ -288,9 +272,9 @@ public struct ConnectorsSettingsView: View {
     private func detailColor(for status: ConnectorStatus) -> Color {
         switch status {
         case .needsSetup:
-            return .orange
+            return theme.semanticWarning
         case .error:
-            return .red
+            return theme.semanticError
         default:
             return theme.textSecondary
         }
@@ -320,37 +304,50 @@ public struct ConnectorsSettingsView: View {
 
     private var googleOAuthAdvancedSection: some View {
         DisclosureGroup(isExpanded: $isOAuthAdvancedExpanded) {
-            VStack(alignment: .leading, spacing: 10) {
-                ForEach(Self.oauthConnectors) { connector in
+            VStack(alignment: .leading, spacing: 0) {
+                Divider()
+                    .overlay(theme.hairlineSubtle)
+                    .padding(.top, 8)
+
+                ForEach(Array(Self.oauthConnectors.enumerated()), id: \.element.id) { index, connector in
                     connectorRow(for: connector)
+                    if index < Self.oauthConnectors.count - 1 {
+                        Divider()
+                            .overlay(theme.hairlineSubtle)
+                            .padding(.leading, 54)
+                    }
                 }
 
+                Divider()
+                    .overlay(theme.hairlineSubtle)
+
                 oauthSetupSection
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
             }
-            .padding(.top, 10)
         } label: {
             HStack(spacing: 8) {
                 Image(systemName: "key.fill")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.textSecondary)
                 Text("Google OAuth (Optional API Key)")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                 Spacer()
                 Text(store.googleAccountEmail ?? (GoogleOAuthConnector.shared.hasClientCredentials() ? "Configured" : "Optional"))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(store.googleAccountEmail != nil ? .green : theme.textTertiary)
+                    .foregroundColor(store.googleAccountEmail != nil ? theme.textPrimary : theme.textTertiary)
                     .lineLimit(1)
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
         .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(theme.cardBackground)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(theme.hairlineBorder, lineWidth: 1)
         )
     }
@@ -396,16 +393,34 @@ public struct ConnectorsSettingsView: View {
                     Button("Save to Keychain") {
                         saveOAuthClientConfig()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(theme.activePillText)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.activePillBackground.opacity(clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1.0))
+                    )
                     .disabled(clientIdInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
 
                     if GoogleOAuthConnector.shared.hasClientCredentials() {
                         Button("Clear Saved Client") {
                             clearOAuthClientConfig()
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(theme.inactivePillBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        )
                     }
 
                     Spacer()
@@ -414,7 +429,7 @@ public struct ConnectorsSettingsView: View {
                 if let feedback = oauthFeedback, !feedback.isEmpty {
                     Text(feedback)
                         .font(.system(size: 11))
-                        .foregroundColor(oauthFeedbackIsError ? .red : .green)
+                        .foregroundColor(oauthFeedbackIsError ? theme.semanticError : theme.textSecondary)
                 }
             }
             .padding(.top, 8)
@@ -424,24 +439,14 @@ public struct ConnectorsSettingsView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.textSecondary)
                 Text("Google OAuth Client Setup")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                 Spacer()
                 Text(GoogleOAuthConnector.shared.hasClientCredentials() ? "Configured" : "Not Set")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(GoogleOAuthConnector.shared.hasClientCredentials() ? .green : theme.textTertiary)
+                    .foregroundColor(GoogleOAuthConnector.shared.hasClientCredentials() ? theme.textPrimary : theme.textTertiary)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .background(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .fill(theme.cardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-        )
     }
 
     private func loadExistingClientID() {

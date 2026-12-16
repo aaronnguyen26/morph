@@ -82,7 +82,7 @@ public final class NotchPanel: NSPanel {
         if self.frame != newFrame {
             if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.18
+                    context.duration = 0.20
                     context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                     context.allowsImplicitAnimation = true
                     self.animator().setFrame(newFrame, display: true)

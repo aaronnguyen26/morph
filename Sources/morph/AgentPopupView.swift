@@ -6,6 +6,7 @@ public struct AgentPopupView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var agentRunner: AgentRunner
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
+    @ObservedObject private var theme = MorphTheme.shared
     var onClose: () -> Void
 
     @State private var promptText: String = ""
@@ -39,11 +40,11 @@ public struct AgentPopupView: View {
     public var body: some View {
         VStack(spacing: 0) {
             commandBar
-                .frame(height: isIdle ? MorphController.agentPopupCompactHeight : 54)
+                .frame(height: isIdle ? MorphController.agentPopupCompactHeight : 52)
 
             if !isIdle {
                 Divider()
-                    .overlay(borderHairline)
+                    .overlay(theme.hairlineSubtle)
 
                 activeContent
             }
@@ -51,10 +52,11 @@ public struct AgentPopupView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(popupBackground)
         .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(borderHairline, lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             if agentRunner.availableModels.isEmpty {
                 Task { await agentRunner.refreshModels() }
@@ -71,30 +73,13 @@ public struct AgentPopupView: View {
         }
     }
 
-    // MARK: - Styling (pinned to darkAqua HUD appearance for consistent legibility)
+    // MARK: - Styling
 
     private var popupBackground: some View {
-        VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow)
-    }
-
-    private var borderHairline: Color {
-        Color.white.opacity(0.12)
-    }
-
-    private var primaryText: Color {
-        Color.white.opacity(0.94)
-    }
-
-    private var secondaryText: Color {
-        Color.white.opacity(0.56)
-    }
-
-    private var tertiaryText: Color {
-        Color.white.opacity(0.38)
-    }
-
-    private var subtleHoverFill: Color {
-        Color.white.opacity(0.08)
+        ZStack {
+            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, isDark: theme.isDark)
+            theme.canvasBackground.opacity(theme.isDark ? 0.84 : 0.90)
+        }
     }
 
     // MARK: - Command Bar
@@ -106,7 +91,7 @@ public struct AgentPopupView: View {
             TextField("Ask Morph to do anything...", text: $promptText)
                 .textFieldStyle(.plain)
                 .font(.system(size: 15.5, weight: .regular))
-                .foregroundColor(primaryText)
+                .foregroundColor(theme.textPrimary)
                 .focused($isPromptFocused)
                 .onSubmit {
                     if !agentRunner.isRunning {
@@ -115,25 +100,29 @@ public struct AgentPopupView: View {
                 }
 
             if agentRunner.isRunning {
+                Text("Esc to hide")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundColor(theme.textTertiary)
+
                 Button {
                     agentRunner.cancel()
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "stop.fill")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 8.5, weight: .semibold))
                         Text("Stop")
                             .font(.system(size: 11, weight: .medium))
                     }
-                    .foregroundColor(primaryText)
+                    .foregroundColor(theme.textPrimary)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(subtleHoverFill)
+                            .fill(theme.inactivePillBackground)
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(borderHairline, lineWidth: 1)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -144,18 +133,16 @@ public struct AgentPopupView: View {
                 } label: {
                     Text("Clear")
                         .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(secondaryText)
+                        .foregroundColor(theme.textSecondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(subtleHoverFill.opacity(0.6))
+                                .fill(theme.inactivePillBackground)
                         )
                 }
                 .buttonStyle(.plain)
                 .help("Clear results")
-            } else {
-                modelBadge
             }
 
             settingsButton
@@ -166,45 +153,20 @@ public struct AgentPopupView: View {
     @ViewBuilder
     private var statusLeadingIcon: some View {
         if agentRunner.pendingApproval != nil {
-            Image(systemName: "exclamationmark.shield.fill")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(.orange)
-                .frame(width: 18, height: 18)
+            Image(systemName: "exclamationmark.shield")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(theme.semanticWarning)
+                .frame(width: 16, height: 16)
         } else if agentRunner.isRunning {
             ProgressView()
                 .controlSize(.small)
-                .frame(width: 18, height: 18)
+                .frame(width: 16, height: 16)
         } else {
             Image(systemName: "sparkles")
                 .font(.system(size: 13.5, weight: .medium))
-                .foregroundColor(secondaryText)
-                .frame(width: 18, height: 18)
+                .foregroundColor(theme.textSecondary)
+                .frame(width: 16, height: 16)
         }
-    }
-
-    private var modelBadge: some View {
-        let label: String = {
-            if !agentRunner.selectedModel.isEmpty {
-                return agentRunner.selectedModel
-            }
-            return agentRunner.isOllamaReachable ? "No model" : "Offline"
-        }()
-
-        return HStack(spacing: 5) {
-            Circle()
-                .fill(agentRunner.isOllamaReachable ? Color.green.opacity(0.85) : Color.white.opacity(0.28))
-                .frame(width: 5, height: 5)
-            Text(label)
-                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                .foregroundColor(tertiaryText)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3)
-        .background(
-            Capsule(style: .continuous)
-                .fill(Color.white.opacity(0.05))
-        )
     }
 
     private var settingsButton: some View {
@@ -213,12 +175,9 @@ public struct AgentPopupView: View {
         } label: {
             Image(systemName: "gearshape")
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(tertiaryText)
-                .frame(width: 24, height: 24)
-                .background(
-                    Circle()
-                        .fill(Color.white.opacity(0.05))
-                )
+                .foregroundColor(theme.textTertiary)
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help("Connectors & Settings (⌘,)")
@@ -257,42 +216,25 @@ public struct AgentPopupView: View {
         VStack(spacing: 0) {
             if let approval = agentRunner.pendingApproval {
                 inlineApprovalRow(approval)
-                Divider().overlay(borderHairline)
+                Divider().overlay(theme.hairlineSubtle)
             }
 
             if let error = agentRunner.errorMessage, !error.isEmpty {
                 inlineErrorRow(error)
-                Divider().overlay(borderHairline)
+                Divider().overlay(theme.hairlineSubtle)
             }
 
             if shouldShowMiniBrowserBar {
                 miniBrowserCard
-                Divider().overlay(borderHairline)
+                Divider().overlay(theme.hairlineSubtle)
             }
 
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        if !agentRunner.steps.isEmpty {
-                            executionHeader
-                        }
-
                         ForEach(agentRunner.steps) { step in
                             stepRow(step)
                                 .id(step.id)
-                        }
-
-                        if agentRunner.isRunning && agentRunner.pendingApproval == nil {
-                            HStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.mini)
-                                Text("Morph is working · Esc to hide")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(secondaryText)
-                            }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 8)
-                            .id("running-indicator")
                         }
 
                         if let answer = agentRunner.finalAnswer, !answer.isEmpty {
@@ -319,25 +261,6 @@ public struct AgentPopupView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private var executionHeader: some View {
-        let total = agentRunner.steps.count
-        let completed = agentRunner.steps.filter { $0.status == .succeeded }.count
-        let label = agentRunner.isRunning
-            ? "Plan & Tool Execution · Step \(total)"
-            : "Execution Log · \(completed)/\(total) succeeded"
-
-        return HStack(spacing: 6) {
-            Text(label)
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(tertiaryText)
-                .textCase(.uppercase)
-            Spacer()
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 2)
-        .padding(.bottom, 4)
     }
 
     private var hasActiveBrowserStep: Bool {
@@ -367,36 +290,22 @@ public struct AgentPopupView: View {
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "macwindow.on.rectangle")
+                Image(systemName: "macwindow")
                     .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(secondaryText)
+                    .foregroundColor(theme.textSecondary)
                     .frame(width: 16, height: 16)
 
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: 6) {
-                        Text(titleText)
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(primaryText)
-                            .lineLimit(1)
+                Text(titleText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .lineLimit(1)
 
-                        Text("Mini-Computer")
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundColor(tertiaryText)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(Color.white.opacity(0.06))
-                            )
-                    }
-
-                    if let url = sandboxBrowser.currentURL, !url.isEmpty {
-                        Text(url)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundColor(tertiaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                if let url = sandboxBrowser.currentURL, !url.isEmpty {
+                    Text(url)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(theme.textTertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
 
                 Spacer(minLength: 8)
@@ -416,28 +325,24 @@ public struct AgentPopupView: View {
                     HStack(spacing: 4) {
                         Image(systemName: sandboxBrowser.isInteractiveWindowPresented
                               ? "xmark.circle"
-                              : (highlightSignIn ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle.badge.checkmark"))
-                            .font(.system(size: 9.5, weight: .semibold))
+                              : (highlightSignIn ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle"))
+                            .font(.system(size: 9.5, weight: .medium))
                         Text(sandboxBrowser.isInteractiveWindowPresented
                              ? "Close Window"
                              : (highlightSignIn ? "Sign In Required" : "Sign In"))
                             .font(.system(size: 10.5, weight: highlightSignIn ? .semibold : .medium))
                     }
-                    .foregroundColor((sandboxBrowser.isInteractiveWindowPresented || highlightSignIn) ? primaryText : secondaryText)
+                    .foregroundColor((sandboxBrowser.isInteractiveWindowPresented || highlightSignIn) ? theme.textPrimary : theme.textSecondary)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(
-                                sandboxBrowser.isInteractiveWindowPresented
-                                    ? Color.white.opacity(0.14)
-                                    : (highlightSignIn ? Color.orange.opacity(0.26) : subtleHoverFill)
-                            )
+                            .fill(sandboxBrowser.isInteractiveWindowPresented ? theme.cardBackgroundElevated : theme.inactivePillBackground)
                     )
                     .overlay(
                         Capsule(style: .continuous)
                             .strokeBorder(
-                                highlightSignIn ? Color.orange.opacity(0.55) : borderHairline,
+                                highlightSignIn ? theme.semanticWarning.opacity(0.65) : theme.hairlineBorder,
                                 lineWidth: 1
                             )
                     )
@@ -451,71 +356,53 @@ public struct AgentPopupView: View {
                             isBrowserScreenExpanded.toggle()
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: isBrowserScreenExpanded ? "chevron.up" : "chevron.down")
-                                .font(.system(size: 9, weight: .semibold))
-                            Text(isBrowserScreenExpanded ? "Hide Screen" : "Show Screen")
-                                .font(.system(size: 10.5, weight: .medium))
-                        }
-                        .foregroundColor(secondaryText)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(subtleHoverFill)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(borderHairline, lineWidth: 1)
-                        )
+                        Image(systemName: isBrowserScreenExpanded ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.textSecondary)
+                            .frame(width: 22, height: 22)
+                            .background(
+                                Circle()
+                                    .fill(theme.inactivePillBackground)
+                            )
                     }
                     .buttonStyle(.plain)
+                    .help(isBrowserScreenExpanded ? "Hide browser preview" : "Show browser preview")
                 }
             }
+            .frame(height: 24)
 
             if isBrowserScreenExpanded {
                 if let snapshot = sandboxBrowser.lastSnapshotImage {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.black.opacity(0.35))
+                        theme.canvasSecondary
 
                         Image(nsImage: snapshot)
                             .resizable()
                             .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 240)
+                    .frame(height: 180)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(borderHairline, lineWidth: 1)
-                    )
                 } else if sandboxBrowser.isBusy {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.black.opacity(0.28))
+                        theme.canvasSecondary
 
                         VStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
                             Text("Loading Morph Local Browser...")
                                 .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(secondaryText)
+                                .foregroundColor(theme.textSecondary)
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 240)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(borderHairline, lineWidth: 1)
-                    )
+                    .frame(height: 180)
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.white.opacity(0.03))
+        .padding(.vertical, 10)
     }
 
     // MARK: - Approval Bar
@@ -525,35 +412,37 @@ public struct AgentPopupView: View {
         let meta = ToolPresentation.metadata(for: approval.toolName)
 
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(Color.orange)
-                    .frame(width: 7, height: 7)
-
+            HStack(spacing: 8) {
                 Text(meta.label)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundColor(primaryText)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
 
                 Text(approval.toolName)
                     .font(.system(size: 11, weight: .regular, design: .monospaced))
-                    .foregroundColor(tertiaryText)
+                    .foregroundColor(theme.textTertiary)
+
+                Spacer(minLength: 8)
 
                 if !details.isEmpty {
                     Button {
                         isApprovalExpanded.toggle()
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(details)
-                                .font(.system(size: 11.5))
-                                .foregroundColor(secondaryText)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Image(systemName: isApprovalExpanded ? "chevron.down" : "chevron.right")
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundColor(secondaryText)
-                        }
+                        Image(systemName: isApprovalExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .frame(width: 20, height: 20)
                     }
                     .buttonStyle(.plain)
+                }
+            }
+
+            HStack(spacing: 10) {
+                if !details.isEmpty {
+                    Text(details)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 8)
@@ -563,12 +452,16 @@ public struct AgentPopupView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundColor(secondaryText)
-                .padding(.horizontal, 10)
+                .foregroundColor(theme.inactivePillText)
+                .padding(.horizontal, 11)
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(0.05))
+                        .fill(theme.inactivePillBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                 )
 
                 Button("Approve") {
@@ -576,16 +469,12 @@ public struct AgentPopupView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(primaryText)
+                .foregroundColor(theme.activePillText)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.orange.opacity(0.26))
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
+                        .fill(theme.activePillBackground)
                 )
             }
 
@@ -593,17 +482,17 @@ public struct AgentPopupView: View {
                 ScrollView {
                     Text(details)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(primaryText.opacity(0.86))
+                        .foregroundColor(theme.textPrimary.opacity(0.86))
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 100)
-                .padding(.leading, 17)
+                .padding(.top, 2)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 9)
-        .background(Color.orange.opacity(0.07))
+        .padding(.vertical, 10)
+        .background(theme.cardBackgroundSubtle)
     }
 
     // MARK: - Error Row
@@ -614,18 +503,18 @@ public struct AgentPopupView: View {
         } label: {
             HStack(alignment: .top, spacing: 8) {
                 Circle()
-                    .fill(Color.red)
+                    .fill(theme.semanticError)
                     .frame(width: 6, height: 6)
                     .padding(.top, 5)
                 Text(message)
                     .font(.system(size: 12))
-                    .foregroundColor(primaryText)
+                    .foregroundColor(theme.textPrimary)
                     .textSelection(.enabled)
                     .lineLimit(isErrorExpanded ? nil : 2)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -649,22 +538,17 @@ public struct AgentPopupView: View {
                 }
             } label: {
                 HStack(spacing: 8) {
-                    stepIndicator(step.status, verified: step.verified)
-                        .frame(width: 12, height: 12)
-
-                    Image(systemName: meta.icon)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(secondaryText)
-                        .frame(width: 14)
+                    stepIndicator(step.status, toolIcon: meta.icon)
+                        .frame(width: 14, height: 14)
 
                     Text(meta.label)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(primaryText)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
 
                     if !summaryText.isEmpty {
                         Text(summaryText)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(secondaryText)
+                            .font(.system(size: 12))
+                            .foregroundColor(theme.textSecondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -674,13 +558,13 @@ public struct AgentPopupView: View {
                     if let durationMs = step.durationMs {
                         Text(formatDuration(durationMs))
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(tertiaryText)
+                            .foregroundColor(theme.textTertiary)
                     }
 
                     if hasDetails {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
                             .font(.system(size: 9, weight: .medium))
-                            .foregroundColor(tertiaryText)
+                            .foregroundColor(theme.textTertiary)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -694,17 +578,17 @@ public struct AgentPopupView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(step.toolName)
                             .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(tertiaryText)
+                            .foregroundColor(theme.textTertiary)
                         if !step.argumentsSummary.isEmpty && !step.summary.isEmpty {
                             Text(step.argumentsSummary)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(secondaryText)
+                                .foregroundColor(theme.textSecondary)
                                 .textSelection(.enabled)
                         }
                         if !step.output.isEmpty {
                             Text(step.output)
                                 .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(step.status == .failed ? Color.red.opacity(0.9) : primaryText.opacity(0.84))
+                                .foregroundColor(step.status == .failed ? theme.semanticError : theme.textPrimary.opacity(0.84))
                                 .textSelection(.enabled)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
@@ -712,7 +596,7 @@ public struct AgentPopupView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .frame(maxHeight: 140)
-                .padding(.leading, 40)
+                .padding(.leading, 38)
                 .padding(.trailing, 16)
                 .padding(.bottom, 6)
             }
@@ -720,27 +604,27 @@ public struct AgentPopupView: View {
     }
 
     @ViewBuilder
-    private func stepIndicator(_ status: AgentStepStatus, verified: Bool) -> some View {
+    private func stepIndicator(_ status: AgentStepStatus, toolIcon: String) -> some View {
         switch status {
         case .running:
             ProgressView()
                 .controlSize(.mini)
         case .pendingApproval:
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 5, height: 5)
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(theme.semanticWarning)
         case .succeeded:
-            Image(systemName: verified ? "checkmark.circle.fill" : "checkmark")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(verified ? Color.green.opacity(0.85) : secondaryText)
+            Image(systemName: toolIcon)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(theme.textSecondary)
         case .failed:
             Image(systemName: "xmark")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.red)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(theme.semanticError)
         case .denied:
             Image(systemName: "nosign")
-                .font(.system(size: 10, weight: .medium))
-                .foregroundColor(.orange)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(theme.semanticWarning)
         }
     }
 
@@ -750,14 +634,15 @@ public struct AgentPopupView: View {
         VStack(alignment: .leading, spacing: 6) {
             if !agentRunner.steps.isEmpty {
                 Divider()
-                    .overlay(borderHairline)
+                    .overlay(theme.hairlineSubtle)
                     .padding(.bottom, 4)
             }
 
             HStack(alignment: .top, spacing: 10) {
                 Text(answer)
                     .font(.system(size: 13.5, weight: .regular))
-                    .foregroundColor(primaryText)
+                    .lineSpacing(3.5)
+                    .foregroundColor(theme.textPrimary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
 
@@ -773,19 +658,19 @@ public struct AgentPopupView: View {
                 } label: {
                     Text(copiedAnswer ? "Copied" : "Copy")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(secondaryText)
+                        .foregroundColor(theme.textSecondary)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(subtleHoverFill)
+                                .fill(theme.inactivePillBackground)
                         )
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, agentRunner.steps.isEmpty ? 4 : 6)
+        .padding(.top, agentRunner.steps.isEmpty ? 6 : 8)
         .padding(.bottom, 10)
     }
 
@@ -933,19 +818,20 @@ private enum ToolPresentation {
 private struct VisualEffectBlur: NSViewRepresentable {
     let material: NSVisualEffectView.Material
     let blendingMode: NSVisualEffectView.BlendingMode
+    let isDark: Bool
 
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
         view.material = material
         view.blendingMode = blendingMode
         view.state = .active
-        view.appearance = NSAppearance(named: .darkAqua)
+        view.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         return view
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
         nsView.material = material
         nsView.blendingMode = blendingMode
-        nsView.appearance = NSAppearance(named: .darkAqua)
+        nsView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
     }
 }

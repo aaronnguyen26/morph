@@ -8,9 +8,9 @@ public final class MorphController: NSObject {
     public private(set) static weak var shared: MorphController?
 
     public static let agentPopupWidth: CGFloat = 640
-    public static let agentPopupCompactHeight: CGFloat = 68
-    public static let agentPopupExpandedHeight: CGFloat = 440
-    public static let agentPopupBrowserExpandedHeight: CGFloat = 732
+    public static let agentPopupCompactHeight: CGFloat = 58
+    public static let agentPopupExpandedHeight: CGFloat = 416
+    public static let agentPopupBrowserExpandedHeight: CGFloat = 636
 
     public let model: NotchModel
     public private(set) var panel: NotchPanel!

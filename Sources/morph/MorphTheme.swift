@@ -118,101 +118,75 @@ public final class MorphTheme: ObservableObject {
             .store(in: &cancellables)
     }
     
-    // MARK: - Semantic Color System
+    // MARK: - Semantic Color System (Monochrome Obsidian & Smoked Graphite)
     
-    /// Canvas root background for the expanded notch island
+    /// Canvas root background
     public var canvasBackground: Color {
-        isDark ? Color(red: 0.031, green: 0.031, blue: 0.039) // #08080A Obsidian
-               : Color(red: 0.965, green: 0.965, blue: 0.976) // #F6F6F9 Alabaster Ceramic
+        isDark ? Color(red: 0.039, green: 0.039, blue: 0.047) // #0A0A0C Obsidian
+               : Color(red: 0.969, green: 0.969, blue: 0.976) // #F7F7F9 Alabaster
     }
     
-    /// Secondary container background
+    /// Secondary container background (Smoked Graphite)
     public var canvasSecondary: Color {
-        isDark ? Color(red: 0.071, green: 0.071, blue: 0.082) // #121215
-               : Color(red: 0.935, green: 0.935, blue: 0.950)
+        isDark ? Color(red: 0.075, green: 0.075, blue: 0.086) // #131316
+               : Color(red: 0.937, green: 0.937, blue: 0.953) // #EFEFF3
     }
     
     /// Standard card / panel surface
     public var cardBackground: Color {
-        isDark ? Color.white.opacity(0.08)
-               : Color.black.opacity(0.05)
-    }
-    
-    /// Apple Liquid Glass material background
-    public var liquidGlassBackground: Color {
-        isDark ? Color.black.opacity(0.72)
-               : Color.white.opacity(0.68)
-    }
-    
-    /// Apple Liquid Glass card surface
-    public var liquidGlassCard: Color {
-        isDark ? Color.white.opacity(0.08)
-               : Color.white.opacity(0.65)
-    }
-    
-    /// Apple Liquid Glass hairline specular dual-stop gradient
-    public var liquidGlassSpecularBorder: LinearGradient {
-        LinearGradient(
-            colors: [
-                Color.white.opacity(isDark ? 0.38 : 0.65),
-                Color.white.opacity(isDark ? 0.12 : 0.25),
-                Color.white.opacity(isDark ? 0.04 : 0.10),
-                Color.white.opacity(isDark ? 0.20 : 0.40)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
+        isDark ? Color.white.opacity(0.055)
+               : Color.black.opacity(0.045)
     }
     
     /// Subtle card surface for secondary controls
     public var cardBackgroundSubtle: Color {
-        isDark ? Color.white.opacity(0.05)
-               : Color.black.opacity(0.035)
+        isDark ? Color.white.opacity(0.035)
+               : Color.black.opacity(0.03)
     }
     
     /// Elevated surface for focused / hovered elements
     public var cardBackgroundElevated: Color {
-        isDark ? Color.white.opacity(0.14)
-               : Color.black.opacity(0.09)
+        isDark ? Color.white.opacity(0.10)
+               : Color.black.opacity(0.08)
     }
     
     /// Specular perimeter hairline border
     public var hairlineBorder: Color {
         isDark ? Color.white.opacity(0.10)
-               : Color.black.opacity(0.10)
+               : Color.black.opacity(0.09)
     }
     
     /// Inset separator hairline
     public var hairlineSubtle: Color {
-        isDark ? Color.white.opacity(0.05)
-               : Color.black.opacity(0.06)
+        isDark ? Color.white.opacity(0.055)
+               : Color.black.opacity(0.055)
     }
     
     /// Active element perimeter highlight
     public var activeBorder: Color {
-        isDark ? Color.white.opacity(0.28)
-               : Color.black.opacity(0.25)
+        isDark ? Color.white.opacity(0.24)
+               : Color.black.opacity(0.22)
     }
     
     /// Primary high-contrast text
     public var textPrimary: Color {
-        isDark ? Color.white
+        isDark ? Color.white.opacity(0.94)
                : Color(red: 0.07, green: 0.07, blue: 0.09)
     }
     
     /// Secondary descriptive text
     public var textSecondary: Color {
-        isDark ? Color.white.opacity(0.68)
-               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.72)
+        isDark ? Color.white.opacity(0.60)
+               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.68)
     }
     
     /// Tertiary / placeholder / unit label text
     public var textTertiary: Color {
         isDark ? Color.white.opacity(0.38)
-               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.52)
+               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.48)
     }
     
-    /// Active pill button fill
+    /// Active pill button fill (high-contrast monochrome)
     public var activePillBackground: Color {
         isDark ? Color.white
                : Color(red: 0.08, green: 0.08, blue: 0.10)
@@ -220,41 +194,20 @@ public final class MorphTheme: ObservableObject {
     
     /// Active pill button text
     public var activePillText: Color {
-        isDark ? Color.black
+        isDark ? Color(red: 0.04, green: 0.04, blue: 0.05)
                : Color.white
     }
     
     /// Inactive pill button fill
     public var inactivePillBackground: Color {
-        isDark ? Color.white.opacity(0.08)
-               : Color.black.opacity(0.06)
+        isDark ? Color.white.opacity(0.06)
+               : Color.black.opacity(0.055)
     }
     
     /// Inactive pill button text
     public var inactivePillText: Color {
-        isDark ? Color.white.opacity(0.70)
+        isDark ? Color.white.opacity(0.68)
                : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.70)
-    }
-    
-    /// Progress ring background circular track
-    public var dialTrack: Color {
-        isDark ? Color.white.opacity(0.10)
-               : Color.black.opacity(0.08)
-    }
-    
-    /// Focus Mode accent: Pure monochrome high contrast (White in Dark, Black in Light)
-    public var focusAccent: Color {
-        isDark ? Color.white : Color(red: 0.08, green: 0.08, blue: 0.10)
-    }
-    
-    /// Short Break Mode accent: High-density silver (Silver-white in Dark, Charcoal in Light)
-    public var shortBreakAccent: Color {
-        isDark ? Color(white: 0.85) : Color(white: 0.25)
-    }
-    
-    /// Long Break Mode accent: Mid-tone silver
-    public var longBreakAccent: Color {
-        isDark ? Color(white: 0.72) : Color(white: 0.38)
     }
     
     /// Ambient window shadow color
@@ -263,45 +216,45 @@ public final class MorphTheme: ObservableObject {
                : Color.black.opacity(0.16)
     }
     
-    /// High-contrast monochromatic border for active drag-and-drop targets
-    public var dropTargetBorder: Color {
-        isDark ? Color.white.opacity(0.68)
-               : Color.black.opacity(0.45)
-    }
-    
-    /// Subtle monochromatic ambient bloom for active drag-and-drop targets
-    public var dropTargetGlow: Color {
-        isDark ? Color.white.opacity(0.22)
-               : Color.black.opacity(0.12)
-    }
-    
     /// Monochromatic badge surface for status pills and extension tags
     public var badgeBackground: Color {
-        isDark ? Color.white.opacity(0.14)
-               : Color.black.opacity(0.08)
+        isDark ? Color.white.opacity(0.10)
+               : Color.black.opacity(0.07)
     }
     
     /// High-legibility monochromatic badge label color
     public var badgeText: Color {
-        isDark ? Color.white.opacity(0.92)
-               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.92)
+        isDark ? Color.white.opacity(0.90)
+               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.90)
     }
     
     /// Interactive hover highlight surface
     public var elevatedHoverBackground: Color {
-        isDark ? Color.white.opacity(0.18)
-               : Color.black.opacity(0.12)
+        isDark ? Color.white.opacity(0.14)
+               : Color.black.opacity(0.10)
     }
     
     /// Crisp focus ring border for active text inputs and command palettes
     public var focusRingBorder: Color {
-        isDark ? Color.white.opacity(0.42)
-               : Color.black.opacity(0.36)
+        isDark ? Color.white.opacity(0.36)
+               : Color.black.opacity(0.32)
     }
     
     /// Recessed well background for text editors and search inputs
     public var surfaceInset: Color {
-        isDark ? Color.black.opacity(0.38)
+        isDark ? Color.black.opacity(0.34)
                : Color.black.opacity(0.04)
+    }
+
+    /// Muted semantic warning tint (permissions / sign-in prompts only)
+    public var semanticWarning: Color {
+        isDark ? Color(red: 0.90, green: 0.63, blue: 0.05)
+               : Color(red: 0.76, green: 0.49, blue: 0.02)
+    }
+
+    /// Muted semantic error tint (failures only)
+    public var semanticError: Color {
+        isDark ? Color(red: 0.90, green: 0.28, blue: 0.30)
+               : Color(red: 0.80, green: 0.18, blue: 0.20)
     }
 }
