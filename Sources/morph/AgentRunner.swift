@@ -663,7 +663,7 @@ public final class AgentRunner: ObservableObject {
                 } else if !allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName) {
                     result = AgentToolResult(
                         success: false,
-                        output: "Tool '\(toolName)' is disabled in Morph's isolated mini-computer mode. Run all web, Gmail, Drive, and account tasks exclusively in MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`). If `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, ask the user to click Sign In on Morph's Local Browser preview once."
+                        output: "Tool '\(toolName)' is disabled in Morph's isolated mini-computer mode. Run all web, Gmail, Drive, and account tasks exclusively in MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`). If `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, tell the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer."
                     )
                 } else {
                     if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName, arguments: args) {
@@ -1168,11 +1168,11 @@ public final class AgentRunner: ObservableObject {
 
         Tool routing:
         - Zero-Key Mac Connectors (no API keys required, never steal focus): use `calendar_list` / `calendar_create` for Calendar, `reminders_list` / `reminders_create` for Reminders, `notes_search` / `notes_create` for Apple Notes, `contacts_search` for Apple Contacts, and `browser_history` / `browser_bookmarks` for browser history/bookmarks.
-        - Logged-in Browser Extension (`ext_list_tabs`, `ext_open_tab`, `ext_read_tab`, `ext_click`, `ext_type`, `ext_close_tab`): for logged-in web, Gmail, or Google Drive tasks without Google OAuth tokens (or when `gmail_search` / `drive_search` is turned off), check `ext_list_tabs` / `ext_open_tab` / `ext_read_tab` FIRST to read and act inside background tabs of the user's logged-in browser with zero API keys and zero focus stealing. Fall back to `MorphSandboxBrowser` (`browser_*`) if the extension isn't connected.
+        - Logged-in web, Gmail, and Google Drive tasks run ONLY inside Morph's virtual computer (`browser_*`). The browser extension and the user's main browser are disabled in this mode — never act in the user's real browser or touch their screen.
         - Optional Google OAuth Connectors: if enabled and signed in, `gmail_search` / `gmail_read` and `drive_search` query Gmail and Drive directly.
-        - User browser context (strictly read-only, never steals focus or opens windows): use `browser_history` and `browser_bookmarks` to inspect the user's visited sites, URLs, and bookmarks, and `read_browser_page` only when reading an already-open tab in the user's browser.
-        - General web, account, and fallback browser navigation: run inside Morph's own `MorphSandboxBrowser` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`) for general research or as fallback when the browser extension isn't connected.
-        - Sign-in required: if `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, ask the user to click **Sign In** on Morph's Local Browser preview once so Morph's persistent mini-computer keeps the session.
+        - User browser history/bookmarks (read-only data only): use `browser_history` and `browser_bookmarks`. Never read or act in an already-open tab of the user's browser.
+        - All web navigation: run inside Morph's own virtual computer `MorphSandboxBrowser` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`).
+        - Sign-in required: if `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, stop and ask the user to click **Sign In** on Morph's virtual-computer preview. Morph opens their browser to sign in, then adopts the session into the virtual computer. Do not work around sign-in by using the user's real browser.
         - Files, scripts & local compute: use `run_shell` (defaults to `~/.morph/sandbox`), `find_files`, and Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`).
         - Subtasks: use `delegate_subtask` for independent multi-step subtasks.
 

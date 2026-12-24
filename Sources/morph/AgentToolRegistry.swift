@@ -737,7 +737,14 @@ public enum AgentToolRegistry {
     /// Foreground desktop-hijacking and user main-browser tools that must stay
     /// gated behind `allowUserDesktop` so Morph never switches the user's windows
     /// or opens tabs in the user's main browser by default.
+    /// Tools that act on (or read from) the user's real screen, real
+    /// mouse/keyboard, or real browser tabs. Gated behind
+    /// `allowUserDesktop` so the default mode is virtual-computer only.
     public static let userDesktopToolNames: Set<String> = [
+        // Browser extension bridge: operates on the user's logged-in tabs.
+        "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
+        // Reads the user's already-open main-browser tab.
+        "read_browser_page",
         "mouse_move",
         "mouse_click",
         "mouse_drag",

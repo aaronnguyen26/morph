@@ -50,6 +50,11 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// Whether the Spotlight preview is refreshing on a live interval while
     /// the agent works (see `setLivePreviewEnabled(_:)`).
     @Published public private(set) var isLivePreviewActive: Bool = false
+    /// True after Sign In opened the user's own browser, while waiting
+    /// for them to finish signing in there.
+    @Published public private(set) var isSignInHandoffPending: Bool = false
+    /// The URL the user's browser was opened to for sign-in, if any.
+    @Published public private(set) var signInHandoffURLString: String?
 
     /// How often the Spotlight preview re-captures the virtual computer
     /// while live preview is enabled. Fast enough to follow the agent,
@@ -122,14 +127,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         webView.canGoForward
     }
 
-    // MARK: - Interactive Sign-In / Debug Window
+    // MARK: - Virtual Computer Viewer
 
-    /// Temporarily attaches Morph's persistent `WKWebView` to a dedicated sign-in / debug `NSWindow`
-    /// so the user can inspect pages or log into accounts directly without wiping cookies/session.
     /// Opens (or focuses) the virtual-computer viewer: the same isolated
     /// `WKWebView` shown live in a window, so the user watches the agent
     /// work inside Morph's mini-computer without touching their own
-    /// browser or desktop. User-initiated only (the eye toggle).
+    /// browser or desktop. User-initiated only (the eye toggle). When the
+    /// virtual computer is blank, a home screen is loaded so it reads as
+    /// a computer, not an empty browser tab.
     public func setVirtualComputerVisible(_ visible: Bool) {
         if visible {
             presentInteractiveWindow()
@@ -166,6 +171,31 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
     }
 
+    /// Home screen shown inside the virtual computer when it is blank,
+    /// so the eye opens an obvious "computer", not an empty browser tab.
+    public static let virtualComputerHomeHTML = """
+    <!doctype html><html><head><meta charset="utf-8"><title>Morph Virtual Computer</title>
+    <style>body{margin:0;background:#111214;color:#e8e8e8;font-family:-apple-system,Helvetica,Arial,sans-serif;
+    display:flex;align-items:center;justify-content:center;height:100vh;text-align:center}
+    .box{max-width:520px;padding:32px}h1{font-weight:600;letter-spacing:.02em;margin:0 0 12px}
+    p{color:#9a9aa0;line-height:1.6}code{color:#e8e8e8}</style></head>
+    <body><div class="box"><h1>Morph Virtual Computer</h1>
+    <p>This is Morph's isolated computer. The agent works here — in its own
+    browser, files, and session — never on your screen or in your browser.</p>
+    <p>Viewport <code>1280 &times; 800</code> &middot; isolated data store &middot; <code>~/.morph/node</code></p>
+    <p>Press the eye again to hide. Morph will show pages here as it works.</p>
+    </div></body></html>
+    """
+
+    /// Loads the virtual-computer home screen when the viewer is blank.
+    private func showVirtualComputerHomeIfBlank() {
+        let current = webView.url?.absoluteString ?? ""
+        guard current.isEmpty || current == "about:blank" else { return }
+        Task { @MainActor [weak self] in
+            _ = await self?.loadHTML(Self.virtualComputerHomeHTML)
+        }
+    }
+
     public func presentInteractiveWindow(initialURL: String? = nil) {
         if let existing = interactiveWindow {
             if !MorphEnvironment.isTestingEnvironment {
@@ -176,6 +206,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 Task { @MainActor [weak self] in
                     _ = await self?.open(urlString: initialURL)
                 }
+            } else {
+                showVirtualComputerHomeIfBlank()
             }
             return
         }
@@ -228,7 +260,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         reloadButton.bezelStyle = .texturedRounded
 
         let urlField = NSTextField()
-        urlField.placeholderString = "Enter URL to sign in or debug (e.g. https://accounts.google.com)"
+        urlField.placeholderString = "Virtual computer address (e.g. https://example.com)"
         urlField.bezelStyle = .roundedBezel
         urlField.lineBreakMode = .byTruncatingTail
         urlField.target = self
@@ -283,6 +315,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         self.isInteractiveWindowPresented = true
         self.isVirtualComputerVisible = true
         reconcileLivePreview()
+        showVirtualComputerHomeIfBlank()
 
         if !MorphEnvironment.isTestingEnvironment {
             window.makeKeyAndOrderFront(nil)
@@ -309,6 +342,51 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if interactiveWindow != nil {
             detachWebViewFromInteractiveWindow()
         }
+    }
+
+    // MARK: - Sign-In Handoff (user's browser → virtual computer)
+
+    /// Opens the page that needs sign-in in the user's *own* default
+    /// browser so they can sign in there. The agent never signs in for
+    /// them and never touches their browser session directly; this is
+    /// user-initiated only. Call `completeSignInHandoff()` afterwards
+    /// to adopt the session into the virtual computer.
+    public func beginSignInHandoff() {
+        guard let url = webView.url,
+              url.scheme == "http" || url.scheme == "https" else { return }
+        signInHandoffURLString = url.absoluteString
+        isSignInHandoffPending = true
+        if !MorphEnvironment.isTestingEnvironment {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// Adopts the sign-in into the virtual computer: re-loads the page
+    /// inside the isolated browser and re-checks the sign-in state from
+    /// the DOM. If the virtual computer is still on a sign-in page, the
+    /// viewer opens on it so the user can finish sign-in *inside* the
+    /// virtual computer, where Morph keeps the session. Returns whether
+    /// the virtual computer now looks signed in.
+    @discardableResult
+    public func completeSignInHandoff() async -> Bool {
+        guard let urlString = signInHandoffURLString, !urlString.isEmpty else {
+            isSignInHandoffPending = false
+            return !needsUserSignIn
+        }
+        if MorphEnvironment.isTestingEnvironment {
+            isSignInHandoffPending = false
+            return !needsUserSignIn
+        }
+        isSignInHandoffPending = false
+        _ = await open(urlString: urlString)
+        await refreshSignInStateFromDOM()
+        if needsUserSignIn {
+            // Still a sign-in page inside the virtual computer: let the
+            // user finish it there, where the session persists.
+            presentInteractiveWindow(initialURL: urlString)
+            return false
+        }
+        return true
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -344,10 +422,10 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     private func interactiveWindowTitle() -> String {
-        if let title = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            return "Morph Local Browser — \(title)"
+        if let title = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, title != "Morph Virtual Computer" {
+            return "Morph Virtual Computer — \(title)"
         }
-        return "Morph Local Browser — Sign In & Debug"
+        return "Morph Virtual Computer"
     }
 
     @objc private func interactiveGoBack(_ sender: Any?) {
@@ -470,6 +548,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         lastSnapshotImage = nil
         lastSnapshotPath = nil
         needsUserSignIn = false
+        isSignInHandoffPending = false
+        signInHandoffURLString = nil
         snapshotVersion += 1
         syncPublishedState()
         return (true, "Sandbox browser session reset (cookies/storage cleared, navigated to about:blank).")
@@ -506,7 +586,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             guard let data = raw.data(using: .utf8),
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 needsUserSignIn = Self.isSignInHost(webView.url ?? URL(string: fallbackURL))
-                let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.\n" : ""
+                let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.\n" : ""
                 return (true, "\(signInPrefix)Loaded \(webView.url?.absoluteString ?? fallbackURL)\nTitle: \(webView.title ?? "")")
             }
             let title = (obj["title"] as? String) ?? ""
@@ -525,14 +605,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 hasAuthenticatedCues: hasAuthenticatedCues,
                 visibleTextLength: textLength
             )
-            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.\n" : ""
+            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.\n" : ""
             let suffix = truncated ? "\n... [truncated]" : ""
             return (true, "\(signInPrefix)Title: \(title)\nURL: \(finalURL)\n\nVisible Text:\n\(text)\(suffix)")
         } catch {
             let finalURL = webView.url?.absoluteString ?? fallbackURL
             let title = webView.title ?? ""
             needsUserSignIn = Self.isSignInHost(URL(string: finalURL))
-            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.\n" : ""
+            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.\n" : ""
             return (true, "\(signInPrefix)Loaded \(finalURL) (Title: \(title)), but failed to extract body text: \(error.localizedDescription)")
         }
     }
@@ -656,7 +736,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
             var lines: [String] = []
             if needsUserSignIn {
-                lines.append("[NEEDS_SIGN_IN] User sign-in required. Ask the user to click \"Sign In\" on the Morph Local Browser preview to authenticate.")
+                lines.append("[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.")
             }
             lines.append(contentsOf: [
                 "Title: \(title)",

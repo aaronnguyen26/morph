@@ -494,7 +494,10 @@ public enum NOCAExecutor {
         allowUserDesktop: Bool,
         brainStore: SecondBrainStore = .shared
     ) async -> AgentToolResult {
-        if action.target == .desktop && !allowUserDesktop && action.kind != .observe {
+        // Virtual-computer only by default: refuse *every* desktop
+        // action (including observe, which would inspect the real UI)
+        // unless the user explicitly enabled user-desktop control.
+        if action.target == .desktop && !allowUserDesktop {
             return AgentToolResult(success: false, output: NOCAEngineError.desktopDisabled.localizedDescription)
         }
         switch action.kind {

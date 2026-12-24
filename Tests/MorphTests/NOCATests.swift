@@ -78,6 +78,17 @@ final class NOCATests: XCTestCase {
         XCTAssertTrue(result.output.contains("disabled"))
     }
 
+    func testDesktopObserveAlsoRefusedWhenDisabled() async {
+        // Observing the real desktop inspects the user's screen, so it
+        // is gated exactly like desktop mutations.
+        let result = await NOCAExecutor.execute(
+            NOCAAction(kind: .observe, target: .desktop),
+            allowUserDesktop: false
+        )
+        XCTAssertFalse(result.success)
+        XCTAssertTrue(result.output.contains("disabled"))
+    }
+
     func testDoneAndWaitActions() async {
         let done = await NOCAExecutor.execute(NOCAAction(kind: .done, answer: "All set."), allowUserDesktop: false)
         XCTAssertTrue(done.success)

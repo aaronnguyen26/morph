@@ -323,11 +323,10 @@ public struct AgentPopupView: View {
             if let title = sandboxBrowser.pageTitle, !title.isEmpty {
                 return title
             }
-            return "Morph Local Browser"
+            return "Morph Virtual Computer"
         }()
 
         let hasValidURL = !(sandboxBrowser.currentURL ?? "").isEmpty && sandboxBrowser.currentURL != "about:blank"
-        let highlightSignIn = sandboxBrowser.needsUserSignIn && hasValidURL && !sandboxBrowser.isInteractiveWindowPresented
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -396,40 +395,59 @@ public struct AgentPopupView: View {
                 .buttonStyle(.plain)
                 .help("Watch the agent work live inside Morph's virtual computer")
 
-                Button {
-                    if sandboxBrowser.isInteractiveWindowPresented {
-                        sandboxBrowser.dismissInteractiveWindow()
-                    } else {
-                        sandboxBrowser.presentInteractiveWindow()
+                // Sign-in handoff: Sign In opens the page in the user's
+                // own browser; "I'm Signed In" then adopts the session
+                // into the virtual computer. Morph never signs in for
+                // the user and never reads their browser session.
+                if sandboxBrowser.isSignInHandoffPending {
+                    Button {
+                        Task { _ = await sandboxBrowser.completeSignInHandoff() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 9.5, weight: .medium))
+                            Text("I'm Signed In — Check Morph")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.cardBackgroundElevated)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        )
                     }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: sandboxBrowser.isInteractiveWindowPresented
-                              ? "xmark.circle"
-                              : (highlightSignIn ? "person.crop.circle.badge.exclamationmark" : "person.crop.circle"))
-                            .font(.system(size: 9.5, weight: .medium))
-                        Text(sandboxBrowser.isInteractiveWindowPresented
-                             ? "Close Window"
-                             : (highlightSignIn ? "Sign In Required" : "Sign In"))
-                            .font(.system(size: 10.5, weight: highlightSignIn ? .semibold : .medium))
+                    .buttonStyle(.plain)
+                    .help("Re-check the virtual computer after signing in in your browser")
+                } else if sandboxBrowser.needsUserSignIn && hasValidURL {
+                    Button {
+                        sandboxBrowser.beginSignInHandoff()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                                .font(.system(size: 9.5, weight: .medium))
+                            Text("Sign In")
+                                .font(.system(size: 10.5, weight: .semibold))
+                        }
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.inactivePillBackground)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(theme.semanticWarning.opacity(0.65), lineWidth: 1)
+                        )
                     }
-                    .foregroundColor((sandboxBrowser.isInteractiveWindowPresented || highlightSignIn) ? theme.textPrimary : theme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(sandboxBrowser.isInteractiveWindowPresented ? theme.cardBackgroundElevated : theme.inactivePillBackground)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(
-                                highlightSignIn ? theme.semanticWarning.opacity(0.65) : theme.hairlineBorder,
-                                lineWidth: 1
-                            )
-                    )
+                    .buttonStyle(.plain)
+                    .help("Open this page in your browser to sign in, then press “I'm Signed In”")
                 }
-                .buttonStyle(.plain)
-                .help("Open Morph's local browser window to inspect or sign into accounts")
 
                 if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy {
                     Button {
@@ -471,7 +489,7 @@ public struct AgentPopupView: View {
                         VStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("Loading Morph Local Browser...")
+                            Text("Loading Morph Virtual Computer...")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(theme.textSecondary)
                         }
