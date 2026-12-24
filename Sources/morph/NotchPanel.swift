@@ -4,6 +4,73 @@ import Cocoa
 /// Remains hidden when dismissed (no resting notch pill, no hover expansion).
 public final class NotchPanel: NSPanel {
     public var onKeyEquivalent: ((NSEvent) -> Bool)?
+    /// Invoked once when a user-initiated drag ends (so the controller can
+    /// persist the final anchor once, instead of on every mouse event).
+    public var onDragEnded: (() -> Void)?
+
+    /// True while a user-initiated drag of the bar is in progress. The
+    /// controller skips layout syncs and anchor persistence while this is set,
+    /// so a publisher firing mid-drag cannot snap the bar back.
+    public private(set) var isDraggingSpotlight: Bool = false
+
+    /// Movement (points) before a press in a drag zone becomes a drag.
+    public static let dragThreshold: CGFloat = 4
+
+    /// Height of the command bar at the top of the panel (58 idle / 52 active);
+    /// drag zones are measured from the top of the frame within this strip.
+    public static let commandBarMaxHeight: CGFloat = 58
+
+    private var dragPressPoint: NSPoint?
+    private var dragStartOrigin: NSPoint?
+
+    /// Whether a press at `point` (screen/Cocoa coordinates) sits in the
+    /// command bar's chrome: the top/bottom edge strips or the side padding
+    /// within the command-bar height. Presses on the text field / buttons in
+    /// the middle of the bar are excluded so typing and clicks keep working.
+    public static func isDragZone(press point: NSPoint, frame: NSRect, commandBarHeight: CGFloat = commandBarMaxHeight) -> Bool {
+        guard frame.contains(point) else { return false }
+        let barHeight = min(frame.height, commandBarHeight)
+        let barBottom = frame.maxY - barHeight
+        guard point.y >= barBottom else { return false }
+        let edge: CGFloat = 16
+        if point.y >= frame.maxY - edge { return true }   // top strip
+        if point.y <= barBottom + edge { return true }    // bottom strip (below the text field)
+        if point.x <= frame.minX + edge { return true }   // left padding
+        if point.x >= frame.maxX - edge { return true }   // right padding
+        return false
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        dragPressPoint = NSEvent.mouseLocation
+        dragStartOrigin = frame.origin
+        isDraggingSpotlight = false
+        super.mouseDown(with: event)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        let current = NSEvent.mouseLocation
+        if isDraggingSpotlight, let startPoint = dragPressPoint, let startOrigin = dragStartOrigin {
+            setFrameOrigin(NotchPanel.draggedOrigin(from: startPoint, to: current, startOrigin: startOrigin))
+            return
+        }
+        if let press = dragPressPoint, let startOrigin = dragStartOrigin,
+           abs(current.x - press.x) + abs(current.y - press.y) > Self.dragThreshold,
+           Self.isDragZone(press: press, frame: frame) {
+            isDraggingSpotlight = true
+            setFrameOrigin(NotchPanel.draggedOrigin(from: press, to: current, startOrigin: startOrigin))
+            return
+        }
+        super.mouseDragged(with: event)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        let wasDragging = isDraggingSpotlight
+        isDraggingSpotlight = false
+        dragPressPoint = nil
+        dragStartOrigin = nil
+        if wasDragging { onDragEnded?() }
+    }
 
     public init(contentRect: NSRect) {
         super.init(
@@ -18,8 +85,15 @@ public final class NotchPanel: NSPanel {
         self.hasShadow = true
         self.level = .floating
         self.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
-        self.isMovable = false
-        self.isMovableByWindowBackground = false
+        // Movable so the user can drag the Spotlight bar anywhere. The SwiftUI
+        // hosting view swallows most mouse events, so background-drag alone is
+        // unreliable: AgentPopupView also installs a SpotlightDragHandle on the
+        // command bar's chrome (padding / status icon) which drags the window
+        // directly. `isMovableByWindowBackground` remains as a fallback for any
+        // other non-interactive chrome. Interactive controls (the text field and
+        // buttons) keep handling their own clicks, so typing is unaffected.
+        self.isMovable = true
+        self.isMovableByWindowBackground = true
         self.acceptsMouseMovedEvents = true
         self.becomesKeyOnlyIfNeeded = true
         self.hidesOnDeactivate = false
@@ -71,24 +145,52 @@ public final class NotchPanel: NSPanel {
         return super.performKeyEquivalent(with: event)
     }
 
-    /// Positions the Spotlight floating bar centered horizontally near the top of the screen's visible frame.
-    public func updateSpotlightPosition(screen: NSScreen, width: CGFloat, height: CGFloat, animate: Bool = false) {
-        let visible = screen.visibleFrame
+    /// Default centered-near-top frame for a Spotlight bar of the given size.
+    /// Pure function of the visible frame so it is easy to test without a real screen.
+    public static func defaultSpotlightFrame(visible: NSRect, width: CGFloat, height: CGFloat) -> NSRect {
         let x = floor(visible.midX - (width / 2))
         let topOffset = min(140, max(48, floor(visible.height * 0.14)))
         let y = max(visible.minY + 16, floor(visible.maxY - topOffset - height))
-        let newFrame = NSRect(x: x, y: y, width: width.rounded(), height: height.rounded())
+        return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
+    }
 
-        if self.frame != newFrame {
+    /// Resolves a user-chosen top-left anchor to a concrete frame, clamped to the
+    /// visible area so a bar dragged off-screen (e.g. after an external display is
+    /// unplugged) is pulled back on-screen while keeping the user's chosen spot.
+    public static func frame(forAnchor anchor: SpotlightAnchor, visible: NSRect, width: CGFloat, height: CGFloat) -> NSRect {
+        let x = min(max(anchor.x, visible.minX), visible.maxX - width)
+        let top = min(max(anchor.top, visible.minY + height), visible.maxY)
+        return NSRect(x: x.rounded(), y: (top - height).rounded(), width: width.rounded(), height: height.rounded())
+    }
+
+    /// Builds a top-left anchor from a concrete frame (used when the user drags the bar).
+    public static func anchor(from frame: NSRect) -> SpotlightAnchor {
+        SpotlightAnchor(x: frame.minX.rounded(), top: frame.maxY.rounded())
+    }
+
+    /// New window origin after dragging the bar from `startPoint` to `currentPoint`
+    /// (both in Cocoa screen coordinates), starting from `startOrigin`. Pure so the
+    /// drag behaviour is unit-testable without a real screen or mouse.
+    public static func draggedOrigin(from startPoint: NSPoint, to currentPoint: NSPoint, startOrigin: NSPoint) -> NSPoint {
+        NSPoint(
+            x: (startOrigin.x + (currentPoint.x - startPoint.x)).rounded(),
+            y: (startOrigin.y + (currentPoint.y - startPoint.y)).rounded()
+        )
+    }
+
+    /// Places the Spotlight bar at an explicit frame (already resolved and clamped by
+    /// the controller). Animates the move/resize while the bar is visible.
+    public func setSpotlightFrame(_ frame: NSRect, animate: Bool = false) {
+        if self.frame != frame {
             if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.20
                     context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                     context.allowsImplicitAnimation = true
-                    self.animator().setFrame(newFrame, display: true)
+                    self.animator().setFrame(frame, display: true)
                 }
             } else {
-                self.setFrame(newFrame, display: true)
+                self.setFrame(frame, display: true)
             }
         }
     }
@@ -111,4 +213,65 @@ public final class NotchPanel: NSPanel {
         self.ignoresMouseEvents = true
         self.orderOut(nil)
     }
+}
+
+// MARK: - Spotlight Drag Handle
+
+import SwiftUI
+
+/// AppKit view that drags its window when pressed. Installed as the *background*
+/// of the Spotlight command bar, so hit-testing reaches it only where no
+/// interactive control (text field, buttons) sits on top of it — dragging the
+/// bar's chrome moves the whole panel, dragging a control still uses the control.
+/// Moving the window fires `windowDidMove`, which the controller persists, so the
+/// bar stays wherever the user left it.
+public final class SpotlightDragHandleView: NSView {
+    private var dragStartPoint: NSPoint?
+    private var dragStartOrigin: NSPoint?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+    }
+
+    public override var mouseDownCanMoveWindow: Bool { true }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        guard let window else { return }
+        dragStartPoint = NSEvent.mouseLocation
+        dragStartOrigin = window.frame.origin
+        NSCursor.closedHand.set()
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard let startPoint = dragStartPoint, let startOrigin = dragStartOrigin, let window else { return }
+        window.setFrameOrigin(
+            NotchPanel.draggedOrigin(from: startPoint, to: NSEvent.mouseLocation, startOrigin: startOrigin)
+        )
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        dragStartPoint = nil
+        dragStartOrigin = nil
+        NSCursor.arrow.set()
+    }
+
+    public override func cursorUpdate(with event: NSEvent) {
+        NSCursor.openHand.set()
+    }
+}
+
+/// SwiftUI wrapper for `SpotlightDragHandleView`; renders nothing itself.
+public struct SpotlightDragHandle: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> SpotlightDragHandleView {
+        SpotlightDragHandleView()
+    }
+
+    public func updateNSView(_ nsView: SpotlightDragHandleView, context: Context) {}
 }

@@ -71,4 +71,112 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(ShortcutManager.shared.controller === controller)
         ShortcutManager.shared.removeMonitors()
     }
+
+    // MARK: - Movable Spotlight Bar
+
+    func testDefaultSpotlightFrameIsCenteredNearTop() {
+        let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: 640, height: 58)
+        XCTAssertEqual(frame.width, 640, accuracy: 1)
+        XCTAssertEqual(frame.height, 58, accuracy: 1)
+        // Horizontally centered: (1920 - 640) / 2 = 640.
+        XCTAssertEqual(frame.minX, 640, accuracy: 2)
+        // Near the top: topOffset clamped to 140, so y = 1080 - 140 - 58 = 882.
+        XCTAssertEqual(frame.minY, 882, accuracy: 2)
+        XCTAssertEqual(frame.maxY, 940, accuracy: 2)
+    }
+
+    func testAnchorFrameIsClampedToVisible() {
+        let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        // Anchor far off the right edge and above the top edge.
+        let offscreen = SpotlightAnchor(x: 9999, top: 9999)
+        let frame = NotchPanel.frame(forAnchor: offscreen, visible: visible, width: 640, height: 58)
+        // x clamped to visible.maxX - width = 1280.
+        XCTAssertEqual(frame.minX, 1280, accuracy: 1)
+        // top clamped to visible.maxY = 1080, so y = 1080 - 58 = 1022.
+        XCTAssertEqual(frame.maxY, 1080, accuracy: 1)
+        XCTAssertEqual(frame.minY, 1022, accuracy: 1)
+    }
+
+    func testAnchorFrameClampsToBottomWhenTooLow() {
+        let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
+        // Anchor with a top edge below the minimum (visible.minY + height).
+        let low = SpotlightAnchor(x: 0, top: 10)
+        let frame = NotchPanel.frame(forAnchor: low, visible: visible, width: 640, height: 58)
+        XCTAssertEqual(frame.minY, 0, accuracy: 1)
+    }
+
+    func testAnchorFromFrameRoundTripsTopLeft() {
+        let frame = NSRect(x: 100, y: 500, width: 640, height: 58)
+        let anchor = NotchPanel.anchor(from: frame)
+        XCTAssertEqual(anchor.x, 100, accuracy: 1)
+        XCTAssertEqual(anchor.top, 558, accuracy: 1)
+    }
+
+    func testSpotlightAnchorUpdatesInMemoryAndResets() {
+        let model = NotchModel()
+        XCTAssertNil(model.spotlightAnchorValue)
+        model.setSpotlightAnchor(SpotlightAnchor(x: 10, top: 20))
+        XCTAssertEqual(model.spotlightAnchorValue!.x, 10, accuracy: 0.001)
+        XCTAssertEqual(model.spotlightAnchorValue!.top, 20, accuracy: 0.001)
+        model.resetSpotlightPosition()
+        XCTAssertNil(model.spotlightAnchorValue)
+    }
+
+    func testRecenterClearsPersistedAnchor() {
+        let model = NotchModel()
+        model.setSpotlightAnchor(SpotlightAnchor(x: 12, top: 34))
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        controller.recenterSpotlight()
+        XCTAssertNil(model.spotlightAnchorValue)
+    }
+
+    func testDraggedOriginMovesWithCursorDelta() {
+        let origin = NotchPanel.draggedOrigin(
+            from: NSPoint(x: 700, y: 900),
+            to: NSPoint(x: 450, y: 300),
+            startOrigin: NSPoint(x: 640, y: 882)
+        )
+        XCTAssertEqual(origin.x, 390, accuracy: 0.001)
+        XCTAssertEqual(origin.y, 282, accuracy: 0.001)
+    }
+
+    func testDraggedOriginRoundsToWholePoints() {
+        let origin = NotchPanel.draggedOrigin(
+            from: NSPoint(x: 10.4, y: 10.4),
+            to: NSPoint(x: 19.6, y: 19.6),
+            startOrigin: NSPoint(x: 0.4, y: 0.4)
+        )
+        XCTAssertEqual(origin.x, 10, accuracy: 0.001)
+        XCTAssertEqual(origin.y, 10, accuracy: 0.001)
+    }
+
+    func testPanelIsMovable() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        XCTAssertTrue(controller.panel.isMovable)
+        XCTAssertTrue(controller.panel.isMovableByWindowBackground)
+    }
+
+    func testDragZoneCoversChromeButNotTextFieldMiddle() {
+        // Idle bar: 640x58 at (640, 882). Text field occupies the middle band.
+        let frame = NSRect(x: 640, y: 882, width: 640, height: 58)
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 936), frame: frame)) // top strip
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 886), frame: frame)) // bottom strip
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 645, y: 911), frame: frame)) // left padding
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 1275, y: 911), frame: frame)) // right padding
+        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 911), frame: frame)) // middle = text field
+        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 870), frame: frame)) // outside frame
+    }
+
+    func testDragZoneBelowCommandBarIsNotDraggable() {
+        // Expanded bar: activeContent lives below the 58pt command bar.
+        let frame = NSRect(x: 640, y: 524, width: 640, height: 416)
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 935), frame: frame)) // top strip
+        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 700), frame: frame)) // step rows
+    }
 }

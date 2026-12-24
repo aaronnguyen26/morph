@@ -19,16 +19,18 @@ public final class MenuBarManager: NSObject {
     }
 
     private func setupStatusItem() {
-        guard !MorphEnvironment.isTestingEnvironment else { return }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        self.statusItem = item
+        if !MorphEnvironment.isTestingEnvironment {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            self.statusItem = item
 
-        if let button = item.button {
-            button.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "Morph")
-            button.imagePosition = .imageLeft
-            button.toolTip = "Morph — Second Brain & Agent (⌘⇧M)"
+            if let button = item.button {
+                button.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "Morph")
+                button.imagePosition = .imageLeft
+                button.toolTip = "Morph — Second Brain & Agent (⌘⇧M)"
+            }
         }
-
+        // Always build the menu (including in tests) so currentMenu is usable;
+        // only the status-bar item itself is suppressed in the test harness.
         rebuildMenu()
     }
 
@@ -90,6 +92,15 @@ public final class MenuBarManager: NSObject {
         settingsItem.target = self
         menu.addItem(settingsItem)
 
+        let recenterItem = NSMenuItem(
+            title: "Recenter Morph",
+            action: #selector(recenterSpotlight),
+            keyEquivalent: ""
+        )
+        recenterItem.target = self
+        recenterItem.toolTip = "Move the Spotlight bar back to the default centered position"
+        menu.addItem(recenterItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let themeSubmenu = NSMenu()
@@ -133,6 +144,10 @@ public final class MenuBarManager: NSObject {
 
     @objc private func openConnectorsSettings() {
         controller.presentConnectorsSettings()
+    }
+
+    @objc private func recenterSpotlight() {
+        controller.recenterSpotlight()
     }
 
     @objc private func selectThemeMode(_ sender: NSMenuItem) {

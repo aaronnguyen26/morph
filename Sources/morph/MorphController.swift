@@ -4,7 +4,7 @@ import Combine
 
 /// Controls Morph's Spotlight-style floating bar (`⌘⇧M` / menu bar) for Morph's Second Brain & Agent runner.
 @MainActor
-public final class MorphController: NSObject {
+public final class MorphController: NSObject, NSWindowDelegate {
     public private(set) static weak var shared: MorphController?
 
     public static let agentPopupWidth: CGFloat = 640
@@ -72,20 +72,15 @@ public final class MorphController: NSObject {
         let screen = targetScreen()
         self.currentTargetScreen = screen
 
-        let width = Self.agentPopupWidth
-        let height = currentAgentPopupHeight
-        let initialFrame: NSRect
-        if let screen = screen {
-            let visible = screen.visibleFrame
-            let x = floor(visible.midX - (width / 2))
-            let topOffset = min(140, max(48, floor(visible.height * 0.14)))
-            let y = max(visible.minY + 16, floor(visible.maxY - topOffset - height))
-            initialFrame = NSRect(x: x, y: y, width: width, height: height)
-        } else {
-            initialFrame = NSRect(x: 0, y: 0, width: width, height: height)
-        }
+        let initialFrame = resolvedSpotlightFrame()
+            ?? NSRect(x: 0, y: 0, width: Self.agentPopupWidth, height: currentAgentPopupHeight)
 
         let panel = NotchPanel(contentRect: initialFrame)
+        // Persist the bar wherever the user drags it.
+        panel.delegate = self
+        panel.onDragEnded = { [weak self] in
+            self?.persistSpotlightAnchorFromPanel()
+        }
         panel.onKeyEquivalent = { [weak self] event in
             guard let self = self, self.isAgentPopupOpen else { return false }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -151,16 +146,40 @@ public final class MorphController: NSObject {
         }
     }
 
+    /// Resolves where the Spotlight bar should sit: the user's persisted anchor
+    /// (clamped to the current screen) if one exists, otherwise the default
+    /// centered-near-top position — which is then saved so a subsequent drag has a
+    /// baseline to build on. Returns `nil` when no screen is available.
+    private func resolvedSpotlightFrame() -> NSRect? {
+        let screen = currentTargetScreen ?? targetScreen()
+        guard let screen else { return nil }
+        let visible = screen.visibleFrame
+        let width = Self.agentPopupWidth
+        let height = currentAgentPopupHeight
+        if let anchor = model.spotlightAnchorValue {
+            return NotchPanel.frame(forAnchor: anchor, visible: visible, width: width, height: height)
+        }
+        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: width, height: height)
+        model.setSpotlightAnchor(NotchPanel.anchor(from: frame))
+        return frame
+    }
+
     private func syncPanelLayout() {
         guard isAgentPopupOpen else { return }
-        let screen = currentTargetScreen ?? targetScreen()
-        guard let screen = screen else { return }
-        panel.updateSpotlightPosition(
-            screen: screen,
-            width: Self.agentPopupWidth,
-            height: currentAgentPopupHeight,
-            animate: true
-        )
+        // Never snap the bar back to the persisted anchor while the user is
+        // dragging it; the drag is the source of truth until it ends.
+        guard !panel.isDraggingSpotlight else { return }
+        guard let frame = resolvedSpotlightFrame() else { return }
+        panel.setSpotlightFrame(frame, animate: true)
+    }
+
+    /// Persists the panel's current top-left anchor once a drag ends.
+    public func persistSpotlightAnchorFromPanel() {
+        guard !MorphEnvironment.isTestingEnvironment, isAgentPopupOpen else { return }
+        let anchor = NotchPanel.anchor(from: panel.frame)
+        if model.spotlightAnchorValue != anchor {
+            model.setSpotlightAnchor(anchor)
+        }
     }
 
     public func presentAgentPopup() {
@@ -170,18 +189,25 @@ public final class MorphController: NSObject {
                 previousApplication = frontmost
             }
         }
-        let screen = targetScreen()
-        currentTargetScreen = screen
+        currentTargetScreen = targetScreen()
         model.openCommandBar()
-        if let screen = screen {
-            panel.updateSpotlightPosition(
-                screen: screen,
-                width: Self.agentPopupWidth,
-                height: currentAgentPopupHeight,
-                animate: false
-            )
+        if let frame = resolvedSpotlightFrame() {
+            panel.setSpotlightFrame(frame, animate: false)
         }
         panel.presentForTyping()
+    }
+
+    /// Returns the bar to the default centered-near-top position and clears any
+    /// persisted custom position.
+    public func recenterSpotlight() {
+        model.resetSpotlightPosition()
+        guard let screen = currentTargetScreen ?? targetScreen() else { return }
+        let frame = NotchPanel.defaultSpotlightFrame(
+            visible: screen.visibleFrame,
+            width: Self.agentPopupWidth,
+            height: currentAgentPopupHeight
+        )
+        panel.setSpotlightFrame(frame, animate: true)
     }
 
     public func dismissAgentPopup(restorePreviousApp: Bool = true) {
@@ -244,6 +270,24 @@ public final class MorphController: NSObject {
         if !MorphEnvironment.isTestingEnvironment {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    // MARK: - NSWindowDelegate
+
+    /// Fires when the user drags the bar to a new spot (AppKit background-drag).
+    /// We persist the new top-left anchor so the position survives across launches.
+    /// Only the anchor (left + top edge) is stored, so the bar's top stays put when
+    /// the height changes for content — the write is skipped unless it actually moved.
+    @objc public func windowDidMove(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel else { return }
+        // Mid-drag persistence is handled once by persistSpotlightAnchorFromPanel
+        // on drag end; persisting here would write UserDefaults on every mouse
+        // event and could feed syncPanelLayout a stale anchor mid-drag.
+        guard !MorphEnvironment.isTestingEnvironment, isAgentPopupOpen, !panel.isDraggingSpotlight else { return }
+        let anchor = NotchPanel.anchor(from: panel.frame)
+        if model.spotlightAnchorValue != anchor {
+            model.setSpotlightAnchor(anchor)
         }
     }
 

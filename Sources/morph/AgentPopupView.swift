@@ -148,6 +148,9 @@ public struct AgentPopupView: View {
             settingsButton
         }
         .padding(.horizontal, 16)
+        // Drag the bar by its chrome: this sits behind the text field and
+        // buttons, so only empty padding / the status icon start a drag.
+        .background(SpotlightDragHandle())
     }
 
     @ViewBuilder

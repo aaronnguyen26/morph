@@ -53,6 +53,20 @@ check_absent "Circle().fill(Color.green" "Sources/morph/AgentPopupView.swift" "n
 check_absent "isOllamaReachable ? Color.green" "Sources/morph/AgentPopupView.swift" "no green-dot Ollama reachability badge regression"
 check_absent "\"You are Polar\"" "Sources/morph/AgentRunner.swift" "always name the AI Morph, never Polar"
 
+# Presence gate: the Spotlight bar must stay freely draggable (not pinned to
+# one spot). Dragging is intercepted at the NSWindow level (SwiftUI background
+# views do not reliably receive drag events on a borderless hosting panel),
+# with the command-bar chrome zones and a single anchor persist on drag end.
+if grep -qF "SpotlightDragHandle()" "Sources/morph/AgentPopupView.swift" \
+   && grep -qF "isMovableByWindowBackground" "Sources/morph/NotchPanel.swift" \
+   && grep -qF "isDragZone" "Sources/morph/NotchPanel.swift" \
+   && grep -qF "isDraggingSpotlight" "Sources/morph/MorphController.swift"; then
+    echo "✅ Spotlight bar is freely draggable (window-level drag + drag handle)"
+else
+    echo "❌ Structural lint failed: Spotlight bar drag handle missing"
+    LINT_FAILURES=$((LINT_FAILURES + 1))
+fi
+
 if [ "$LINT_FAILURES" -ne 0 ]; then
     echo "❌ Structural lint failed with $LINT_FAILURES violation(s)."
     exit 1
