@@ -220,9 +220,11 @@ public final class AgentRunner: ObservableObject {
             return
         }
 
-        // Ollama may simply not be running yet (the common "not reachable"
-        // cause). Start `ollama serve` once and retry before giving up.
+        // Ollama is opt-in only (MORPH_ALLOW_OLLAMA / MORPH_OLLAMA_BASE_URL).
+        // When explicitly enabled and its server is down, start it once and
+        // retry before giving up. By default Morph never touches Ollama.
         if !MorphEnvironment.isTestingEnvironment,
+           LocalModelDiscovery.ollamaExplicitlyEnabled,
            await LocalModelDiscovery.startOllamaServerIfNeeded(),
            let discovered = await LocalModelDiscovery.discover() {
             activeBackend = discovered.backend
@@ -234,7 +236,9 @@ public final class AgentRunner: ObservableObject {
         }
 
         isOllamaReachable = false
-        lastDiscoveryError = "No local model server is reachable. Ollama was not found at \(LocalModelDiscovery.ollamaBaseURL.absoluteString) and the local Claude (Magnitude) proxy was not found at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString). Start Ollama (open the Ollama app, or run `ollama serve`) or start Magnitude, then try again."
+        lastDiscoveryError = LocalModelDiscovery.ollamaExplicitlyEnabled
+            ? "No local model server is reachable. The local Claude (Magnitude) proxy was not found at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString) and Ollama was not found at \(LocalModelDiscovery.ollamaBaseURL.absoluteString). Start Magnitude or Ollama (`ollama serve`), then try again."
+            : "The local Claude (Magnitude) model is not reachable at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString). Start Magnitude, then try again."
         availableModels = []
     }
 
@@ -381,9 +385,9 @@ public final class AgentRunner: ObservableObject {
             if let discoveryError = lastDiscoveryError, !discoveryError.isEmpty {
                 msg = discoveryError
             } else if isOllamaReachable {
-                msg = "No local models installed. Pull one with `ollama pull gemma4:12b`, or start Magnitude for the local Claude model."
+                msg = "The local Claude model returned no models. Restart Magnitude, then try again."
             } else {
-                msg = "No local model server is reachable (Ollama at \(LocalModelDiscovery.ollamaBaseURL.absoluteString), local Claude at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString)). Start Ollama (`ollama serve`) or Magnitude, then try again."
+                msg = "The local Claude (Magnitude) model is not reachable at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString). Start Magnitude, then try again."
             }
             if isCurrentRootRun() { errorMessage = msg }
             return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)

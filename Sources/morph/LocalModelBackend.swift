@@ -5,14 +5,12 @@ import Foundation
 // Morph's agent loop speaks one neutral chat shape (the Ollama wire types).
 // Two local runtimes serve it:
 //
-//   * Ollama (`POST /api/chat`) — qwen3.8:27b / gemma4:12b, when the
-//     Ollama app or `ollama serve` is running on :11434.
 //   * Magnitude local Claude (`POST /v1/messages`, Anthropic-compatible) —
-//     the local Muse model on :10100 (MUSE_LOCAL_* / ANTHROPIC_* env).
-//
-// Discovery probes Ollama first, then Magnitude, and `AgentRunner` falls
-// back automatically. If Ollama answers but is down, Morph can start
-// `ollama serve` itself once (prompt-triggered) and retry.
+//     the default: the local Muse model on :10100 (MUSE_LOCAL_* /
+//     ANTHROPIC_* env, or `~/.config/morph/.env`).
+//   * Ollama (`POST /api/chat`) — opt-in only via `MORPH_ALLOW_OLLAMA` or
+//     `MORPH_OLLAMA_BASE_URL`; when enabled and its server is down, Morph
+//     can start `ollama serve` itself once (prompt-triggered) and retry.
 
 public enum LocalModelBackendKind: String, Sendable, Equatable {
     case ollama
@@ -93,12 +91,15 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
     public var displayName: String { "local Claude (Magnitude)" }
     public var baseURLString: String { baseURL.absoluteString }
 
-    /// Resolves the proxy base URL from the environment the way Claude Code
-    /// itself does (`MUSE_LOCAL_BASE_URL` → `ANTHROPIC_BASE_URL` → the
-    /// Magnitude default), plus the local model id and auth token.
+    /// Resolves the proxy base URL from the process environment, then
+    /// `~/.config/morph/.env` / Secrets.plist (so a Finder-launched Morph.app,
+    /// which does not inherit terminal env, still finds Magnitude), then the
+    /// Magnitude default. Same chain for the model id and auth token.
     public static var environmentBaseURL: URL {
         let raw = ProcessInfo.processInfo.environment["MUSE_LOCAL_BASE_URL"]
             ?? ProcessInfo.processInfo.environment["ANTHROPIC_BASE_URL"]
+            ?? MorphSecrets.value(env: "MUSE_LOCAL_BASE_URL", plistKey: "MUSE_LOCAL_BASE_URL")
+            ?? MorphSecrets.value(env: "ANTHROPIC_BASE_URL", plistKey: "ANTHROPIC_BASE_URL")
             ?? "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code"
         return URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? URL(string: "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code")!
     }
@@ -106,11 +107,14 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
     public static var environmentModel: String? {
         let raw = ProcessInfo.processInfo.environment["MUSE_LOCAL_MODEL"]
             ?? ProcessInfo.processInfo.environment["ANTHROPIC_MODEL"]
+            ?? MorphSecrets.value(env: "MUSE_LOCAL_MODEL", plistKey: "MUSE_LOCAL_MODEL")
+            ?? MorphSecrets.value(env: "ANTHROPIC_MODEL", plistKey: "ANTHROPIC_MODEL")
         return raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? raw : nil
     }
 
     public static var environmentAuthToken: String? {
         let raw = ProcessInfo.processInfo.environment["ANTHROPIC_AUTH_TOKEN"]
+            ?? MorphSecrets.value(env: "ANTHROPIC_AUTH_TOKEN", plistKey: "ANTHROPIC_AUTH_TOKEN")
         return raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? raw : "magnitude-local"
     }
 
@@ -141,7 +145,11 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
         tools: [OllamaTool]?,
         think: Bool?
     ) async throws -> OllamaChatResponse {
-        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (defaultModel ?? "") : model
+        var resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (defaultModel ?? "") : model
+        if resolvedModel.isEmpty {
+            // No env/configured model: discover the one Magnitude is serving.
+            resolvedModel = (try? await listModels().first) ?? ""
+        }
         guard !resolvedModel.isEmpty else {
             throw MagnitudeBackendError.invalidResponse("no local Claude model configured")
         }
@@ -335,13 +343,30 @@ public enum LocalModelDiscovery {
         MagnitudeClaudeBackend()
     }
 
-    /// Probes backends in priority order (Ollama, then local Claude) and
-    /// returns the first one that answers with at least one model.
+    /// True only when the user explicitly opts into Ollama:
+    /// `MORPH_ALLOW_OLLAMA=1` or an explicit `MORPH_OLLAMA_BASE_URL`.
+    /// By default Morph talks only to the local Claude (Magnitude) model.
+    public static var ollamaExplicitlyEnabled: Bool {
+        if let flag = ProcessInfo.processInfo.environment["MORPH_ALLOW_OLLAMA"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            return flag == "1" || flag == "true" || flag == "yes"
+        }
+        if let raw = ProcessInfo.processInfo.environment["MORPH_OLLAMA_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    /// Probes the local Claude (Magnitude) first — Morph's default model
+    /// source. Ollama is only probed when explicitly enabled via
+    /// `MORPH_ALLOW_OLLAMA` / `MORPH_OLLAMA_BASE_URL`.
     public static func discover() async -> DiscoveredBackend? {
-        for candidate: any LocalModelBackend in [ollamaBackend(), magnitudeBackend()] {
-            if let models = try? await candidate.listModels(), !models.isEmpty {
-                return DiscoveredBackend(backend: candidate, models: models)
-            }
+        if let models = try? await magnitudeBackend().listModels(), !models.isEmpty {
+            return DiscoveredBackend(backend: magnitudeBackend(), models: models)
+        }
+        if ollamaExplicitlyEnabled,
+           let models = try? await ollamaBackend().listModels(), !models.isEmpty {
+            return DiscoveredBackend(backend: ollamaBackend(), models: models)
         }
         return nil
     }

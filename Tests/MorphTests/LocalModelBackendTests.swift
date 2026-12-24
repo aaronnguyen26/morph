@@ -145,6 +145,37 @@ final class LocalModelBackendTests: XCTestCase {
         }
     }
 
+    func testOllamaIsOffByDefaultUnlessExplicitlyEnabled() throws {
+        guard ProcessInfo.processInfo.environment["MORPH_ALLOW_OLLAMA"] == nil,
+              ProcessInfo.processInfo.environment["MORPH_OLLAMA_BASE_URL"] == nil else {
+            throw XCTSkip("Ollama opt-in env is set in this shell")
+        }
+        XCTAssertFalse(LocalModelDiscovery.ollamaExplicitlyEnabled)
+    }
+
+    func testChatWithEmptyModelDiscoversServedModel() async throws {
+        let backend = MagnitudeClaudeBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code")!,
+            defaultModel: nil,
+            transport: { request in
+                if (request.url?.path() ?? "").hasSuffix("/v1/models") {
+                    let body = #"{"data":[{"type":"model","id":"discovered-claude"}],"has_more":false}"#
+                    return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+                }
+                let body = #"{"model":"discovered-claude","stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}"#
+                return (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!)
+            }
+        )
+        let response = try await backend.chat(
+            model: "",
+            messages: [OllamaChatMessage(role: "user", content: "hi")],
+            tools: nil,
+            think: false
+        )
+        XCTAssertEqual(response.message.content, "ok")
+        XCTAssertEqual(response.model, "discovered-claude")
+    }
+
     func testAgentRunnerUsesInjectedMagnitudeBackend() async {
         let payload = """
         {"model":"local-model","stop_reason":"end_turn","content":[{"type":"text","text":"Hello from local Claude."}]}
