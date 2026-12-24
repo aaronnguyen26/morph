@@ -45,7 +45,7 @@ final class AgentAutomationTests: XCTestCase {
         }
     }
 
-    private static func okHTTPResponse(url: URL) -> HTTPURLResponse {
+    nonisolated private static func okHTTPResponse(url: URL) -> HTTPURLResponse {
         HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "application/json"])!
     }
 
@@ -233,7 +233,26 @@ final class AgentAutomationTests: XCTestCase {
         }
 
         // AgentRunner with default settings strips UserDesktop tools from Ollama request and blocks hallucinated calls
-        var capturedToolNames: [String] = []
+        final class StringArrayBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func set(_ value: [String]) {
+                lock.lock()
+                items = value
+                lock.unlock()
+            }
+            func append(_ item: String) {
+                lock.lock()
+                items.append(item)
+                lock.unlock()
+            }
+            var all: [String] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+        let capturedToolNames = StringArrayBox()
         let hallucinatedMouseClick = """
         {
           "model": "qwen3.8:27b",
@@ -275,7 +294,7 @@ final class AgentAutomationTests: XCTestCase {
                 if let body = req.httpBody,
                    let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
                    let tools = json["tools"] as? [[String: Any]] {
-                    capturedToolNames = tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+                    capturedToolNames.set(tools.compactMap { ($0["function"] as? [String: Any])?["name"] as? String })
                 }
                 return (Data(hallucinatedMouseClick.utf8), Self.okHTTPResponse(url: req.url!))
             },
@@ -284,7 +303,7 @@ final class AgentAutomationTests: XCTestCase {
         ])
 
         let client = OllamaClient { try queue.next(for: $0) }
-        var executedTools: [String] = []
+        let executedTools = StringArrayBox()
         let runner = AgentRunner(
             client: client,
             toolExecutor: { name, _ in
@@ -297,15 +316,15 @@ final class AgentAutomationTests: XCTestCase {
         let task = runner.submit(goal: "open a browser and go to example.com")
         await task.value
 
-        XCTAssertTrue(Set(capturedToolNames).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
-        XCTAssertTrue(capturedToolNames.contains("browser_open"))
-        XCTAssertTrue(capturedToolNames.contains("browser_history"))
-        XCTAssertTrue(capturedToolNames.contains("browser_bookmarks"))
-        XCTAssertTrue(capturedToolNames.contains("read_browser_page"))
-        XCTAssertFalse(capturedToolNames.contains("open_url"))
-        XCTAssertFalse(capturedToolNames.contains("main_browser_click"))
-        XCTAssertFalse(capturedToolNames.contains("main_browser_type"))
-        XCTAssertEqual(executedTools, ["browser_open"])
+        XCTAssertTrue(Set(capturedToolNames.all).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+        XCTAssertTrue(capturedToolNames.all.contains("browser_open"))
+        XCTAssertTrue(capturedToolNames.all.contains("browser_history"))
+        XCTAssertTrue(capturedToolNames.all.contains("browser_bookmarks"))
+        XCTAssertTrue(capturedToolNames.all.contains("read_browser_page"))
+        XCTAssertFalse(capturedToolNames.all.contains("open_url"))
+        XCTAssertFalse(capturedToolNames.all.contains("main_browser_click"))
+        XCTAssertFalse(capturedToolNames.all.contains("main_browser_type"))
+        XCTAssertEqual(executedTools.all, ["browser_open"])
         XCTAssertEqual(runner.steps.count, 2)
         XCTAssertEqual(runner.steps[0].toolName, "mouse_click")
         XCTAssertEqual(runner.steps[0].status, .failed)
@@ -570,7 +589,23 @@ final class AgentAutomationTests: XCTestCase {
             { req in (Data(afterDenialJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
         ])
         let denyClient = OllamaClient { try denyQueue.next(for: $0) }
-        var executedOnDeny = false
+        final class BoolBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var storedValue = false
+            var value: Bool {
+                get {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return storedValue
+                }
+                set {
+                    lock.lock()
+                    storedValue = newValue
+                    lock.unlock()
+                }
+            }
+        }
+        let executedOnDeny = BoolBox()
 
         let denyRunner = AgentRunner(
             client: denyClient,
@@ -579,7 +614,7 @@ final class AgentAutomationTests: XCTestCase {
                 AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
             },
             toolExecutor: { _, _ in
-                executedOnDeny = true
+                executedOnDeny.value = true
                 return AgentToolResult(success: true, output: "should not run")
             }
         )
@@ -595,7 +630,7 @@ final class AgentAutomationTests: XCTestCase {
         denyRunner.denyPending()
         await denyTask.value
 
-        XCTAssertFalse(executedOnDeny)
+        XCTAssertFalse(executedOnDeny.value)
         XCTAssertEqual(denyRunner.steps.first?.status, .denied)
         XCTAssertEqual(denyRunner.finalAnswer, "Skipped destructive command as requested.")
 

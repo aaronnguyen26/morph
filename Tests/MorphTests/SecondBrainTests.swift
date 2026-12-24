@@ -42,7 +42,24 @@ final class SecondBrainTests: XCTestCase {
         }
     }
 
-    private static func okHTTPResponse(url: URL) -> HTTPURLResponse {
+    private final class StringBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedValue: String?
+        var value: String? {
+            get {
+                lock.lock()
+                defer { lock.unlock() }
+                return storedValue
+            }
+            set {
+                lock.lock()
+                storedValue = newValue
+                lock.unlock()
+            }
+        }
+    }
+
+    nonisolated private static func okHTTPResponse(url: URL) -> HTTPURLResponse {
         HTTPURLResponse(
             url: url,
             statusCode: 200,
@@ -51,7 +68,7 @@ final class SecondBrainTests: XCTestCase {
         )!
     }
 
-    private static func chatResponseData(content: String, toolCalls: [[String: Any]]? = nil) throws -> Data {
+    nonisolated private static func chatResponseData(content: String, toolCalls: [[String: Any]]? = nil) throws -> Data {
         var message: [String: Any] = [
             "role": "assistant",
             "content": content
@@ -277,14 +294,14 @@ final class SecondBrainTests: XCTestCase {
             kind: .preference
         )
 
-        var capturedSystemPrompt: String?
+        let capturedSystemPrompt = StringBox()
         let queue = MockTransportQueue(handlers: [
             { request in
                 let bodyData = request.httpBody ?? Data()
                 if let json = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
                    let messages = json["messages"] as? [[String: Any]],
                    let firstSystem = messages.first(where: { ($0["role"] as? String) == "system" }) {
-                    capturedSystemPrompt = firstSystem["content"] as? String
+                    capturedSystemPrompt.value = firstSystem["content"] as? String
                 }
                 let data = try Self.chatResponseData(
                     content: "",
@@ -321,8 +338,8 @@ final class SecondBrainTests: XCTestCase {
 
         XCTAssertNil(runner.errorMessage)
         XCTAssertEqual(runner.finalAnswer, "Saved the swift testing note to Second Brain.")
-        XCTAssertTrue(capturedSystemPrompt?.contains("Relevant Second Brain Memories") == true)
-        XCTAssertTrue(capturedSystemPrompt?.contains("Always run swift test with -j 1") == true)
+        XCTAssertTrue(capturedSystemPrompt.value?.contains("Relevant Second Brain Memories") == true)
+        XCTAssertTrue(capturedSystemPrompt.value?.contains("Always run swift test with -j 1") == true)
 
         // Both the tool-saved project_note and the automatic episodic task outcome should be persisted.
         let projectNotes = store.listMemories(kind: .projectNote)

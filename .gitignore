@@ -47,3 +47,8 @@ stage_pedestal.png
 test_metal_render.jpg
 test_render.jpg
 
+# Local artifacts — never commit (see .claude/skills/morph-lessons/SKILL.md §9)
+.p-stack/
+.claude/
+LAUREN_TANG_FINDINGS.md
+
