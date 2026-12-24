@@ -149,7 +149,12 @@ public final class AgentRunner: ObservableObject {
         self.brainStore = brainStore
         self.allowUserDesktop = allowUserDesktop
         self.toolDefinitionsProvider = toolDefinitionsProvider ?? {
-            AgentToolRegistry.ollamaTools(includeUserDesktop: allowUserDesktop)
+            // Read the NOCA flag at call time so toggling it in Settings
+            // takes effect on the next run without restarting Morph.
+            AgentToolRegistry.ollamaTools(
+                includeUserDesktop: allowUserDesktop,
+                includeNOCA: NOCAStore.shared.isEnabled
+            )
         }
         self.irreversibleChecker = irreversibleChecker
         self.toolExecutor = toolExecutor ?? { name, args in
@@ -591,7 +596,7 @@ public final class AgentRunner: ObservableObject {
                         output: "Tool '\(toolName)' is disabled in Morph's isolated mini-computer mode. Run all web, Gmail, Drive, and account tasks exclusively in MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`). If `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, ask the user to click Sign In on Morph's Local Browser preview once."
                     )
                 } else {
-                    if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName) {
+                    if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName, arguments: args) {
                         yieldPanelForGUIInteraction()
                     }
                     result = await toolExecutor(toolName, args)
@@ -733,12 +738,31 @@ public final class AgentRunner: ObservableObject {
         switch toolName {
         case "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key":
             return true
+        case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag":
+            // Conservative default: treat as GUI interaction; the arguments
+            // overload below refines this for sandbox-targeted NOCA actions.
+            return true
         default:
             return false
         }
     }
 
+    /// Argument-aware variant: sandbox-targeted NOCA actions stay in the
+    /// isolated mini-computer and must not yield the panel for the desktop.
+    public static func isGUIInteractionTool(_ toolName: String, arguments: [String: JSONValue]) -> Bool {
+        if AgentToolRegistry.nocaToolNames.contains(toolName) {
+            // noca_drag is desktop-only regardless of the target argument.
+            if toolName == "noca_drag" { return true }
+            if let target = arguments["target"]?.stringValue?.lowercased() {
+                return target == "desktop"
+            }
+            return false // default target is the sandbox
+        }
+        return isGUIInteractionTool(toolName)
+    }
+
     public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
+        if toolName == "noca_observe" { return true }
         switch toolName {
         case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "browser_snapshot", "browser_history", "browser_bookmarks", "find_files":
             return true
@@ -753,6 +777,12 @@ public final class AgentRunner: ObservableObject {
     public static func isMutatingTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
         if toolName.hasPrefix("mouse_") {
             return true
+        }
+        switch toolName {
+        case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag":
+            return true
+        default:
+            break
         }
         switch toolName {
         case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type", "browser_press_key", "main_browser_click", "main_browser_type":
@@ -986,6 +1016,23 @@ public final class AgentRunner: ObservableObject {
             return "Find files matching \"\(truncate(str(["query", "q"]) ?? "", limit: 40))\""
         case "delegate_subtask":
             return "Delegate: \(truncate(str(["goal"]) ?? "", limit: 50))"
+        case "noca_observe":
+            return "NOCA observe \(str(["target"]) ?? "sandbox")"
+        case "noca_click":
+            if str(["selector"]) != nil {
+                return "NOCA click \"\(truncate(str(["selector"]) ?? "", limit: 44))\""
+            }
+            return "NOCA click at (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?"))"
+        case "noca_type":
+            return "NOCA type \"\(truncate(str(["text"]) ?? "", limit: 36))\""
+        case "noca_key":
+            return "NOCA key \(str(["key"]) ?? "?")"
+        case "noca_scroll":
+            return "NOCA scroll (\(num(["delta_y", "deltaY"]) ?? "0"))"
+        case "noca_drag":
+            return "NOCA drag (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?")) to (\(num(["to_x", "toX"]) ?? "?"), \(num(["to_y", "toY"]) ?? "?"))"
+        case "noca_wait":
+            return "NOCA wait \(num(["milliseconds"]) ?? "500")ms"
         default:
             return toolName
         }
@@ -1021,6 +1068,9 @@ public final class AgentRunner: ObservableObject {
     }
 
     private static func systemPrompt(allowUserDesktop: Bool) -> String {
+        let nocaLine = NOCAStore.shared.config.enabled
+            ? "\n- NOCA computer-use (enabled): when a task needs grounded GUI interaction, use `noca_observe` first, then `noca_click` / `noca_type` / `noca_key` / `noca_scroll` / `noca_wait`. Prefer `target=\"sandbox\"` (Morph's isolated mini-computer); use `target=\"desktop\"` only when the goal genuinely requires the user's visible desktop, and expect approval."
+            : ""
         if allowUserDesktop {
             return """
             You are Morph, an autonomous local macOS automation agent running via Ollama.
@@ -1038,7 +1088,7 @@ public final class AgentRunner: ObservableObject {
             Rules:
             1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
             2. After any mutating action, verify once with a single read-only check before concluding.
-            3. Never invent output; cite only observed tool results and keep your final answer terse.
+            3. Never invent output; cite only observed tool results and keep your final answer terse.\(nocaLine)
             """
         }
 
@@ -1059,7 +1109,7 @@ public final class AgentRunner: ObservableObject {
         Rules:
         1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
         2. After any mutating action, verify once with a single read-only check before concluding.
-        3. Never invent output; cite only observed tool results and keep your final answer terse.
+        3. Never invent output; cite only observed tool results and keep your final answer terse.\(nocaLine)
         """
     }
 }

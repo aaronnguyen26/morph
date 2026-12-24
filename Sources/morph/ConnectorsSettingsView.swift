@@ -6,6 +6,12 @@ public struct ConnectorsSettingsView: View {
     @ObservedObject private var store = ConnectorsStore.shared
     @ObservedObject private var theme = MorphTheme.shared
     @ObservedObject private var extBridge = MorphExtensionBridge.shared
+    @ObservedObject private var nocaStore = NOCAStore.shared
+
+    @State private var nocaBaseURL: String = ""
+    @State private var nocaPlannerModel: String = ""
+    @State private var nocaExecutorModel: String = ""
+    @State private var nocaBridgeURL: String = ""
 
     @State private var isOAuthAdvancedExpanded: Bool = false
     @State private var isOAuthSetupExpanded: Bool = false
@@ -44,6 +50,7 @@ public struct ConnectorsSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     connectorsSection
+                    nocaSection
                     googleOAuthAdvancedSection
                 }
                 .padding(20)
@@ -301,6 +308,93 @@ public struct ConnectorsSettingsView: View {
     }
 
     // MARK: - Google OAuth (Optional API Key)
+
+    // MARK: - NOCA Computer Use
+
+    private var nocaSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("NOCA Computer Use")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+            Text("NVIDIA Open Computer Agent style grounded GUI actions, adapted for macOS: a planner proposes one JSON action per turn and Morph executes it in the isolated mini-computer first. Desktop actions stay off and approval-gated unless you enable them. The API key is read from MORPH_NOCA_API_KEY / NVIDIA_API_KEY — never stored here.")
+                .font(.system(size: 11.5))
+                .foregroundColor(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("Enable NOCA tools (noca_observe / noca_click / noca_type / noca_key / noca_scroll / noca_drag / noca_wait)",
+                   isOn: Binding(
+                       get: { nocaStore.config.enabled },
+                       set: { value in nocaStore.update { $0.enabled = value } }
+                   ))
+                .font(.system(size: 12))
+                .foregroundColor(theme.textPrimary)
+
+            Toggle("Allow user-desktop NOCA actions (Accessibility / Screen Recording)",
+                   isOn: Binding(
+                       get: { nocaStore.config.allowUserDesktop },
+                       set: { value in nocaStore.update { $0.allowUserDesktop = value } }
+                   ))
+                .font(.system(size: 12))
+                .foregroundColor(theme.textPrimary)
+
+            Toggle("Require approval for desktop NOCA actions",
+                   isOn: Binding(
+                       get: { nocaStore.config.requireApprovalForDesktopActions },
+                       set: { value in nocaStore.update { $0.requireApprovalForDesktopActions = value } }
+                   ))
+                .font(.system(size: 12))
+                .foregroundColor(theme.textPrimary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                nocaField(label: "Planner endpoint (OpenAI-compatible base URL)", text: $nocaBaseURL,
+                          placeholder: "http://localhost:11434/v1",
+                          commit: { value in nocaStore.update { $0.baseURLString = value } })
+                nocaField(label: "Planner model", text: $nocaPlannerModel,
+                          placeholder: "e.g. gemma4:12b or a NVIDIA NIM model id",
+                          commit: { value in nocaStore.update { $0.plannerModel = value } })
+                nocaField(label: "Executor model (optional)", text: $nocaExecutorModel,
+                          placeholder: "Defaults to the planner model",
+                          commit: { value in nocaStore.update { $0.executorModel = value } })
+                nocaField(label: "External NOCA bridge URL (optional)", text: $nocaBridgeURL,
+                          placeholder: "http://127.0.0.1:8080 — your own NVIDIA NOCA service",
+                          commit: { value in nocaStore.update { $0.externalBridgeURLString = value } })
+            }
+        }
+        .padding(14)
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+        )
+        .onAppear {
+            nocaBaseURL = nocaStore.config.baseURLString
+            nocaPlannerModel = nocaStore.config.plannerModel
+            nocaExecutorModel = nocaStore.config.executorModel
+            nocaBridgeURL = nocaStore.config.externalBridgeURLString
+        }
+    }
+
+    private func nocaField(label: String, text: Binding<String>, placeholder: String, commit: @escaping (String) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(theme.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(theme.canvasSecondary)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .onSubmit { commit(text.wrappedValue) }
+        }
+    }
 
     private var googleOAuthAdvancedSection: some View {
         DisclosureGroup(isExpanded: $isOAuthAdvancedExpanded) {

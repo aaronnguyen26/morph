@@ -635,7 +635,103 @@ public enum AgentToolRegistry {
                 ]),
                 "required": .array([.string("goal")])
             ])
+        ),
+        ToolSpec(
+            name: "noca_observe",
+            description: "NOCA grounding step: observe the current UI (sandbox browser page by default, or the user's desktop with target=\"desktop\") and return elements/selectors/coordinates to ground the next action in.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object([
+                        "type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]),
+                        "description": .string("Where to observe (default: sandbox).")
+                    ])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_click",
+            description: "NOCA grounded click. Sandbox: pass \"selector\" (CSS selector or visible text). Desktop: pass \"x\" and \"y\" screen coordinates from a prior noca_observe (requires user-desktop approval).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to click (default: sandbox).")]),
+                    "selector": .object(["type": .string("string"), "description": .string("Sandbox only: CSS selector or visible text.")]),
+                    "x": .object(["type": .string("number"), "description": .string("Desktop only: X coordinate.")]),
+                    "y": .object(["type": .string("number"), "description": .string("Desktop only: Y coordinate.")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_type",
+            description: "NOCA grounded typing. Sandbox: pass \"selector\" and \"text\". Desktop: pass only \"text\" (requires user-desktop approval).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to type (default: sandbox).")]),
+                    "selector": .object(["type": .string("string"), "description": .string("Sandbox only: CSS selector, placeholder, or label.")]),
+                    "text": .object(["type": .string("string"), "description": .string("Text to type.")])
+                ]),
+                "required": .array([.string("text")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_key",
+            description: "NOCA grounded key press. Sandbox: key into the isolated browser. Desktop: key into the focused app (requires user-desktop approval).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to send the key (default: sandbox).")]),
+                    "key": .object(["type": .string("string"), "description": .string("Key name, e.g. Enter, Tab, Escape, ArrowDown.")])
+                ]),
+                "required": .array([.string("key")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_scroll",
+            description: "NOCA grounded scroll by pixel deltas (sandbox: delta_y only).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to scroll (default: sandbox).")]),
+                    "delta_x": .object(["type": .string("integer"), "description": .string("Horizontal scroll delta (desktop only).")]),
+                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta.")])
+                ]),
+                "required": .array([.string("delta_y")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_drag",
+            description: "NOCA grounded desktop drag from (x, y) to (to_x, to_y). Desktop only; requires user-desktop approval.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "x": .object(["type": .string("number"), "description": .string("Starting X coordinate.")]),
+                    "y": .object(["type": .string("number"), "description": .string("Starting Y coordinate.")]),
+                    "to_x": .object(["type": .string("number"), "description": .string("Destination X coordinate.")]),
+                    "to_y": .object(["type": .string("number"), "description": .string("Destination Y coordinate.")])
+                ]),
+                "required": .array([.string("x"), .string("y"), .string("to_x"), .string("to_y")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_wait",
+            description: "NOCA wait for dynamic content to settle (milliseconds, clamped to 0–30000).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "milliseconds": .object(["type": .string("integer"), "description": .string("Duration to wait (default: 500).")])
+                ]),
+                "required": .array([])
+            ])
         )
+    ]
+
+    /// NOCA tool names (gated behind `NOCAStore.config.enabled`).
+    public static let nocaToolNames: Set<String> = [
+        "noca_observe", "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag", "noca_wait"
     ]
 
     /// Foreground desktop-hijacking and user main-browser tools that must stay
@@ -655,17 +751,20 @@ public enum AgentToolRegistry {
         "main_browser_type"
     ]
 
-    private static func filteredSpecs(includeUserDesktop: Bool) -> [ToolSpec] {
-        if includeUserDesktop {
-            return specs
+    private static func filteredSpecs(includeUserDesktop: Bool, includeNOCA: Bool = false) -> [ToolSpec] {
+        var result = includeUserDesktop
+            ? specs
+            : specs.filter { !userDesktopToolNames.contains($0.name) }
+        if !includeNOCA {
+            result = result.filter { !nocaToolNames.contains($0.name) }
         }
-        return specs.filter { !userDesktopToolNames.contains($0.name) }
+        return result
     }
 
     /// Typed Ollama tool definitions for `OllamaClient`.
     /// Defaults to Morph's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
-    public static func ollamaTools(includeUserDesktop: Bool = false) -> [OllamaTool] {
-        filteredSpecs(includeUserDesktop: includeUserDesktop).map { spec in
+    public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = false) -> [OllamaTool] {
+        filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             OllamaTool(
                 type: "function",
                 function: OllamaToolFunction(
@@ -679,8 +778,8 @@ public enum AgentToolRegistry {
 
     /// Untyped dictionary representation of Ollama tool definitions.
     /// Defaults to Morph's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
-    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false) -> [[String: Any]] {
-        filteredSpecs(includeUserDesktop: includeUserDesktop).map { spec in
+    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = false) -> [[String: Any]] {
+        filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             [
                 "type": "function",
                 "function": [
@@ -705,6 +804,17 @@ public enum AgentToolRegistry {
     public static func isIrreversible(toolName: String, arguments: [String: JSONValue]) -> String? {
         if userDesktopToolNames.contains(toolName) {
             return "Controlling the user's visible desktop or main browser ('\(toolName)') requires explicit UserDesktop approval."
+        }
+
+        // NOCA: sandbox actions run in Morph's isolated mini-computer and are
+        // safe; any desktop-targeted mutating action needs approval, matching
+        // NOCA's configurable tool approvals.
+        if nocaToolNames.contains(toolName),
+           toolName != "noca_observe", toolName != "noca_wait" {
+            let target = stringArg(arguments, keys: ["target"]) ?? "sandbox"
+            if target == "desktop" || toolName == "noca_drag" {
+                return "NOCA desktop action '\(toolName)' controls the user's visible desktop and requires explicit approval."
+            }
         }
 
         switch toolName {
@@ -1251,6 +1361,66 @@ public enum AgentToolRegistry {
 
         case "delegate_subtask":
             return AgentToolResult(success: false, output: "delegate_subtask requires an active AgentRunner loop.")
+
+        case "noca_observe", "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag", "noca_wait":
+            let target = NOCATarget(rawValue: (stringArg(arguments, keys: ["target"]) ?? "sandbox").lowercased()) ?? .sandboxBrowser
+            switch toolName {
+            case "noca_observe":
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .observe, target: target),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            case "noca_click":
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .click, target: target,
+                               selector: stringArg(arguments, keys: ["selector", "text"]),
+                               x: doubleArg(arguments, keys: ["x"]),
+                               y: doubleArg(arguments, keys: ["y"])),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            case "noca_type":
+                guard let text = stringArg(arguments, keys: ["text"]) else {
+                    return AgentToolResult(success: false, output: "Missing required string parameter 'text' for noca_type.")
+                }
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .type, target: target,
+                               selector: stringArg(arguments, keys: ["selector"]), text: text),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            case "noca_key":
+                guard let key = stringArg(arguments, keys: ["key"]) else {
+                    return AgentToolResult(success: false, output: "Missing required string parameter 'key' for noca_key.")
+                }
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .key, target: target, key: key),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            case "noca_scroll":
+                guard let deltaY = intArg(arguments, keys: ["delta_y", "deltaY"]) else {
+                    return AgentToolResult(success: false, output: "Missing required integer parameter 'delta_y' for noca_scroll.")
+                }
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .scroll, target: target,
+                               deltaX: intArg(arguments, keys: ["delta_x", "deltaX"]) ?? 0,
+                               deltaY: deltaY),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            case "noca_drag":
+                guard let x = doubleArg(arguments, keys: ["x"]), let y = doubleArg(arguments, keys: ["y"]),
+                      let toX = doubleArg(arguments, keys: ["to_x", "toX"]), let toY = doubleArg(arguments, keys: ["to_y", "toY"]) else {
+                    return AgentToolResult(success: false, output: "Missing required coordinates (x, y, to_x, to_y) for noca_drag.")
+                }
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .drag, target: .desktop, x: x, y: y, toX: toX, toY: toY),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            default: // noca_wait
+                return await NOCAExecutor.execute(
+                    NOCAAction(kind: .wait, target: target,
+                               milliseconds: max(0, min(intArg(arguments, keys: ["milliseconds", "ms"]) ?? 500, 30_000))),
+                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                )
+            }
 
         default:
             return AgentToolResult(success: false, output: "Unknown tool '\(toolName)'.")
