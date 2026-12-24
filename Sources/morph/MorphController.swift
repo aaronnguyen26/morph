@@ -7,7 +7,7 @@ import Combine
 public final class MorphController: NSObject, NSWindowDelegate {
     public private(set) static weak var shared: MorphController?
 
-    public static let agentPopupWidth: CGFloat = 640
+    public static let agentPopupWidth: CGFloat = 560
     public static let agentPopupCompactHeight: CGFloat = 58
     public static let agentPopupExpandedHeight: CGFloat = 416
     public static let agentPopupBrowserExpandedHeight: CGFloat = 636

@@ -44,6 +44,18 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     @Published public private(set) var isInteractiveWindowPresented: Bool = false
     @Published public private(set) var needsUserSignIn: Bool = false
 
+    /// Whether the virtual-computer viewer window (the live `WKWebView`
+    /// detached from offscreen mode) is currently open for watching.
+    @Published public private(set) var isVirtualComputerVisible: Bool = false
+    /// Whether the Spotlight preview is refreshing on a live interval while
+    /// the agent works (see `setLivePreviewEnabled(_:)`).
+    @Published public private(set) var isLivePreviewActive: Bool = false
+
+    /// How often the Spotlight preview re-captures the virtual computer
+    /// while live preview is enabled. Fast enough to follow the agent,
+    /// slow enough to keep `takeSnapshot` off the hot path.
+    public static let livePreviewInterval: TimeInterval = 1.0
+
     private let webView: WKWebView
     private var navigationContinuation: CheckedContinuation<Result<Void, Error>, Never>?
     private var navigationTimeoutTask: Task<Void, Never>?
@@ -53,6 +65,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     private var interactiveURLField: NSTextField?
     private var interactiveBackButton: NSButton?
     private var interactiveForwardButton: NSButton?
+    private var livePreviewTask: Task<Void, Never>?
+    private var livePreviewRequested: Bool = false
     nonisolated(unsafe) private var willTerminateObserver: NSObjectProtocol?
 
     public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
@@ -112,6 +126,46 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Temporarily attaches Morph's persistent `WKWebView` to a dedicated sign-in / debug `NSWindow`
     /// so the user can inspect pages or log into accounts directly without wiping cookies/session.
+    /// Opens (or focuses) the virtual-computer viewer: the same isolated
+    /// `WKWebView` shown live in a window, so the user watches the agent
+    /// work inside Morph's mini-computer without touching their own
+    /// browser or desktop. User-initiated only (the eye toggle).
+    public func setVirtualComputerVisible(_ visible: Bool) {
+        if visible {
+            presentInteractiveWindow()
+        } else {
+            dismissInteractiveWindow()
+        }
+    }
+
+    /// Starts/stops refreshing the Spotlight preview on
+    /// `livePreviewInterval` while the agent is working. Polling is
+    /// suppressed while the viewer window is open (the live `WKWebView`
+    /// is already on screen) and disabled in test mode.
+    public func setLivePreviewEnabled(_ enabled: Bool) {
+        livePreviewRequested = enabled
+        reconcileLivePreview()
+    }
+
+    private func reconcileLivePreview() {
+        if livePreviewRequested, !MorphEnvironment.isTestingEnvironment, !isInteractiveWindowPresented, livePreviewTask == nil {
+            isLivePreviewActive = true
+            livePreviewTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: UInt64(Self.livePreviewInterval * 1_000_000_000))
+                    guard !Task.isCancelled, let self else { return }
+                    if !self.isInteractiveWindowPresented {
+                        await self.captureAutomaticSnapshot()
+                    }
+                }
+            }
+        } else if !livePreviewRequested || isInteractiveWindowPresented {
+            livePreviewTask?.cancel()
+            livePreviewTask = nil
+            isLivePreviewActive = false
+        }
+    }
+
     public func presentInteractiveWindow(initialURL: String? = nil) {
         if let existing = interactiveWindow {
             if !MorphEnvironment.isTestingEnvironment {
@@ -227,6 +281,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         self.interactiveBackButton = backButton
         self.interactiveForwardButton = forwardButton
         self.isInteractiveWindowPresented = true
+        self.isVirtualComputerVisible = true
+        reconcileLivePreview()
 
         if !MorphEnvironment.isTestingEnvironment {
             window.makeKeyAndOrderFront(nil)
@@ -276,6 +332,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         interactiveBackButton = nil
         interactiveForwardButton = nil
         isInteractiveWindowPresented = false
+        isVirtualComputerVisible = false
+        reconcileLivePreview()
         syncPublishedState()
 
         Task { @MainActor [weak self] in

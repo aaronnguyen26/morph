@@ -554,7 +554,10 @@ public struct NOCABridgeClient: Sendable {
 // MARK: - Configuration
 
 public struct NOCAConfig: Sendable, Equatable {
-    public var enabled: Bool = false
+    /// On by default: Morph runs as a NOCA-style planner→executor agent.
+    /// Sandbox-first is the default posture — `allowUserDesktop` stays off
+    /// and desktop actions stay approval-gated until the user opts in.
+    public var enabled: Bool = true
     /// OpenAI-compatible base URL (e.g. `http://localhost:11434/v1` or an
     /// NVIDIA NIM endpoint). Ollama's `/v1` is the zero-key default.
     public var baseURLString: String = "http://localhost:11434/v1"

@@ -76,11 +76,11 @@ final class SpotlightBarTests: XCTestCase {
 
     func testDefaultSpotlightFrameIsCenteredNearTop() {
         let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
-        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: 640, height: 58)
-        XCTAssertEqual(frame.width, 640, accuracy: 1)
+        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: 560, height: 58)
+        XCTAssertEqual(frame.width, 560, accuracy: 1)
         XCTAssertEqual(frame.height, 58, accuracy: 1)
-        // Horizontally centered: (1920 - 640) / 2 = 640.
-        XCTAssertEqual(frame.minX, 640, accuracy: 2)
+        // Horizontally centered: (1920 - 560) / 2 = 680.
+        XCTAssertEqual(frame.minX, 680, accuracy: 2)
         // Near the top: topOffset clamped to 140, so y = 1080 - 140 - 58 = 882.
         XCTAssertEqual(frame.minY, 882, accuracy: 2)
         XCTAssertEqual(frame.maxY, 940, accuracy: 2)
@@ -90,9 +90,9 @@ final class SpotlightBarTests: XCTestCase {
         let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
         // Anchor far off the right edge and above the top edge.
         let offscreen = SpotlightAnchor(x: 9999, top: 9999)
-        let frame = NotchPanel.frame(forAnchor: offscreen, visible: visible, width: 640, height: 58)
-        // x clamped to visible.maxX - width = 1280.
-        XCTAssertEqual(frame.minX, 1280, accuracy: 1)
+        let frame = NotchPanel.frame(forAnchor: offscreen, visible: visible, width: 560, height: 58)
+        // x clamped to visible.maxX - width = 1360.
+        XCTAssertEqual(frame.minX, 1360, accuracy: 1)
         // top clamped to visible.maxY = 1080, so y = 1080 - 58 = 1022.
         XCTAssertEqual(frame.maxY, 1080, accuracy: 1)
         XCTAssertEqual(frame.minY, 1022, accuracy: 1)
@@ -102,12 +102,12 @@ final class SpotlightBarTests: XCTestCase {
         let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
         // Anchor with a top edge below the minimum (visible.minY + height).
         let low = SpotlightAnchor(x: 0, top: 10)
-        let frame = NotchPanel.frame(forAnchor: low, visible: visible, width: 640, height: 58)
+        let frame = NotchPanel.frame(forAnchor: low, visible: visible, width: 560, height: 58)
         XCTAssertEqual(frame.minY, 0, accuracy: 1)
     }
 
     func testAnchorFromFrameRoundTripsTopLeft() {
-        let frame = NSRect(x: 100, y: 500, width: 640, height: 58)
+        let frame = NSRect(x: 100, y: 500, width: 560, height: 58)
         let anchor = NotchPanel.anchor(from: frame)
         XCTAssertEqual(anchor.x, 100, accuracy: 1)
         XCTAssertEqual(anchor.top, 558, accuracy: 1)
@@ -163,19 +163,19 @@ final class SpotlightBarTests: XCTestCase {
     }
 
     func testDragZoneCoversChromeButNotTextFieldMiddle() {
-        // Idle bar: 640x58 at (640, 882). Text field occupies the middle band.
-        let frame = NSRect(x: 640, y: 882, width: 640, height: 58)
+        // Idle bar: 560x58 at (680, 882). Text field occupies the middle band.
+        let frame = NSRect(x: 680, y: 882, width: 560, height: 58)
         XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 936), frame: frame)) // top strip
         XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 886), frame: frame)) // bottom strip
-        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 645, y: 911), frame: frame)) // left padding
-        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 1275, y: 911), frame: frame)) // right padding
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 685, y: 911), frame: frame)) // left padding
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 1235, y: 911), frame: frame)) // right padding
         XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 911), frame: frame)) // middle = text field
         XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 870), frame: frame)) // outside frame
     }
 
     func testDragZoneBelowCommandBarIsNotDraggable() {
         // Expanded bar: activeContent lives below the 58pt command bar.
-        let frame = NSRect(x: 640, y: 524, width: 640, height: 416)
+        let frame = NSRect(x: 680, y: 524, width: 560, height: 416)
         XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 935), frame: frame)) // top strip
         XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 700), frame: frame)) // step rows
     }

@@ -142,9 +142,13 @@ final class NOCATests: XCTestCase {
         XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_drag", arguments: [:]))
     }
 
-    func testNOCAStoreDefaultsDisabledAndPersistsInMemory() {
+    func testNOCAStoreDefaultsSandboxFirstAndPersistsInMemory() {
         let store = NOCAStore(config: NOCAConfig())
-        XCTAssertFalse(store.config.enabled)
+        // NOCA on by default, sandbox-first: desktop stays off and
+        // approval-gated until the user opts in.
+        XCTAssertTrue(store.config.enabled)
+        XCTAssertFalse(store.config.allowUserDesktop)
+        XCTAssertTrue(store.config.requireApprovalForDesktopActions)
         XCTAssertEqual(store.config.baseURLString, "http://localhost:11434/v1")
         store.update { $0.enabled = true }
         XCTAssertTrue(store.config.enabled)

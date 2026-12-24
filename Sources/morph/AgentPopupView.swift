@@ -68,6 +68,17 @@ public struct AgentPopupView: View {
         .onChange(of: agentRunner.pendingApproval?.id) { _, _ in
             isApprovalExpanded = false
         }
+        .onAppear {
+            sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning)
+        }
+        .onDisappear {
+            sandboxBrowser.setLivePreviewEnabled(false)
+        }
+        .onChange(of: agentRunner.isRunning) { _, isRunning in
+            // Refresh the virtual-computer preview continuously while the
+            // agent works, so the user sees progress in real time.
+            sandboxBrowser.setLivePreviewEnabled(isRunning)
+        }
         .onExitCommand {
             dismissPopup()
         }
@@ -145,6 +156,8 @@ public struct AgentPopupView: View {
                 .help("Clear results")
             }
 
+            virtualComputerButton
+
             settingsButton
         }
         .padding(.horizontal, 16)
@@ -170,6 +183,31 @@ public struct AgentPopupView: View {
                 .foregroundColor(theme.textSecondary)
                 .frame(width: 16, height: 16)
         }
+    }
+
+    /// Eye toggle for Morph's virtual computer: opens the isolated
+    /// mini-computer (`MorphSandboxBrowser`) live in its own window so
+    /// the user can watch the agent work without the agent ever
+    /// touching their real screen or browser.
+    private var virtualComputerButton: some View {
+        Button {
+            sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
+        } label: {
+            Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.textPrimary : theme.textTertiary)
+                .frame(width: 26, height: 26)
+                .contentShape(Circle())
+                .background(
+                    Circle()
+                        .fill(sandboxBrowser.isVirtualComputerVisible ? theme.cardBackgroundElevated : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+        .help(sandboxBrowser.isVirtualComputerVisible
+              ? "Hide Morph's virtual computer"
+              : "Watch Morph's virtual computer")
+        .accessibilityLabel("Virtual computer")
     }
 
     private var settingsButton: some View {
@@ -317,6 +355,46 @@ public struct AgentPopupView: View {
                     ProgressView()
                         .controlSize(.mini)
                 }
+
+                if sandboxBrowser.isLivePreviewActive {
+                    Text("LIVE")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.inactivePillBackground)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        )
+                }
+
+                Button {
+                    sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
+                            .font(.system(size: 9.5, weight: .medium))
+                        Text(sandboxBrowser.isVirtualComputerVisible ? "Hide" : "Watch")
+                            .font(.system(size: 10.5, weight: .medium))
+                    }
+                    .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.textPrimary : theme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(sandboxBrowser.isVirtualComputerVisible ? theme.cardBackgroundElevated : theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Watch the agent work live inside Morph's virtual computer")
 
                 Button {
                     if sandboxBrowser.isInteractiveWindowPresented {

@@ -67,6 +67,21 @@ else
     LINT_FAILURES=$((LINT_FAILURES + 1))
 fi
 
+# Presence gates: the virtual-computer (NOCA) viewer and narrow Spotlight bar.
+# The agent must work inside Morph's isolated mini-computer, watchable live
+# via the eye toggle; the bar stays 560pt wide.
+if grep -qF 'public static let agentPopupWidth: CGFloat = 560' "Sources/morph/MorphController.swift" \
+   && grep -qF 'func setVirtualComputerVisible(_ visible: Bool)' "Sources/morph/MorphSandboxBrowser.swift" \
+   && grep -qF 'func setLivePreviewEnabled(_ enabled: Bool)' "Sources/morph/MorphSandboxBrowser.swift" \
+   && grep -qF 'sandboxBrowser.setLivePreviewEnabled' "Sources/morph/AgentPopupView.swift" \
+   && grep -qF '"eye"' "Sources/morph/AgentPopupView.swift" \
+   && grep -qF 'public var enabled: Bool = true' "Sources/morph/NOCA.swift"; then
+    echo "✅ Virtual-computer viewer (eye + live preview) present, Spotlight bar 560pt, NOCA sandbox-first on by default"
+else
+    echo "❌ Structural lint failed: virtual-computer viewer / Spotlight width / NOCA default missing"
+    LINT_FAILURES=$((LINT_FAILURES + 1))
+fi
+
 if [ "$LINT_FAILURES" -ne 0 ]; then
     echo "❌ Structural lint failed with $LINT_FAILURES violation(s)."
     exit 1
@@ -90,6 +105,8 @@ TEST_SUITES=(
     "AgentAutomationTests"
     "MorphThemeTests"
     "SpotlightBarTests"
+    "NOCATests"
+    "VirtualComputerTests"
 )
 
 echo "🧪 Running targeted SwiftPM test suites sequentially..."
