@@ -353,6 +353,69 @@ public struct OpenAICompatiblePlanner: NOCAPlanner {
     }
 }
 
+/// Planner backed by the local Muse model (Magnitude, Anthropic-compatible
+/// Messages API). Used when no OpenAI-compatible planner model is configured,
+/// so NOCA plans with the same local model Morph itself runs on.
+public struct AnthropicMessagesPlanner: NOCAPlanner {
+    public let backend: MagnitudeClaudeBackend
+
+    public init(backend: MagnitudeClaudeBackend = MagnitudeClaudeBackend()) {
+        self.backend = backend
+    }
+
+    public func plan(goal: String, observation: String, history: [String]) async throws -> NOCAAction {
+        guard let model = backend.defaultModel, !model.isEmpty else {
+            throw NOCAPlannerError.emptyModel
+        }
+        // Reuse the backend's request/response conversion by driving its chat
+        // with the JSON-action prompt; the transport override is only for
+        // tests, where the backend itself is built with a stub transport.
+        let system = """
+        You are Morph's NOCA planner, a computer-use agent. Return EXACTLY ONE JSON object, nothing else.
+        Shape: {"action":"observe|click|type|key|scroll|drag|wait|done","target":"sandbox|desktop", ...}
+        Prefer target "sandbox" (Morph's isolated mini-computer browser) for web tasks. Use "desktop" only when the goal needs the user's visible desktop.
+        Sandbox: click/type use "selector"; key uses "key"; scroll uses "delta_y". Desktop: click/drag use "x","y" (and "to_x","to_y" for drag); type uses "text".
+        Observe first when you do not know the current UI. Use "done" with "answer" only when the goal is complete.
+        Never invent coordinates or selectors that were not in the observation.
+        """
+        let user = """
+        Goal: \(goal)
+        Recent actions:
+        \(history.isEmpty ? "(none)" : history.joined(separator: "\n"))
+        Latest observation:
+        \(observation.isEmpty ? "(no observation yet — observe first)" : observation)
+        """
+        let response = try await backend.chat(
+            model: model,
+            messages: [
+                OllamaChatMessage(role: "system", content: system),
+                OllamaChatMessage(role: "user", content: user)
+            ],
+            tools: nil,
+            think: false
+        )
+        let content = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !content.isEmpty else { throw NOCAParseError.invalidJSON }
+        return try NOCAActionParser.parse(content)
+    }
+}
+
+/// Resolves the NOCA planner for the current configuration: an explicit
+/// OpenAI-compatible model wins; otherwise the local Claude (Magnitude)
+/// model is used, then a user-run external NOCA bridge.
+public enum NOCAPlannerFactory {
+    public static func makePlanner(config: NOCAConfig) -> (any NOCAPlanner)? {
+        if !config.plannerModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let baseURL = config.baseURL {
+            return OpenAICompatiblePlanner(baseURL: baseURL, model: config.plannerModel)
+        }
+        if MagnitudeClaudeBackend.environmentModel != nil {
+            return AnthropicMessagesPlanner()
+        }
+        return nil
+    }
+}
+
 /// Lite mode (mirrors NOCA's model-free controller): a caller-supplied
 /// structured request maps directly to an action without any model call.
 public enum NOCALite {

@@ -349,8 +349,8 @@ public struct ConnectorsSettingsView: View {
                 nocaField(label: "Planner endpoint (OpenAI-compatible base URL)", text: $nocaBaseURL,
                           placeholder: "http://localhost:11434/v1",
                           commit: { value in nocaStore.update { $0.baseURLString = value } })
-                nocaField(label: "Planner model", text: $nocaPlannerModel,
-                          placeholder: "e.g. gemma4:12b or a NVIDIA NIM model id",
+                nocaField(label: "Planner model (OpenAI-compatible, optional)", text: $nocaPlannerModel,
+                          placeholder: "Leave empty to plan with the local Claude (Magnitude) model",
                           commit: { value in nocaStore.update { $0.plannerModel = value } })
                 nocaField(label: "Executor model (optional)", text: $nocaExecutorModel,
                           placeholder: "Defaults to the planner model",

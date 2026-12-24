@@ -119,7 +119,13 @@ public final class AgentRunner: ObservableObject {
     @Published public var finalAnswer: String?
     @Published public var errorMessage: String?
 
-    private let client: OllamaClient
+    /// Explicitly injected Ollama client (tests / custom endpoints). `nil`
+    /// means use backend discovery instead.
+    private let injectedClient: OllamaClient?
+    /// Injected backend for tests; `nil` means discover Ollama → local Claude.
+    private let injectedBackend: (any LocalModelBackend)?
+    /// The backend that last answered discovery. `nil` until a prompt runs.
+    private var activeBackend: (any LocalModelBackend)?
     private let maxSteps: Int?
     private let brainStore: SecondBrainStore
     private let allowUserDesktop: Bool
@@ -134,7 +140,7 @@ public final class AgentRunner: ObservableObject {
     private var didYieldPanelForGUI: Bool = false
 
     public init(
-        client: OllamaClient = OllamaClient(),
+        client: OllamaClient? = nil,
         maxSteps: Int? = nil,
         brainStore: SecondBrainStore = .shared,
         allowUserDesktop: Bool = false,
@@ -142,9 +148,11 @@ public final class AgentRunner: ObservableObject {
         irreversibleChecker: @escaping IrreversibleChecker = { name, args in
             AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
         },
-        toolExecutor: ToolExecutor? = nil
+        toolExecutor: ToolExecutor? = nil,
+        backend: (any LocalModelBackend)? = nil
     ) {
-        self.client = client
+        self.injectedClient = client
+        self.injectedBackend = backend
         self.maxSteps = maxSteps.map { max(1, $0) }
         self.brainStore = brainStore
         self.allowUserDesktop = allowUserDesktop
@@ -170,27 +178,64 @@ public final class AgentRunner: ObservableObject {
     // MARK: - Model Discovery
 
     public func refreshModels() async {
-        do {
-            let tags = try await client.listModels()
-            let names = tags.map(\.name)
+        // Prefer the backend that already answered; fall back to discovery
+        // (Ollama → local Claude) and, if Ollama is down, auto-start it once.
+        if let activeBackend, let names = try? await activeBackend.listModels(), !names.isEmpty {
             isOllamaReachable = true
             lastDiscoveryError = nil
             availableModels = names
             selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
-        } catch let clientError as OllamaClientError {
-            if case .ollamaNotRunning = clientError {
-                isOllamaReachable = false
-                lastDiscoveryError = nil
-            } else {
-                isOllamaReachable = true
-                lastDiscoveryError = clientError.localizedDescription
-            }
-            availableModels = []
-        } catch {
-            isOllamaReachable = false
-            lastDiscoveryError = error.localizedDescription
-            availableModels = []
+            return
         }
+
+        if let injectedBackend, let names = try? await injectedBackend.listModels(), !names.isEmpty {
+            activeBackend = injectedBackend
+            isOllamaReachable = true
+            lastDiscoveryError = nil
+            availableModels = names
+            selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
+            return
+        }
+
+        // An explicitly injected Ollama client (tests, custom endpoints)
+        // takes precedence over probing the machine's default servers.
+        if let injectedClient {
+            let ollama = OllamaBackend(client: injectedClient)
+            if let names = try? await ollama.listModels(), !names.isEmpty {
+                activeBackend = ollama
+                isOllamaReachable = true
+                lastDiscoveryError = nil
+                availableModels = names
+                selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
+                return
+            }
+        }
+
+        if let discovered = await LocalModelDiscovery.discover() {
+            activeBackend = discovered.backend
+            isOllamaReachable = true
+            lastDiscoveryError = nil
+            availableModels = discovered.models
+            selectedModel = Self.choosePreferredModel(current: selectedModel, available: discovered.models)
+            return
+        }
+
+        // Ollama may simply not be running yet (the common "not reachable"
+        // cause). Start `ollama serve` once and retry before giving up.
+        if !MorphEnvironment.isTestingEnvironment,
+           await LocalModelDiscovery.startOllamaServerIfNeeded(),
+           let discovered = await LocalModelDiscovery.discover() {
+            activeBackend = discovered.backend
+            isOllamaReachable = true
+            lastDiscoveryError = nil
+            availableModels = discovered.models
+            selectedModel = Self.choosePreferredModel(current: selectedModel, available: discovered.models)
+            return
+        }
+
+        isOllamaReachable = false
+        lastDiscoveryError = "No local model server is reachable. Ollama was not found at \(LocalModelDiscovery.ollamaBaseURL.absoluteString) and the local Claude (Magnitude) proxy was not found at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString). Start Ollama (open the Ollama app, or run `ollama serve`) or start Magnitude, then try again."
+        availableModels = []
     }
 
     public static func choosePreferredModel(current: String, available: [String]) -> String {
@@ -336,12 +381,24 @@ public final class AgentRunner: ObservableObject {
             if let discoveryError = lastDiscoveryError, !discoveryError.isEmpty {
                 msg = discoveryError
             } else if isOllamaReachable {
-                msg = "No local Ollama models installed. Pull a model such as `qwen3.8:27b` or `gemma4:12b`."
+                msg = "No local models installed. Pull one with `ollama pull gemma4:12b`, or start Magnitude for the local Claude model."
             } else {
-                msg = "Ollama is not reachable at \(client.baseURL.absoluteString). Start Ollama locally (`ollama serve`)."
+                msg = "No local model server is reachable (Ollama at \(LocalModelDiscovery.ollamaBaseURL.absoluteString), local Claude at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString)). Start Ollama (`ollama serve`) or Magnitude, then try again."
             }
             if isCurrentRootRun() { errorMessage = msg }
             return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)
+        }
+
+        // Lazily adopt an injected client/backend without a discovery round
+        // trip (tests preset `selectedModel` and skip `refreshModels`).
+        if activeBackend == nil, let injectedBackend {
+            activeBackend = injectedBackend
+        } else if activeBackend == nil, let injectedClient {
+            activeBackend = OllamaBackend(client: injectedClient)
+        }
+        guard let backend = activeBackend else {
+            if isCurrentRootRun() { errorMessage = lastDiscoveryError ?? "No local model backend was discovered." }
+            return LoopOutcome(finalAnswer: nil, errorMessage: lastDiscoveryError ?? "No local model backend was discovered.", stepCount: 0, verified: false, hitStepLimit: false)
         }
 
         let model = selectedModel
@@ -369,6 +426,7 @@ public final class AgentRunner: ObservableObject {
         var lastToolCallArgs: [String: JSONValue]?
         var consecutiveIdenticalCalls = 0
         var turnCount = 0
+        var didBackendRecoveryAttempt = false
 
         while stepLimit.map({ turnCount < $0 }) ?? true {
             turnCount += 1
@@ -381,23 +439,31 @@ public final class AgentRunner: ObservableObject {
 
             let response: OllamaChatResponse
             do {
-                response = try await client.chat(
+                response = try await backend.chat(
                     model: model,
                     messages: messages,
                     tools: tools.isEmpty ? nil : tools,
-                    think: false,
-                    keepAlive: OllamaClient.defaultKeepAlive
+                    think: false
                 )
                 isOllamaReachable = true
             } catch OllamaClientError.cancelled {
+                if isCurrentRootRun() { errorMessage = "Cancelled." }
+                return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+            } catch MagnitudeBackendError.cancelled {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
             } catch is CancellationError {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
             } catch {
-                if let clientError = error as? OllamaClientError,
-                   case .ollamaNotRunning = clientError {
+                if (error is OllamaClientError || error is MagnitudeBackendError), !didBackendRecoveryAttempt {
+                    // A dead backend mid-run: rediscover and retry this turn
+                    // exactly once, then fail loudly instead of looping.
+                    didBackendRecoveryAttempt = true
+                    await refreshModels()
+                    if activeBackend != nil, !availableModels.isEmpty {
+                        continue
+                    }
                     isOllamaReachable = false
                 }
                 let msg = error.localizedDescription

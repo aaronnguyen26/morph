@@ -212,9 +212,14 @@ public struct OllamaToolFunction: Codable, Sendable, Equatable {
 }
 
 public struct OllamaToolCall: Codable, Sendable, Equatable {
+    /// Provider call id (Anthropic `tool_use` ids). Ollama omits it; the
+    /// Anthropic/Magnitude backend preserves it so follow-up `tool_result`
+    /// blocks pair up correctly.
+    public let id: String?
     public let function: OllamaToolCallFunction
 
-    public init(function: OllamaToolCallFunction) {
+    public init(id: String? = nil, function: OllamaToolCallFunction) {
+        self.id = id
         self.function = function
     }
 }
