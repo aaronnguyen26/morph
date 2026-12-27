@@ -8,6 +8,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
 
     public weak var model: NotchModel?
     public weak var controller: MorphController?
+    public private(set) var mainMenu: NSMenu?
 
     private var localKeyMonitor: Any?
     private var hotKeyHandlerRef: EventHandlerRef?
@@ -34,13 +35,17 @@ public final class ShortcutManager: NSObject, ObservableObject {
         removeCarbonHotKeys()
     }
 
-    // MARK: - Minimal Main Menu (supports standard text editing in Spotlight bar)
+    // MARK: - Minimal Main Menu (supports standard text editing & window shortcuts)
 
     public func setupMainMenu() {
         let mainMenu = NSMenu(title: "MorphMainMenu")
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "Morph")
+        let settingsItem = NSMenuItem(title: "Settings...", action: #selector(openSettings), keyEquivalent: ",")
+        settingsItem.target = self
+        appMenu.addItem(settingsItem)
+        appMenu.addItem(NSMenuItem.separator())
         let quitItem = NSMenuItem(title: "Quit Morph", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem)
@@ -61,6 +66,15 @@ public final class ShortcutManager: NSObject, ObservableObject {
         editMenuItem.submenu = editMenu
         mainMenu.addItem(editMenuItem)
 
+        let windowMenuItem = NSMenuItem()
+        let windowMenu = NSMenu(title: "Window")
+        let closeItem = NSMenuItem(title: "Close Window", action: #selector(closeActiveWindow), keyEquivalent: "w")
+        closeItem.target = self
+        windowMenu.addItem(closeItem)
+        windowMenuItem.submenu = windowMenu
+        mainMenu.addItem(windowMenuItem)
+
+        self.mainMenu = mainMenu
         if !MorphEnvironment.isTestingEnvironment {
             NSApp.mainMenu = mainMenu
         }
@@ -79,7 +93,9 @@ public final class ShortcutManager: NSObject, ObservableObject {
         }
     }
 
-    private func handleLocalKeyDown(_ event: NSEvent) -> Bool {
+    /// Routes local keyboard shortcuts across Spotlight, Settings, and the Virtual Computer window.
+    /// `keyWindow` is injectable for deterministic unit testing.
+    public func handleLocalKeyDown(_ event: NSEvent, keyWindow: NSWindow? = NSApp?.keyWindow) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         // ⌘⇧M toggles the Spotlight bar
@@ -88,20 +104,45 @@ public final class ShortcutManager: NSObject, ObservableObject {
             return true
         }
 
-        guard let controller = controller, controller.isAgentPopupOpen else {
+        // ⌘, opens Settings
+        if event.keyCode == UInt16(kVK_ANSI_Comma) && flags == .command {
+            controller?.presentConnectorsSettings()
+            return true
+        }
+
+        // ⌘. stops an active run
+        if event.keyCode == UInt16(kVK_ANSI_Period) && flags == .command {
+            if let runner = controller?.model.agentRunner, runner.isRunning {
+                runner.cancel()
+                return true
+            }
             return false
         }
 
-        // Esc dismisses
-        if event.keyCode == UInt16(kVK_Escape) && flags.isEmpty {
-            controller.dismissAgentPopup()
-            return true
+        // ⌘W closes whichever Morph window is currently key
+        if event.keyCode == UInt16(kVK_ANSI_W) && flags == .command {
+            if let controller = controller, controller.isAgentPopupOpen, keyWindow === controller.panel {
+                controller.dismissAgentPopup()
+                return true
+            }
+            if let keyWindow {
+                keyWindow.performClose(nil)
+                return true
+            }
+            if let controller = controller, controller.isAgentPopupOpen {
+                controller.dismissAgentPopup()
+                return true
+            }
+            return false
         }
 
-        // ⌘W dismisses
-        if event.keyCode == UInt16(kVK_ANSI_W) && flags == .command {
-            controller.dismissAgentPopup()
-            return true
+        // Esc only dismisses Spotlight when the Spotlight panel itself is the key window
+        if event.keyCode == UInt16(kVK_Escape) && flags.isEmpty {
+            if let controller = controller, controller.isAgentPopupOpen, keyWindow === controller.panel {
+                controller.dismissAgentPopup()
+                return true
+            }
+            return false
         }
 
         return false
@@ -190,6 +231,19 @@ public final class ShortcutManager: NSObject, ObservableObject {
             RemoveEventHandler(handler)
             hotKeyHandlerRef = nil
         }
+    }
+
+    @objc private func openSettings() {
+        controller?.presentConnectorsSettings()
+    }
+
+    @objc private func closeActiveWindow() {
+        let keyWindow = NSApp?.keyWindow
+        if let controller = controller, controller.isAgentPopupOpen, keyWindow === controller.panel {
+            controller.dismissAgentPopup()
+            return
+        }
+        keyWindow?.performClose(nil)
     }
 
     @objc private func quitApp() {

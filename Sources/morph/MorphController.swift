@@ -9,7 +9,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
 
     public static let agentPopupWidth: CGFloat = 560
     public static let agentPopupCompactHeight: CGFloat = 58
+    public static let agentPopupOfflineBannerHeight: CGFloat = 40
     public static let agentPopupExpandedHeight: CGFloat = 416
+    public static let agentPopupBrowserCollapsedHeight: CGFloat = 458
     public static let agentPopupBrowserExpandedHeight: CGFloat = 636
 
     public let model: NotchModel
@@ -29,8 +31,15 @@ public final class MorphController: NSObject, NSWindowDelegate {
         setupPanel()
         setupObservers()
         setupClickOutsideMonitor()
-        if !MorphEnvironment.isTestingEnvironment {
+        syncExtensionBridgeState()
+    }
+
+    private func syncExtensionBridgeState() {
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        if ConnectorsStore.shared.isEnabled(.browserExtension) {
             MorphExtensionBridge.shared.start()
+        } else {
+            MorphExtensionBridge.shared.stop()
         }
     }
 
@@ -42,26 +51,31 @@ public final class MorphController: NSObject, NSWindowDelegate {
         model.isAgentPopupIdle
     }
 
+    /// Canonical Virtual Computer preview predicate shared with `AgentPopupView`.
+    public var hasVirtualComputerPreview: Bool {
+        model.hasVirtualComputerPreview
+    }
+
+    /// Backward-compatible alias for `hasVirtualComputerPreview`.
     public var hasLiveBrowserPreview: Bool {
-        let sandbox = MorphSandboxBrowser.shared
-        if sandbox.lastSnapshotImage != nil || sandbox.isBusy {
-            return true
-        }
-        let usedSandboxBrowser = model.agentRunner.steps.contains { $0.toolName.hasPrefix("browser_") }
-        if usedSandboxBrowser, let url = sandbox.currentURL, !url.isEmpty, url != "about:blank" {
-            return true
-        }
-        return false
+        hasVirtualComputerPreview
     }
 
     public var currentAgentPopupHeight: CGFloat {
+        let offlineExtra: CGFloat = model.shouldShowOfflineBanner ? Self.agentPopupOfflineBannerHeight : 0
         guard !isAgentPopupIdle else {
-            return Self.agentPopupCompactHeight
+            return Self.agentPopupCompactHeight + offlineExtra
         }
-        let targetHeight = hasLiveBrowserPreview
-            ? Self.agentPopupBrowserExpandedHeight
-            : max(Self.agentPopupCompactHeight, model.agentPopupHeight)
-        return min(Self.agentPopupBrowserExpandedHeight, max(Self.agentPopupCompactHeight, targetHeight))
+        let baseHeight: CGFloat
+        if hasVirtualComputerPreview {
+            baseHeight = model.isBrowserPreviewExpanded
+                ? Self.agentPopupBrowserExpandedHeight
+                : Self.agentPopupBrowserCollapsedHeight
+        } else {
+            baseHeight = max(Self.agentPopupCompactHeight, model.agentPopupHeight)
+        }
+        let maxAllowed = Self.agentPopupBrowserExpandedHeight + Self.agentPopupOfflineBannerHeight
+        return min(maxAllowed, max(Self.agentPopupCompactHeight, baseHeight + offlineExtra))
     }
 
     public func targetScreen() -> NSScreen? {
@@ -94,6 +108,16 @@ public final class MorphController: NSObject, NSWindowDelegate {
                 self.dismissAgentPopup()
                 return true
             }
+            // ⌘,
+            if event.keyCode == 43 && flags == .command {
+                self.presentConnectorsSettings()
+                return true
+            }
+            // ⌘.
+            if event.keyCode == 47 && flags == .command && self.model.agentRunner.isRunning {
+                self.model.agentRunner.cancel()
+                return true
+            }
             return false
         }
         self.panel = panel
@@ -117,20 +141,35 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private func setupObservers() {
         Publishers.MergeMany([
             model.$isCommandBarPresented.map { _ in () }.eraseToAnyPublisher(),
+            model.$isBrowserPreviewExpanded.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$steps.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$pendingApproval.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$finalAnswer.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$errorMessage.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
+            model.agentRunner.$backendState.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$lastSnapshotImage.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isBusy.map { _ in () }.eraseToAnyPublisher(),
-            MorphSandboxBrowser.shared.$currentURL.map { _ in () }.eraseToAnyPublisher()
+            MorphSandboxBrowser.shared.$currentURL.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$needsUserSignIn.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$isSignInHandoffPending.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$isInteractiveWindowPresented.map { _ in () }.eraseToAnyPublisher(),
+            MorphSandboxBrowser.shared.$isShowingHomeScreen.map { _ in () }.eraseToAnyPublisher()
         ])
         .receive(on: RunLoop.main)
         .sink { [weak self] in
             self?.syncPanelLayout()
         }
         .store(in: &cancellables)
+
+        if !MorphEnvironment.isTestingEnvironment {
+            ConnectorsStore.shared.$enabledStates
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.syncExtensionBridgeState()
+                }
+                .store(in: &cancellables)
+        }
     }
 
     private func setupClickOutsideMonitor() {
@@ -240,16 +279,16 @@ public final class MorphController: NSObject, NSWindowDelegate {
         if let existing = settingsWindow {
             window = existing
         } else {
-            let contentView = ConnectorsSettingsView()
+            let contentView = ConnectorsSettingsView(agentRunner: model.agentRunner)
             let hosting = NSHostingView(rootView: contentView)
-            let rect = NSRect(x: 0, y: 0, width: 540, height: 560)
+            let rect = NSRect(x: 0, y: 0, width: 540, height: 600)
             let newWindow = NSWindow(
                 contentRect: rect,
                 styleMask: [.titled, .closable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
-            newWindow.title = "Morph — Connectors & Settings"
+            newWindow.title = "Morph — Settings"
             newWindow.isReleasedWhenClosed = false
             newWindow.contentView = hosting
             newWindow.center()
@@ -282,9 +321,12 @@ public final class MorphController: NSObject, NSWindowDelegate {
     @objc public func windowDidMove(_ notification: Notification) {
         guard (notification.object as? NSWindow) === panel else { return }
         // Mid-drag persistence is handled once by persistSpotlightAnchorFromPanel
-        // on drag end; persisting here would write UserDefaults on every mouse
-        // event and could feed syncPanelLayout a stale anchor mid-drag.
-        guard !MorphEnvironment.isTestingEnvironment, isAgentPopupOpen, !panel.isDraggingSpotlight else { return }
+        // on drag end; programmatic frame updates (such as smooth height animations)
+        // must never overwrite or drift the persisted anchor.
+        guard !MorphEnvironment.isTestingEnvironment,
+              isAgentPopupOpen,
+              !panel.isDraggingSpotlight,
+              !panel.isProgrammaticallyUpdatingFrame else { return }
         let anchor = NotchPanel.anchor(from: panel.frame)
         if model.spotlightAnchorValue != anchor {
             model.setSpotlightAnchor(anchor)

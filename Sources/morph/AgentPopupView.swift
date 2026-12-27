@@ -10,11 +10,13 @@ public struct AgentPopupView: View {
     var onClose: () -> Void
 
     @State private var promptText: String = ""
+    @State private var lastSubmittedGoal: String = ""
     @State private var expandedStepIDs: Set<UUID> = []
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
-    @State private var isBrowserScreenExpanded: Bool = true
     @State private var copiedAnswer: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var focusTask: Task<Void, Never>?
     @FocusState private var isPromptFocused: Bool
 
     public init(
@@ -30,17 +32,21 @@ public struct AgentPopupView: View {
     // MARK: - State Helpers
 
     private var isIdle: Bool {
-        agentRunner.steps.isEmpty
-            && agentRunner.pendingApproval == nil
-            && agentRunner.finalAnswer == nil
-            && (agentRunner.errorMessage?.isEmpty ?? true)
-            && !agentRunner.isRunning
+        model.isAgentPopupIdle
     }
 
     public var body: some View {
         VStack(spacing: 0) {
             commandBar
-                .frame(height: isIdle ? MorphController.agentPopupCompactHeight : 52)
+                .frame(height: MorphController.agentPopupCompactHeight)
+
+            if model.shouldShowOfflineBanner {
+                Divider()
+                    .overlay(theme.hairlineSubtle)
+
+                museOfflineStrip
+                    .frame(height: MorphController.agentPopupOfflineBannerHeight)
+            }
 
             if !isIdle {
                 Divider()
@@ -58,29 +64,44 @@ public struct AgentPopupView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
-            if agentRunner.availableModels.isEmpty {
-                Task { await agentRunner.refreshModels() }
-            }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                isPromptFocused = true
-            }
+            handlePresentationChange(isPresented: model.isCommandBarPresented)
+        }
+        .onChange(of: model.isCommandBarPresented) { _, isPresented in
+            handlePresentationChange(isPresented: isPresented)
         }
         .onChange(of: agentRunner.pendingApproval?.id) { _, _ in
             isApprovalExpanded = false
         }
-        .onAppear {
-            sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning)
-        }
-        .onDisappear {
-            sandboxBrowser.setLivePreviewEnabled(false)
-        }
         .onChange(of: agentRunner.isRunning) { _, isRunning in
             // Refresh the virtual-computer preview continuously while the
-            // agent works, so the user sees progress in real time.
-            sandboxBrowser.setLivePreviewEnabled(isRunning)
+            // agent works and Spotlight is visible.
+            sandboxBrowser.setLivePreviewEnabled(isRunning && model.isCommandBarPresented)
         }
         .onExitCommand {
             dismissPopup()
+        }
+    }
+
+    private func handlePresentationChange(isPresented: Bool) {
+        if isPresented {
+            if agentRunner.backendState.isOffline
+                || agentRunner.backendState == .unknown
+                || agentRunner.availableModels.isEmpty {
+                Task { await agentRunner.refreshModels() }
+            }
+            sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning)
+            focusTask?.cancel()
+            focusTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled, model.isCommandBarPresented else { return }
+                isPromptFocused = true
+            }
+        } else {
+            focusTask?.cancel()
+            focusTask = nil
+            copyResetTask?.cancel()
+            copyResetTask = nil
+            sandboxBrowser.setLivePreviewEnabled(false)
         }
     }
 
@@ -88,7 +109,11 @@ public struct AgentPopupView: View {
 
     private var popupBackground: some View {
         ZStack {
-            VisualEffectBlur(material: .hudWindow, blendingMode: .behindWindow, isDark: theme.isDark)
+            VisualEffectBlur(
+                material: theme.isDark ? .hudWindow : .popover,
+                blendingMode: .behindWindow,
+                isDark: theme.isDark
+            )
             theme.canvasBackground.opacity(theme.isDark ? 0.84 : 0.90)
         }
     }
@@ -104,6 +129,7 @@ public struct AgentPopupView: View {
                 .font(.system(size: 15.5, weight: .regular))
                 .foregroundColor(theme.textPrimary)
                 .focused($isPromptFocused)
+                .accessibilityIdentifier("spotlight-prompt-field")
                 .onSubmit {
                     if !agentRunner.isRunning {
                         submitPrompt()
@@ -137,7 +163,8 @@ public struct AgentPopupView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Stop Morph")
+                .help("Stop Morph (⌘.)")
+                .accessibilityIdentifier("spotlight-stop-button")
             } else if !isIdle {
                 Button {
                     clearSession()
@@ -154,6 +181,7 @@ public struct AgentPopupView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Clear results")
+                .accessibilityIdentifier("spotlight-clear-button")
             }
 
             virtualComputerButton
@@ -164,6 +192,64 @@ public struct AgentPopupView: View {
         // Drag the bar by its chrome: this sits behind the text field and
         // buttons, so only empty padding / the status icon start a drag.
         .background(SpotlightDragHandle())
+    }
+
+    // MARK: - Muse Offline Strip
+
+    private var museOfflineStrip: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "bolt.horizontal.circle")
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+
+            Text("Muse is not running — start Muse (muse-fast or Magnitude) to run tasks")
+                .font(.system(size: 11.5, weight: .regular))
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 6)
+
+            Button("Retry") {
+                Task { await agentRunner.refreshModels() }
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(theme.inactivePillBackground)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+            )
+            .help("Check Muse connection")
+            .accessibilityIdentifier("spotlight-offline-retry")
+
+            Button("Settings") {
+                MorphController.shared?.presentConnectorsSettings()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(theme.textSecondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(theme.inactivePillBackground)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+            )
+            .help("Open Settings (⌘,)")
+            .accessibilityIdentifier("spotlight-offline-settings")
+        }
+        .padding(.horizontal, 16)
+        .background(theme.cardBackgroundSubtle)
     }
 
     @ViewBuilder
@@ -208,6 +294,7 @@ public struct AgentPopupView: View {
               ? "Hide Morph's virtual computer"
               : "Watch Morph's virtual computer")
         .accessibilityLabel("Virtual computer")
+        .accessibilityIdentifier("spotlight-virtual-computer-toggle")
     }
 
     private var settingsButton: some View {
@@ -221,7 +308,9 @@ public struct AgentPopupView: View {
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .help("Connectors & Settings (⌘,)")
+        .help("Settings (⌘,)")
+        .accessibilityLabel("Settings")
+        .accessibilityIdentifier("spotlight-settings-button")
     }
 
     // MARK: - Actions
@@ -229,13 +318,31 @@ public struct AgentPopupView: View {
     private func submitPrompt() {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
+        lastSubmittedGoal = trimmed
         expandedStepIDs.removeAll()
         _ = agentRunner.submit(goal: trimmed)
+    }
+
+    private func retryFromError() {
+        Task { @MainActor in
+            if agentRunner.backendState.isOffline || agentRunner.availableModels.isEmpty {
+                await agentRunner.refreshModels()
+            }
+            guard agentRunner.backendState.isReady else { return }
+            let goalToRun = lastSubmittedGoal.isEmpty
+                ? promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                : lastSubmittedGoal
+            if !goalToRun.isEmpty && !agentRunner.isRunning {
+                expandedStepIDs.removeAll()
+                _ = agentRunner.submit(goal: goalToRun)
+            }
+        }
     }
 
     private func clearSession() {
         agentRunner.clear()
         promptText = ""
+        lastSubmittedGoal = ""
         expandedStepIDs.removeAll()
         isApprovalExpanded = false
         isErrorExpanded = false
@@ -273,6 +380,11 @@ public struct AgentPopupView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
+                        if agentRunner.isRunning && agentRunner.steps.isEmpty {
+                            planningRow
+                                .id("planning-row")
+                        }
+
                         ForEach(agentRunner.steps) { step in
                             stepRow(step)
                                 .id(step.id)
@@ -304,44 +416,69 @@ public struct AgentPopupView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
-    private var hasActiveBrowserStep: Bool {
-        agentRunner.steps.contains { $0.toolName.hasPrefix("browser_") }
+    private var planningRow: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 14, height: 14)
+
+            Text("Planning in Virtual Computer...")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .accessibilityIdentifier("spotlight-planning-row")
     }
 
     private var shouldShowMiniBrowserBar: Bool {
-        if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy || sandboxBrowser.isInteractiveWindowPresented || sandboxBrowser.needsUserSignIn {
-            return true
-        }
-        if hasActiveBrowserStep, let url = sandboxBrowser.currentURL, !url.isEmpty, url != "about:blank" {
-            return true
-        }
-        return false
+        model.hasVirtualComputerPreview
     }
 
     private var miniBrowserCard: some View {
         let titleText: String = {
-            if let title = sandboxBrowser.pageTitle, !title.isEmpty {
+            if !sandboxBrowser.isShowingHomeScreen,
+               let title = sandboxBrowser.pageTitle,
+               !title.isEmpty {
                 return title
             }
             return "Morph Virtual Computer"
         }()
 
-        let hasValidURL = !(sandboxBrowser.currentURL ?? "").isEmpty && sandboxBrowser.currentURL != "about:blank"
+        let displayURL = sandboxBrowser.displayURLString
+        let hasValidURL = !displayURL.isEmpty
+        let showSignInBanner = sandboxBrowser.isSignInHandoffPending
+            || (sandboxBrowser.needsUserSignIn && hasValidURL)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "macwindow")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(theme.textSecondary)
-                    .frame(width: 16, height: 16)
+                HStack(spacing: 4) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 9.5, weight: .medium))
+                    Text("Virtual Computer")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(theme.badgeText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.badgeBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
 
                 Text(titleText)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
 
-                if let url = sandboxBrowser.currentURL, !url.isEmpty {
-                    Text(url)
+                if hasValidURL {
+                    Text(displayURL)
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundColor(theme.textTertiary)
                         .lineLimit(1)
@@ -395,67 +532,13 @@ public struct AgentPopupView: View {
                 .buttonStyle(.plain)
                 .help("Watch the agent work live inside Morph's virtual computer")
 
-                // Sign-in handoff: Sign In opens the page in the user's
-                // own browser; "I'm Signed In" then adopts the session
-                // into the virtual computer. Morph never signs in for
-                // the user and never reads their browser session.
-                if sandboxBrowser.isSignInHandoffPending {
-                    Button {
-                        Task { _ = await sandboxBrowser.completeSignInHandoff() }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.circle")
-                                .font(.system(size: 9.5, weight: .medium))
-                            Text("I'm Signed In — Check Morph")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundColor(theme.textPrimary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(theme.cardBackgroundElevated)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Re-check the virtual computer after signing in in your browser")
-                } else if sandboxBrowser.needsUserSignIn && hasValidURL {
-                    Button {
-                        sandboxBrowser.beginSignInHandoff()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "person.crop.circle.badge.exclamationmark")
-                                .font(.system(size: 9.5, weight: .medium))
-                            Text("Sign In")
-                                .font(.system(size: 10.5, weight: .semibold))
-                        }
-                        .foregroundColor(theme.textPrimary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(theme.inactivePillBackground)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(theme.semanticWarning.opacity(0.65), lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Open this page in your browser to sign in, then press “I'm Signed In”")
-                }
-
-                if sandboxBrowser.lastSnapshotImage != nil || sandboxBrowser.isBusy {
+                if (sandboxBrowser.lastSnapshotImage != nil && !sandboxBrowser.isShowingHomeScreen) || sandboxBrowser.isBusy {
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            isBrowserScreenExpanded.toggle()
+                            model.isBrowserPreviewExpanded.toggle()
                         }
                     } label: {
-                        Image(systemName: isBrowserScreenExpanded ? "chevron.up" : "chevron.down")
+                        Image(systemName: model.isBrowserPreviewExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(theme.textSecondary)
                             .frame(width: 22, height: 22)
@@ -465,13 +548,89 @@ public struct AgentPopupView: View {
                             )
                     }
                     .buttonStyle(.plain)
-                    .help(isBrowserScreenExpanded ? "Hide browser preview" : "Show browser preview")
+                    .help(model.isBrowserPreviewExpanded ? "Collapse Virtual Computer preview" : "Expand Virtual Computer preview")
                 }
             }
             .frame(height: 24)
 
-            if isBrowserScreenExpanded {
-                if let snapshot = sandboxBrowser.lastSnapshotImage {
+            // Full-width 1-step sign-in sub-banner below the header so buttons never clip at 560pt width.
+            if showSignInBanner {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle.badge.exclamationmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.semanticWarning)
+
+                    Text(sandboxBrowser.isSignInHandoffPending
+                         ? "Finish signing in inside the Virtual Computer window, then confirm."
+                         : "Sign in required inside Morph's isolated Virtual Computer.")
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(2)
+
+                    Spacer(minLength: 8)
+
+                    if sandboxBrowser.isSignInHandoffPending {
+                        Button {
+                            Task { _ = await sandboxBrowser.completeSignInHandoff() }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "checkmark.circle")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("Done Signing In")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundColor(theme.activePillText)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.activePillBackground)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Confirm sign-in inside Morph's Virtual Computer")
+                        .accessibilityIdentifier("spotlight-signin-done")
+                    } else {
+                        Button {
+                            sandboxBrowser.beginSignInHandoff()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "desktopcomputer")
+                                    .font(.system(size: 10, weight: .medium))
+                                Text("Sign In in Virtual Computer")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundColor(theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.cardBackgroundElevated)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.semanticWarning.opacity(0.65), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open this page in Morph's isolated Virtual Computer to sign in")
+                        .accessibilityIdentifier("spotlight-signin-begin")
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.cardBackgroundSubtle)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+            }
+
+            if model.isBrowserPreviewExpanded {
+                if let snapshot = sandboxBrowser.lastSnapshotImage, !sandboxBrowser.isShowingHomeScreen {
                     ZStack {
                         theme.canvasSecondary
 
@@ -562,6 +721,7 @@ public struct AgentPopupView: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                 )
+                .accessibilityIdentifier("spotlight-deny-button")
 
                 Button("Approve") {
                     agentRunner.approvePending()
@@ -575,6 +735,7 @@ public struct AgentPopupView: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(theme.activePillBackground)
                 )
+                .accessibilityIdentifier("spotlight-approve-button")
             }
 
             if isApprovalExpanded && !details.isEmpty {
@@ -597,26 +758,66 @@ public struct AgentPopupView: View {
     // MARK: - Error Row
 
     private func inlineErrorRow(_ message: String) -> some View {
-        Button {
-            isErrorExpanded.toggle()
-        } label: {
-            HStack(alignment: .top, spacing: 8) {
-                Circle()
-                    .fill(theme.semanticError)
-                    .frame(width: 6, height: 6)
-                    .padding(.top, 5)
-                Text(message)
-                    .font(.system(size: 12))
-                    .foregroundColor(theme.textPrimary)
-                    .textSelection(.enabled)
-                    .lineLimit(isErrorExpanded ? nil : 2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        HStack(alignment: .top, spacing: 8) {
+            Button {
+                isErrorExpanded.toggle()
+            } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    Circle()
+                        .fill(theme.semanticError)
+                        .frame(width: 6, height: 6)
+                        .padding(.top, 5)
+                    Text(message)
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.textPrimary)
+                        .textSelection(.enabled)
+                        .lineLimit(isErrorExpanded ? nil : 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 9)
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+
+            HStack(spacing: 6) {
+                Button("Retry") {
+                    retryFromError()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.inactivePillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .accessibilityIdentifier("spotlight-error-retry")
+
+                Button("Settings") {
+                    MorphController.shared?.presentConnectorsSettings()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.inactivePillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .accessibilityIdentifier("spotlight-error-settings")
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
     }
 
     // MARK: - Step Row
@@ -654,6 +855,14 @@ public struct AgentPopupView: View {
 
                     Spacer(minLength: 8)
 
+                    if step.verified {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .help("Verified in Virtual Computer")
+                            .accessibilityLabel("Verified")
+                    }
+
                     if let durationMs = step.durationMs {
                         Text(formatDuration(durationMs))
                             .font(.system(size: 10.5, design: .monospaced))
@@ -671,6 +880,7 @@ public struct AgentPopupView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier("spotlight-step-\(step.stepNumber)")
 
             if isExpanded && hasDetails {
                 ScrollView {
@@ -751,7 +961,10 @@ public struct AgentPopupView: View {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(answer, forType: .string)
                     copiedAnswer = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                    copyResetTask?.cancel()
+                    copyResetTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        guard !Task.isCancelled else { return }
                         copiedAnswer = false
                     }
                 } label: {
@@ -766,6 +979,7 @@ public struct AgentPopupView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .accessibilityIdentifier("spotlight-copy-answer")
             }
         }
         .padding(.horizontal, 16)
@@ -783,14 +997,51 @@ public struct AgentPopupView: View {
 
 // MARK: - Tool Presentation Metadata
 
-private enum ToolPresentation {
-    struct Metadata {
+enum ToolPresentation {
+    struct Metadata: Equatable {
         let label: String
         let icon: String
     }
 
     static func metadata(for toolName: String) -> Metadata {
         switch toolName {
+        // Primary NVIDIA NOCA Virtual Computer tools
+        case "noca_open":
+            return Metadata(label: "Open Page", icon: "globe")
+        case "noca_observe":
+            return Metadata(label: "Observe", icon: "eye")
+        case "noca_click":
+            return Metadata(label: "Click", icon: "cursorarrow.click")
+        case "noca_type":
+            return Metadata(label: "Type", icon: "keyboard")
+        case "noca_key":
+            return Metadata(label: "Press Key", icon: "command")
+        case "noca_scroll":
+            return Metadata(label: "Scroll", icon: "arrow.up.arrow.down")
+        case "noca_back":
+            return Metadata(label: "Go Back", icon: "chevron.backward")
+        case "noca_forward":
+            return Metadata(label: "Go Forward", icon: "chevron.forward")
+        case "noca_wait":
+            return Metadata(label: "Wait", icon: "clock")
+        case "noca_snapshot":
+            return Metadata(label: "Snapshot", icon: "camera.viewfinder")
+        case "noca_terminal":
+            return Metadata(label: "Terminal", icon: "terminal")
+        case "noca_file_read":
+            return Metadata(label: "Read File", icon: "doc.text")
+        case "noca_file_write":
+            return Metadata(label: "Write File", icon: "square.and.pencil")
+        case "noca_file_list":
+            return Metadata(label: "List Files", icon: "folder")
+        case "noca_clipboard_read":
+            return Metadata(label: "Read Clipboard", icon: "doc.on.clipboard")
+        case "noca_clipboard_write":
+            return Metadata(label: "Write Clipboard", icon: "doc.on.clipboard.fill")
+        case "noca_drag":
+            return Metadata(label: "Drag", icon: "hand.draw")
+
+        // Legacy / connector / host tools
         case "read_screen_vision":
             return Metadata(label: "Screen Vision", icon: "eye")
         case "get_screen_context":
@@ -886,6 +1137,9 @@ private enum ToolPresentation {
         case "contacts_search":
             return Metadata(label: "Search Contacts", icon: "person.crop.circle")
         default:
+            if toolName.hasPrefix("noca_") {
+                return Metadata(label: "Virtual Computer", icon: "desktopcomputer")
+            }
             if toolName.hasPrefix("ext_") {
                 return Metadata(label: "Browser Bridge", icon: "puzzlepiece.extension")
             }

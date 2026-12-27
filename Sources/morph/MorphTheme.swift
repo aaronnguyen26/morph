@@ -182,8 +182,8 @@ public final class MorphTheme: ObservableObject {
     
     /// Tertiary / placeholder / unit label text
     public var textTertiary: Color {
-        isDark ? Color.white.opacity(0.38)
-               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.48)
+        isDark ? Color.white.opacity(0.50)
+               : Color(red: 0.07, green: 0.07, blue: 0.09).opacity(0.56)
     }
     
     /// Active pill button fill (high-contrast monochrome)

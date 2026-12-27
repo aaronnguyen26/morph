@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import Carbon.HIToolbox
 @testable import morph
 
 @MainActor
@@ -8,7 +9,11 @@ final class SpotlightBarTests: XCTestCase {
         let model = NotchModel()
         XCTAssertFalse(model.isCommandBarPresented)
         XCTAssertTrue(model.isAgentPopupIdle)
-        XCTAssertEqual(model.agentPopupHeight, 68)
+        XCTAssertTrue(model.isBrowserPreviewExpanded)
+        XCTAssertEqual(model.agentPopupHeight, 58)
+        XCTAssertEqual(NotchModel.compactPopupHeight, 58)
+        XCTAssertEqual(MorphController.agentPopupCompactHeight, 58)
+        XCTAssertEqual(NotchPanel.commandBarMaxHeight, 58)
     }
 
     func testMorphControllerTogglePresentAndDismiss() {
@@ -40,7 +45,7 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertFalse(controller.isAgentPopupOpen)
     }
 
-    func testMenuBarManagerBuildsSpotlightMenu() {
+    func testMenuBarManagerBuildsSpotlightMenuWithMuseBrandingAndVirtualComputerToggle() {
         let model = NotchModel()
         let controller = MorphController(model: model)
         let menuBar = MenuBarManager(model: model, controller: controller)
@@ -53,7 +58,29 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertNotNil(menu)
         let titles = menu?.items.map(\.title) ?? []
         XCTAssertTrue(titles.contains("Open Morph (⌘⇧M)"))
+        XCTAssertTrue(titles.contains("Show Virtual Computer"))
         XCTAssertTrue(titles.contains("Quit Morph"))
+        XCTAssertFalse(titles.contains { $0.contains("Ollama Offline") })
+        XCTAssertTrue(titles.contains { $0.contains("Muse • Offline") })
+
+        // Virtual Computer toggle sits directly below Open Morph
+        if let openIndex = titles.firstIndex(of: "Open Morph (⌘⇧M)"),
+           let vcIndex = titles.firstIndex(of: "Show Virtual Computer") {
+            XCTAssertEqual(vcIndex, openIndex + 1)
+        } else {
+            XCTFail("Expected Show Virtual Computer right below Open Morph (⌘⇧M)")
+        }
+
+        // Ready state displays Muse • Ready with formatted model name
+        model.agentRunner.selectedModel = "anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer 1.5 30B",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        menuBar.rebuildMenu()
+        let readyTitles = menuBar.currentMenu?.items.map(\.title) ?? []
+        XCTAssertTrue(readyTitles.contains { $0.contains("Muse • Ready") && $0.contains("Muse Glimmer 1.5 30B") })
 
         controller.presentAgentPopup()
         menuBar.rebuildMenu()
@@ -61,7 +88,7 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(openTitles.contains("Hide Morph (⌘⇧M)"))
     }
 
-    func testShortcutManagerConfigureAndRemove() {
+    func testShortcutManagerConfigureMainMenuAndRemove() {
         let model = NotchModel()
         let controller = MorphController(model: model)
         defer { controller.teardown() }
@@ -69,7 +96,320 @@ final class SpotlightBarTests: XCTestCase {
         ShortcutManager.shared.configure(model: model, controller: controller)
         XCTAssertTrue(ShortcutManager.shared.model === model)
         XCTAssertTrue(ShortcutManager.shared.controller === controller)
+
+        let mainMenu = ShortcutManager.shared.mainMenu
+        XCTAssertNotNil(mainMenu)
+        let allSubmenuItems = mainMenu?.items.compactMap(\.submenu).flatMap(\.items) ?? []
+        XCTAssertTrue(allSubmenuItems.contains { $0.title == "Settings..." && $0.keyEquivalent == "," })
+        XCTAssertTrue(allSubmenuItems.contains { $0.title == "Close Window" && $0.keyEquivalent == "w" })
+
         ShortcutManager.shared.removeMonitors()
+    }
+
+    // MARK: - Keyboard Shortcut Routing (⌘, / ⌘W / ⌘. / Esc)
+
+    private func makeKeyEvent(keyCode: UInt16, modifiers: NSEvent.ModifierFlags, characters: String = "") -> NSEvent {
+        NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: modifiers,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: characters,
+            charactersIgnoringModifiers: characters,
+            isARepeat: false,
+            keyCode: keyCode
+        )!
+    }
+
+    private final class MockCloseTrackingWindow: NSWindow {
+        var didPerformClose = false
+
+        override func performClose(_ sender: Any?) {
+            didPerformClose = true
+        }
+    }
+
+    func testShortcutRoutingCommandCommaOpensSettings() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        XCTAssertNil(controller.settingsWindow)
+
+        let event = makeKeyEvent(keyCode: UInt16(kVK_ANSI_Comma), modifiers: .command, characters: ",")
+        let handled = ShortcutManager.shared.handleLocalKeyDown(event, keyWindow: controller.panel)
+        XCTAssertTrue(handled)
+        XCTAssertNotNil(controller.settingsWindow)
+    }
+
+    func testShortcutRoutingCommandWRoutesToFocusedWindow() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        // When another window (e.g. Settings or Virtual Computer) is key, ⌘W closes that window and leaves Spotlight alone
+        let otherWindow = MockCloseTrackingWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let cmdW = makeKeyEvent(keyCode: UInt16(kVK_ANSI_W), modifiers: .command, characters: "w")
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(cmdW, keyWindow: otherWindow))
+        XCTAssertTrue(otherWindow.didPerformClose)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        // When Spotlight panel is key, ⌘W dismisses Spotlight
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(cmdW, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    func testShortcutRoutingEscapeOnlyDismissesWhenPanelIsKeyWindow() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        let otherWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        let esc = makeKeyEvent(keyCode: UInt16(kVK_Escape), modifiers: [], characters: "\u{1B}")
+
+        // Esc when another window is key must NOT dismiss Spotlight
+        XCTAssertFalse(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: otherWindow))
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        // Esc when Spotlight panel is key dismisses Spotlight
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    func testShortcutRoutingCommandPeriodCancelsActiveRun() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        let cmdPeriod = makeKeyEvent(keyCode: UInt16(kVK_ANSI_Period), modifiers: .command, characters: ".")
+
+        // Not running -> ignored
+        XCTAssertFalse(ShortcutManager.shared.handleLocalKeyDown(cmdPeriod, keyWindow: controller.panel))
+
+        // Running -> cancels run
+        model.agentRunner.isRunning = true
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(cmdPeriod, keyWindow: controller.panel))
+        XCTAssertFalse(model.agentRunner.isRunning)
+    }
+
+    // MARK: - NOCA Tool Presentation Metadata
+
+    func testToolPresentationCoversAll17NOCAToolsWithHumanLabels() {
+        let allNOCATools = [
+            "noca_open", "noca_observe", "noca_click", "noca_type", "noca_key",
+            "noca_scroll", "noca_back", "noca_forward", "noca_wait", "noca_snapshot",
+            "noca_terminal", "noca_file_read", "noca_file_write", "noca_file_list",
+            "noca_clipboard_read", "noca_clipboard_write", "noca_drag"
+        ]
+
+        XCTAssertEqual(allNOCATools.count, 17)
+        for tool in allNOCATools {
+            let meta = ToolPresentation.metadata(for: tool)
+            XCTAssertFalse(meta.label.isEmpty, "Empty label for \(tool)")
+            XCTAssertFalse(meta.label.contains("_"), "Raw snake_case label '\(meta.label)' for \(tool)")
+            XCTAssertNotEqual(meta.label, tool, "Unmapped label for \(tool)")
+            XCTAssertNotEqual(meta.icon, "wrench.and.screwdriver", "Generic fallback icon for \(tool)")
+        }
+
+        // Future noca_* tool also avoids raw snake_case fallback
+        let unknownNOCA = ToolPresentation.metadata(for: "noca_future_action")
+        XCTAssertFalse(unknownNOCA.label.contains("_"))
+        XCTAssertEqual(unknownNOCA.icon, "desktopcomputer")
+    }
+
+    // MARK: - Muse Offline Height & State Handling
+
+    func testMuseOfflineBannerAdjustsCompactHeightCleanly() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        XCTAssertFalse(model.shouldShowOfflineBanner)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        model.agentRunner.backendState = .offline(
+            backendName: "Muse",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString,
+            guidance: MuseBackend.offlineGuidance()
+        )
+        XCTAssertTrue(model.shouldShowOfflineBanner)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupCompactHeight + MorphController.agentPopupOfflineBannerHeight
+        )
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        XCTAssertFalse(model.shouldShowOfflineBanner)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+    }
+
+    // MARK: - Unified Virtual Computer Preview Predicate
+
+    func testHasVirtualComputerPreviewIgnoresHomeScreenAndCoversNOCASteps() {
+        let dummyImage = NSImage(size: NSSize(width: 10, height: 10))
+        let nocaStep = AgentStepReceipt(
+            stepNumber: 1,
+            toolName: "noca_open",
+            argumentsSummary: "https://example.com",
+            status: .succeeded
+        )
+        let browserStep = AgentStepReceipt(
+            stepNumber: 1,
+            toolName: "browser_open",
+            argumentsSummary: "https://example.com",
+            status: .succeeded
+        )
+
+        // Home screen snapshot must NOT trigger preview
+        XCTAssertFalse(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [],
+                lastSnapshotImage: dummyImage,
+                isShowingHomeScreen: true,
+                isBusy: false,
+                currentURL: "about:blank",
+                needsUserSignIn: false,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: false
+            )
+        )
+
+        // Non-home snapshot DOES trigger preview
+        XCTAssertTrue(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [],
+                lastSnapshotImage: dummyImage,
+                isShowingHomeScreen: false,
+                isBusy: false,
+                currentURL: "https://example.com",
+                needsUserSignIn: false,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: false
+            )
+        )
+
+        // NOCA step with valid non-home URL triggers preview
+        XCTAssertTrue(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [nocaStep],
+                lastSnapshotImage: nil,
+                isShowingHomeScreen: false,
+                isBusy: false,
+                currentURL: "https://example.com",
+                needsUserSignIn: false,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: false
+            )
+        )
+
+        // Legacy browser_* step with valid non-home URL also triggers preview
+        XCTAssertTrue(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [browserStep],
+                lastSnapshotImage: nil,
+                isShowingHomeScreen: false,
+                isBusy: false,
+                currentURL: "https://example.com",
+                needsUserSignIn: false,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: false
+            )
+        )
+
+        // Sign-in prompt triggers preview
+        XCTAssertTrue(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [],
+                lastSnapshotImage: nil,
+                isShowingHomeScreen: false,
+                isBusy: false,
+                currentURL: nil,
+                needsUserSignIn: true,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: false
+            )
+        )
+
+        // Interactive viewer window presented triggers preview
+        XCTAssertTrue(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [],
+                lastSnapshotImage: nil,
+                isShowingHomeScreen: true,
+                isBusy: false,
+                currentURL: "about:blank",
+                needsUserSignIn: false,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: true
+            )
+        )
+    }
+
+    func testCollapsingBrowserPreviewShrinksSpotlightHeight() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        // Simulate active step + Virtual Computer viewer presented
+        model.agentRunner.steps = [
+            AgentStepReceipt(
+                stepNumber: 1,
+                toolName: "noca_observe",
+                argumentsSummary: "virtual_browser",
+                status: .succeeded
+            )
+        ]
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+        defer { MorphSandboxBrowser.shared.setVirtualComputerVisible(false) }
+
+        XCTAssertTrue(controller.hasVirtualComputerPreview)
+        model.isBrowserPreviewExpanded = true
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+
+        model.isBrowserPreviewExpanded = false
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserCollapsedHeight)
+        XCTAssertLessThan(MorphController.agentPopupBrowserCollapsedHeight, MorphController.agentPopupBrowserExpandedHeight)
     }
 
     // MARK: - Movable Spotlight Bar
@@ -153,13 +493,24 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertEqual(origin.y, 10, accuracy: 0.001)
     }
 
-    func testPanelIsMovable() {
+    func testPanelIsMovableAndExternalDragUpdatesState() {
         let model = NotchModel()
         let controller = MorphController(model: model)
         defer { controller.teardown() }
 
         XCTAssertTrue(controller.panel.isMovable)
         XCTAssertTrue(controller.panel.isMovableByWindowBackground)
+
+        var dragEndedCount = 0
+        controller.panel.onDragEnded = { dragEndedCount += 1 }
+        XCTAssertFalse(controller.panel.isDraggingSpotlight)
+
+        controller.panel.beginExternalSpotlightDrag()
+        XCTAssertTrue(controller.panel.isDraggingSpotlight)
+
+        controller.panel.endExternalSpotlightDrag()
+        XCTAssertFalse(controller.panel.isDraggingSpotlight)
+        XCTAssertEqual(dragEndedCount, 1)
     }
 
     func testDragZoneCoversChromeButNotTextFieldMiddle() {

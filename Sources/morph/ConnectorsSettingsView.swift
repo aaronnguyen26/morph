@@ -1,18 +1,24 @@
 import SwiftUI
 import AppKit
 
-/// Clean macOS Settings view for toggling Morph's native and Google Workspace connectors.
+/// Clean macOS Settings view for Morph's Muse AI backend, NVIDIA NOCA Virtual Computer,
+/// and optional native / Google Workspace connectors.
 public struct ConnectorsSettingsView: View {
     @ObservedObject private var store = ConnectorsStore.shared
     @ObservedObject private var theme = MorphTheme.shared
     @ObservedObject private var extBridge = MorphExtensionBridge.shared
     @ObservedObject private var nocaStore = NOCAStore.shared
+    @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
+    @ObservedObject private var agentRunner: AgentRunner
 
     @State private var nocaBaseURL: String = ""
     @State private var nocaPlannerModel: String = ""
     @State private var nocaExecutorModel: String = ""
     @State private var nocaBridgeURL: String = ""
+    @State private var hasLoadedNOCAFields: Bool = false
+    @State private var nocaSaveTask: Task<Void, Never>?
 
+    @State private var isAdvancedEndpointExpanded: Bool = false
     @State private var isOAuthAdvancedExpanded: Bool = false
     @State private var isOAuthSetupExpanded: Bool = false
     @State private var copiedExtensionPath: Bool = false
@@ -22,11 +28,11 @@ public struct ConnectorsSettingsView: View {
     @State private var oauthFeedbackIsError: Bool = false
 
     private static let zeroKeyConnectors: [ConnectorID] = [
-        .browserExtension,
         .calendar,
         .reminders,
         .browserData,
         .localMacData,
+        .browserExtension,
         .screenVision
     ]
 
@@ -35,7 +41,10 @@ public struct ConnectorsSettingsView: View {
         .googleDrive
     ]
 
-    public init() {}
+    public init(agentRunner: AgentRunner? = nil) {
+        let resolvedRunner = agentRunner ?? MorphController.shared?.model.agentRunner ?? AgentRunner()
+        self._agentRunner = ObservedObject(wrappedValue: resolvedRunner)
+    }
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -49,19 +58,24 @@ public struct ConnectorsSettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    museBackendCard
+                    nocaVirtualComputerCard
                     connectorsSection
-                    nocaSection
                     googleOAuthAdvancedSection
                 }
                 .padding(20)
             }
         }
-        .frame(minWidth: 520, idealWidth: 540, minHeight: 500, idealHeight: 560)
+        .frame(minWidth: 520, idealWidth: 540, minHeight: 540, idealHeight: 600)
         .background(theme.canvasBackground)
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             store.refreshStatuses()
             loadExistingClientID()
+            loadNOCAFields()
+        }
+        .onDisappear {
+            flushNOCAFieldEdits()
         }
     }
 
@@ -83,10 +97,10 @@ public struct ConnectorsSettingsView: View {
                 )
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Connectors & Settings")
+                Text("Morph Settings")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
-                Text("Switch on direct integrations so Morph acts without browser login walls.")
+                Text("Muse local AI backend, NOCA Virtual Computer isolation, and optional connectors.")
                     .font(.system(size: 12))
                     .foregroundColor(theme.textSecondary)
             }
@@ -120,11 +134,404 @@ public struct ConnectorsSettingsView: View {
         }
     }
 
-    // MARK: - Connectors List
+    // MARK: - 1. Muse AI Backend Card
+
+    private var museStatusLabel: String {
+        switch agentRunner.backendState {
+        case .ready:
+            return "Ready"
+        case .checking:
+            return "Checking"
+        case .offline:
+            return "Offline"
+        case .unknown:
+            return agentRunner.isOllamaReachable ? "Ready" : "Offline"
+        }
+    }
+
+    private var museStatusIcon: String {
+        switch agentRunner.backendState {
+        case .ready:
+            return "checkmark.circle"
+        case .checking:
+            return "clock"
+        case .offline, .unknown:
+            return agentRunner.isOllamaReachable ? "checkmark.circle" : "bolt.horizontal.circle"
+        }
+    }
+
+    private var museEndpointDisplay: String {
+        switch agentRunner.backendState {
+        case .ready(_, _, let baseURL), .offline(_, let baseURL, _):
+            if let url = URL(string: baseURL) {
+                return MuseBackend.displayEndpoint(for: url)
+            }
+            if !baseURL.isEmpty {
+                return baseURL
+            }
+        case .unknown, .checking:
+            break
+        }
+        return MuseBackend.displayEndpoint(for: MuseBackend.environmentBaseURL)
+    }
+
+    private var museModelDisplay: String {
+        if !agentRunner.selectedModelDisplayName.isEmpty {
+            return agentRunner.selectedModelDisplayName
+        }
+        let formatted = MuseBackend.formatDisplayName(agentRunner.selectedModel)
+        return formatted.isEmpty ? "No model detected" : formatted
+    }
+
+    private var museBackendCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "cpu")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+
+                Text("Muse AI Backend")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+
+                HStack(spacing: 4) {
+                    Image(systemName: museStatusIcon)
+                        .font(.system(size: 10, weight: .medium))
+                    Text(museStatusLabel)
+                        .font(.system(size: 10.5, weight: .semibold))
+                }
+                .foregroundColor(agentRunner.backendState.isReady ? theme.badgeText : theme.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 2.5)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(agentRunner.backendState.isReady ? theme.badgeBackground : theme.inactivePillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+
+                Spacer()
+
+                Button {
+                    Task { await agentRunner.refreshModels() }
+                } label: {
+                    HStack(spacing: 5) {
+                        if agentRunner.backendState == .checking {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        Text("Check Connection")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .disabled(agentRunner.backendState == .checking)
+                .accessibilityIdentifier("settings-check-muse-connection")
+            }
+
+            VStack(spacing: 6) {
+                HStack {
+                    Text("Active Model")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                    Text(museModelDisplay)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+                }
+
+                Divider().overlay(theme.hairlineSubtle)
+
+                HStack {
+                    Text("Endpoint")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                    Text(museEndpointDisplay)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(theme.textPrimary)
+                        .textSelection(.enabled)
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.cardBackgroundSubtle)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+
+            Text("Morph checks your local Muse server (muse-fast or Magnitude.app) read-only and never starts or spawns Muse automatically.")
+                .font(.system(size: 11))
+                .foregroundColor(theme.textTertiary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    // MARK: - 2. NOCA & Virtual Computer Card
+
+    private var nocaVirtualComputerCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+
+                Text("NOCA & Virtual Computer")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+
+                Spacer()
+
+                Button {
+                    sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.slash" : "eye")
+                            .font(.system(size: 10.5, weight: .medium))
+                        Text(sandboxBrowser.isVirtualComputerVisible ? "Hide Virtual Computer" : "Open Virtual Computer")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("settings-open-virtual-computer")
+            }
+
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                Text("Isolated Virtual Computer · Never touches your real screen")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.cardBackgroundSubtle)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+
+            Text("NVIDIA NOCA runs Morph's browser, terminal, files, and clipboard inside ~/.morph/node. Host-desktop control is locked off so Morph never moves your real cursor, reads your real screen, or uses your real clipboard.")
+                .font(.system(size: 11.5))
+                .foregroundColor(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable NOCA Virtual Computer tools")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Text("Primary grounded browser, terminal, files, and clipboard tools inside the Virtual Computer.")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textTertiary)
+                }
+                Spacer(minLength: 8)
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { nocaStore.config.enabled },
+                        set: { value in nocaStore.update { $0.enabled = value } }
+                    )
+                )
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+                .accessibilityLabel("Enable NOCA Virtual Computer tools")
+            }
+
+            Divider().overlay(theme.hairlineSubtle)
+
+            DisclosureGroup(isExpanded: $isAdvancedEndpointExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Leave blank to plan with your default local Muse backend. Optional API keys are read from MORPH_NOCA_API_KEY / NVIDIA_API_KEY and are never saved here.")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textTertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    nocaField(
+                        label: "Planner endpoint (optional OpenAI-compatible URL)",
+                        text: $nocaBaseURL,
+                        placeholder: "Leave blank for default Muse backend"
+                    )
+                    nocaField(
+                        label: "Planner model (optional)",
+                        text: $nocaPlannerModel,
+                        placeholder: "Leave blank for default Muse backend"
+                    )
+                    nocaField(
+                        label: "Executor model (optional)",
+                        text: $nocaExecutorModel,
+                        placeholder: "Defaults to planner model"
+                    )
+                    nocaField(
+                        label: "External NOCA bridge URL (optional)",
+                        text: $nocaBridgeURL,
+                        placeholder: "Optional NVIDIA NOCA bridge (e.g. http://127.0.0.1:8080)"
+                    )
+                }
+                .padding(.top, 8)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("Advanced Endpoint")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Spacer()
+                    Text(nocaBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Default Muse" : "Custom")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textTertiary)
+                }
+            }
+        }
+        .padding(14)
+        .background(theme.cardBackground)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+        )
+    }
+
+    private func loadNOCAFields() {
+        let cfg = nocaStore.snapshotConfig()
+        nocaBaseURL = cfg.baseURLString
+        nocaPlannerModel = cfg.plannerModel
+        nocaExecutorModel = cfg.executorModel
+        nocaBridgeURL = cfg.externalBridgeURLString
+        hasLoadedNOCAFields = true
+    }
+
+    private func scheduleNOCASave() {
+        guard hasLoadedNOCAFields else { return }
+        nocaSaveTask?.cancel()
+        let baseURL = nocaBaseURL
+        let plannerModel = nocaPlannerModel
+        let executorModel = nocaExecutorModel
+        let bridgeURL = nocaBridgeURL
+        nocaSaveTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            persistNOCAFields(
+                baseURL: baseURL,
+                plannerModel: plannerModel,
+                executorModel: executorModel,
+                bridgeURL: bridgeURL
+            )
+        }
+    }
+
+    private func flushNOCAFieldEdits() {
+        guard hasLoadedNOCAFields else { return }
+        nocaSaveTask?.cancel()
+        nocaSaveTask = nil
+        persistNOCAFields(
+            baseURL: nocaBaseURL,
+            plannerModel: nocaPlannerModel,
+            executorModel: nocaExecutorModel,
+            bridgeURL: nocaBridgeURL
+        )
+    }
+
+    private func persistNOCAFields(
+        baseURL: String,
+        plannerModel: String,
+        executorModel: String,
+        bridgeURL: String
+    ) {
+        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPlanner = plannerModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedExecutor = executorModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedBridge = bridgeURL.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let current = nocaStore.snapshotConfig()
+        guard current.baseURLString != trimmedBase
+            || current.plannerModel != trimmedPlanner
+            || current.executorModel != trimmedExecutor
+            || current.externalBridgeURLString != trimmedBridge else {
+            return
+        }
+
+        nocaStore.update { cfg in
+            cfg.baseURLString = trimmedBase
+            cfg.plannerModel = trimmedPlanner
+            cfg.executorModel = trimmedExecutor
+            cfg.externalBridgeURLString = trimmedBridge
+        }
+    }
+
+    private func nocaField(label: String, text: Binding<String>, placeholder: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, design: .monospaced))
+                .foregroundColor(theme.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(theme.canvasSecondary)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .onChange(of: text.wrappedValue) { _, _ in
+                    scheduleNOCASave()
+                }
+                .onSubmit {
+                    flushNOCAFieldEdits()
+                }
+        }
+    }
+
+    // MARK: - 3. Connectors List
 
     private var connectorsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Zero-Key Integrations")
+            Text("Connectors")
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(theme.textTertiary)
                 .padding(.horizontal, 2)
@@ -186,9 +593,10 @@ public struct ConnectorsSettingsView: View {
                     .toggleStyle(.switch)
                     .labelsHidden()
                     .controlSize(.small)
+                    .accessibilityLabel(connector.displayName)
             }
 
-            if connector == .browserExtension {
+            if connector == .browserExtension && isEnabled {
                 HStack(spacing: 8) {
                     Text(extBridge.isConnected
                          ? "Live in \(extBridge.connectedBrowser ?? "browser") — background tabs ready."
@@ -217,7 +625,7 @@ public struct ConnectorsSettingsView: View {
                     )
                 }
                 .padding(.leading, 40)
-            } else if let detailMessage = actionDetailMessage(for: status) {
+            } else if isEnabled, let detailMessage = actionDetailMessage(for: status) {
                 HStack(spacing: 8) {
                     Text(detailMessage)
                         .font(.system(size: 11))
@@ -307,94 +715,7 @@ public struct ConnectorsSettingsView: View {
         }
     }
 
-    // MARK: - Google OAuth (Optional API Key)
-
-    // MARK: - NOCA Computer Use
-
-    private var nocaSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("NOCA Computer Use")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(theme.textPrimary)
-            Text("NVIDIA Open Computer Agent style grounded GUI actions, adapted for macOS: a planner proposes one JSON action per turn and Morph executes it in the isolated mini-computer first. Desktop actions stay off and approval-gated unless you enable them. The API key is read from MORPH_NOCA_API_KEY / NVIDIA_API_KEY — never stored here.")
-                .font(.system(size: 11.5))
-                .foregroundColor(theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Toggle("Enable NOCA tools (noca_observe / noca_click / noca_type / noca_key / noca_scroll / noca_drag / noca_wait)",
-                   isOn: Binding(
-                       get: { nocaStore.config.enabled },
-                       set: { value in nocaStore.update { $0.enabled = value } }
-                   ))
-                .font(.system(size: 12))
-                .foregroundColor(theme.textPrimary)
-
-            Toggle("Allow user-desktop NOCA actions (Accessibility / Screen Recording)",
-                   isOn: Binding(
-                       get: { nocaStore.config.allowUserDesktop },
-                       set: { value in nocaStore.update { $0.allowUserDesktop = value } }
-                   ))
-                .font(.system(size: 12))
-                .foregroundColor(theme.textPrimary)
-
-            Toggle("Require approval for desktop NOCA actions",
-                   isOn: Binding(
-                       get: { nocaStore.config.requireApprovalForDesktopActions },
-                       set: { value in nocaStore.update { $0.requireApprovalForDesktopActions = value } }
-                   ))
-                .font(.system(size: 12))
-                .foregroundColor(theme.textPrimary)
-
-            VStack(alignment: .leading, spacing: 6) {
-                nocaField(label: "Planner endpoint (OpenAI-compatible base URL)", text: $nocaBaseURL,
-                          placeholder: "http://localhost:11434/v1",
-                          commit: { value in nocaStore.update { $0.baseURLString = value } })
-                nocaField(label: "Planner model (OpenAI-compatible, optional)", text: $nocaPlannerModel,
-                          placeholder: "Leave empty to plan with the local Claude (Magnitude) model",
-                          commit: { value in nocaStore.update { $0.plannerModel = value } })
-                nocaField(label: "Executor model (optional)", text: $nocaExecutorModel,
-                          placeholder: "Defaults to the planner model",
-                          commit: { value in nocaStore.update { $0.executorModel = value } })
-                nocaField(label: "External NOCA bridge URL (optional)", text: $nocaBridgeURL,
-                          placeholder: "http://127.0.0.1:8080 — your own NVIDIA NOCA service",
-                          commit: { value in nocaStore.update { $0.externalBridgeURLString = value } })
-            }
-        }
-        .padding(14)
-        .background(theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-        )
-        .onAppear {
-            nocaBaseURL = nocaStore.config.baseURLString
-            nocaPlannerModel = nocaStore.config.plannerModel
-            nocaExecutorModel = nocaStore.config.executorModel
-            nocaBridgeURL = nocaStore.config.externalBridgeURLString
-        }
-    }
-
-    private func nocaField(label: String, text: Binding<String>, placeholder: String, commit: @escaping (String) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(theme.textSecondary)
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12, design: .monospaced))
-                .foregroundColor(theme.textPrimary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background(theme.canvasSecondary)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                )
-                .onSubmit { commit(text.wrappedValue) }
-        }
-    }
+    // MARK: - 4. Google OAuth (Optional API Key)
 
     private var googleOAuthAdvancedSection: some View {
         DisclosureGroup(isExpanded: $isOAuthAdvancedExpanded) {

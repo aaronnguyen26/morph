@@ -13,10 +13,16 @@ public final class NotchPanel: NSPanel {
     /// so a publisher firing mid-drag cannot snap the bar back.
     public private(set) var isDraggingSpotlight: Bool = false
 
+    /// True while `setSpotlightFrame` is applying a programmatic resize/reposition
+    /// (including smooth height animations). `windowDidMove` ignores moves while
+    /// this is set so animated height changes never drift the persisted anchor.
+    public private(set) var isProgrammaticallyUpdatingFrame: Bool = false
+    private var frameUpdateGeneration: Int = 0
+
     /// Movement (points) before a press in a drag zone becomes a drag.
     public static let dragThreshold: CGFloat = 4
 
-    /// Height of the command bar at the top of the panel (58 idle / 52 active);
+    /// Constant height of the command bar at the top of the panel (58pt);
     /// drag zones are measured from the top of the frame within this strip.
     public static let commandBarMaxHeight: CGFloat = 58
 
@@ -70,6 +76,22 @@ public final class NotchPanel: NSPanel {
         dragPressPoint = nil
         dragStartOrigin = nil
         if wasDragging { onDragEnded?() }
+    }
+
+    /// Marks the start of a drag initiated by `SpotlightDragHandleView` so
+    /// `isDraggingSpotlight` guards both AppKit window drags and chrome handle drags.
+    public func beginExternalSpotlightDrag() {
+        isDraggingSpotlight = true
+    }
+
+    /// Marks the end of a drag initiated by `SpotlightDragHandleView` and
+    /// persists the final anchor once via `onDragEnded`.
+    public func endExternalSpotlightDrag() {
+        let wasDragging = isDraggingSpotlight
+        isDraggingSpotlight = false
+        if wasDragging {
+            onDragEnded?()
+        }
     }
 
     public init(contentRect: NSRect) {
@@ -181,16 +203,27 @@ public final class NotchPanel: NSPanel {
     /// Places the Spotlight bar at an explicit frame (already resolved and clamped by
     /// the controller). Animates the move/resize while the bar is visible.
     public func setSpotlightFrame(_ frame: NSRect, animate: Bool = false) {
-        if self.frame != frame {
-            if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
-                NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.20
-                    context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-                    context.allowsImplicitAnimation = true
-                    self.animator().setFrame(frame, display: true)
+        guard self.frame != frame else { return }
+        frameUpdateGeneration += 1
+        let generation = frameUpdateGeneration
+        isProgrammaticallyUpdatingFrame = true
+
+        if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.20
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                context.allowsImplicitAnimation = true
+                self.animator().setFrame(frame, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.frameUpdateGeneration == generation else { return }
+                    self.isProgrammaticallyUpdatingFrame = false
                 }
-            } else {
-                self.setFrame(frame, display: true)
+            })
+        } else {
+            self.setFrame(frame, display: true)
+            if self.frameUpdateGeneration == generation {
+                self.isProgrammaticallyUpdatingFrame = false
             }
         }
     }
@@ -228,6 +261,7 @@ import SwiftUI
 public final class SpotlightDragHandleView: NSView {
     private var dragStartPoint: NSPoint?
     private var dragStartOrigin: NSPoint?
+    private var didStartDrag: Bool = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -244,20 +278,30 @@ public final class SpotlightDragHandleView: NSView {
         guard let window else { return }
         dragStartPoint = NSEvent.mouseLocation
         dragStartOrigin = window.frame.origin
+        didStartDrag = false
         NSCursor.closedHand.set()
     }
 
     public override func mouseDragged(with event: NSEvent) {
         guard let startPoint = dragStartPoint, let startOrigin = dragStartOrigin, let window else { return }
+        if !didStartDrag {
+            didStartDrag = true
+            (window as? NotchPanel)?.beginExternalSpotlightDrag()
+        }
         window.setFrameOrigin(
             NotchPanel.draggedOrigin(from: startPoint, to: NSEvent.mouseLocation, startOrigin: startOrigin)
         )
     }
 
     public override func mouseUp(with event: NSEvent) {
+        let wasDragging = didStartDrag
         dragStartPoint = nil
         dragStartOrigin = nil
+        didStartDrag = false
         NSCursor.arrow.set()
+        if wasDragging {
+            (window as? NotchPanel)?.endExternalSpotlightDrag()
+        }
     }
 
     public override func cursorUpdate(with event: NSEvent) {

@@ -21,7 +21,11 @@ public struct SpotlightAnchor: Codable, Equatable, Sendable {
 /// Minimal state model for Morph's Spotlight-style floating bar and Morph agent runner.
 @MainActor
 public final class NotchModel: ObservableObject {
+    public static let compactPopupHeight: CGFloat = 58
+    public static let expandedPopupHeight: CGFloat = 416
+
     @Published public var isCommandBarPresented: Bool = false
+    @Published public var isBrowserPreviewExpanded: Bool = true
     @Published public var theme: MorphTheme = MorphTheme.shared
     @Published public var agentRunner: AgentRunner = AgentRunner()
 
@@ -84,8 +88,60 @@ public final class NotchModel: ObservableObject {
             && !agentRunner.isRunning
     }
 
+    /// True when the slim Muse offline notice strip should render under the command bar.
+    public var shouldShowOfflineBanner: Bool {
+        agentRunner.backendState.isOffline
+            && (agentRunner.errorMessage?.isEmpty ?? true)
+    }
+
+    /// Canonical predicate shared between `MorphController` and `AgentPopupView`
+    /// determining whether the Virtual Computer preview card should be displayed.
+    public static func hasVirtualComputerPreview(
+        steps: [AgentStepReceipt],
+        lastSnapshotImage: NSImage?,
+        isShowingHomeScreen: Bool,
+        isBusy: Bool,
+        currentURL: String?,
+        needsUserSignIn: Bool,
+        isSignInHandoffPending: Bool,
+        isInteractiveWindowPresented: Bool
+    ) -> Bool {
+        if isBusy || needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented {
+            return true
+        }
+        if lastSnapshotImage != nil && !isShowingHomeScreen {
+            return true
+        }
+        let hasVirtualComputerStep = steps.contains {
+            $0.toolName.hasPrefix("noca_") || $0.toolName.hasPrefix("browser_")
+        }
+        if hasVirtualComputerStep,
+           !isShowingHomeScreen,
+           let url = currentURL,
+           !url.isEmpty,
+           url != "about:blank" {
+            return true
+        }
+        return false
+    }
+
+    /// Shared Virtual Computer preview state for Spotlight layout and rendering.
+    public var hasVirtualComputerPreview: Bool {
+        let sandbox = MorphSandboxBrowser.shared
+        return Self.hasVirtualComputerPreview(
+            steps: agentRunner.steps,
+            lastSnapshotImage: sandbox.lastSnapshotImage,
+            isShowingHomeScreen: sandbox.isShowingHomeScreen,
+            isBusy: sandbox.isBusy,
+            currentURL: sandbox.currentURL,
+            needsUserSignIn: sandbox.needsUserSignIn,
+            isSignInHandoffPending: sandbox.isSignInHandoffPending,
+            isInteractiveWindowPresented: sandbox.isInteractiveWindowPresented
+        )
+    }
+
     public var agentPopupHeight: CGFloat {
-        isAgentPopupIdle ? 68 : 440
+        isAgentPopupIdle ? Self.compactPopupHeight : Self.expandedPopupHeight
     }
 
     public func toggleTheme() {

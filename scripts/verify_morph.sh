@@ -43,15 +43,64 @@ check_absent() {
     fi
 }
 
+check_absent_in_dir() {
+    local pattern="$1"
+    local dir="$2"
+    local reason="$3"
+
+    if [ ! -d "$dir" ]; then
+        echo "❌ Missing expected directory: $dir"
+        LINT_FAILURES=$((LINT_FAILURES + 1))
+        return
+    fi
+
+    if grep -rnF "$pattern" "$dir" >/dev/null 2>&1; then
+        echo "❌ Structural lint failed in $dir: found forbidden pattern '$pattern' ($reason)"
+        grep -rnF "$pattern" "$dir" || true
+        LINT_FAILURES=$((LINT_FAILURES + 1))
+    else
+        echo "✅ $dir: clean ($reason)"
+    fi
+}
+
 check_absent "NSApp.activate(ignoringOtherApps: true)" "Sources/morph/NotchPanel.swift" "prevent focus stealing on panel presentation"
 check_absent "NSScreen.screens[0]" "Sources/morph/MorphController.swift" "use safe NSScreen.screens.first fallback"
 check_absent "AXIsProcessTrustedWithOptions" "Sources/morph/main.swift" "no eager Accessibility modal prompt on launch"
 check_absent "\"✓\"" "Sources/morph/MenuBarManager.swift" "use native NSMenuItem.state instead of checkmark prefix"
+check_absent "\"Ollama Offline\"" "Sources/morph/MenuBarManager.swift" "use Muse branding instead of legacy Ollama Offline status"
 check_absent "Color.purple" "Sources/morph/AgentPopupView.swift" "no purple accents in minimalist monochrome UI"
 check_absent "Color.indigo" "Sources/morph/AgentPopupView.swift" "no indigo accents in minimalist monochrome UI"
 check_absent "Circle().fill(Color.green" "Sources/morph/AgentPopupView.swift" "no green-dot model badge regression"
 check_absent "isOllamaReachable ? Color.green" "Sources/morph/AgentPopupView.swift" "no green-dot Ollama reachability badge regression"
 check_absent "\"You are Polar\"" "Sources/morph/AgentRunner.swift" "always name the AI Morph, never Polar"
+check_absent "NSWorkspace.shared.open" "Sources/morph/MorphSandboxBrowser.swift" "strict Virtual Computer isolation — never open user's real browser"
+check_absent_in_dir "startOllamaServerIfNeeded" "Sources/morph" "never auto-start Ollama or any local AI daemon"
+check_absent_in_dir "findOllamaBinary" "Sources/morph" "never probe or spawn Ollama binaries"
+
+# Isolation gate: all 5 closed host-desktop leaks + noca_drag must stay in userDesktopToolNames.
+USER_DESKTOP_BLOCK="$(awk '/public static let userDesktopToolNames/,/^[[:space:]]*\]/' "Sources/morph/AgentToolRegistry.swift")"
+MISSING_ISOLATION_TOOLS=()
+for tool in "read_screen_vision" "get_screen_context" "compose_email" "clipboard_read" "clipboard_write" "noca_drag"; do
+    if ! printf '%s\n' "$USER_DESKTOP_BLOCK" | grep -qF "\"$tool\""; then
+        MISSING_ISOLATION_TOOLS+=("$tool")
+    fi
+done
+
+if [ "${#MISSING_ISOLATION_TOOLS[@]}" -eq 0 ]; then
+    echo "✅ AgentToolRegistry.userDesktopToolNames gates all host-desktop leaks + noca_drag"
+else
+    echo "❌ Structural lint failed: missing from AgentToolRegistry.userDesktopToolNames: ${MISSING_ISOLATION_TOOLS[*]}"
+    LINT_FAILURES=$((LINT_FAILURES + 1))
+fi
+
+# NOCA-primary gate: ollamaTools / ollamaToolDefinitions must default to includeNOCA: true, includeUserDesktop: false.
+if grep -qF 'public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift" \
+   && grep -qF 'public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift"; then
+    echo "✅ AgentToolRegistry.ollamaTools defaults to NOCA Virtual Computer mode (includeNOCA: true, includeUserDesktop: false)"
+else
+    echo "❌ Structural lint failed: AgentToolRegistry.ollamaTools defaults must be (includeUserDesktop: Bool = false, includeNOCA: Bool = true)"
+    LINT_FAILURES=$((LINT_FAILURES + 1))
+fi
 
 # Presence gate: the Spotlight bar must stay freely draggable (not pinned to
 # one spot). Dragging is intercepted at the NSWindow level (SwiftUI background
@@ -106,6 +155,7 @@ echo "🔨 Building Morph (swift build -j 1)..."
 swift build -j 1 ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 
 TEST_SUITES=(
+    "LocalModelBackendTests"
     "AgentAutomationTests"
     "MorphThemeTests"
     "SpotlightBarTests"
