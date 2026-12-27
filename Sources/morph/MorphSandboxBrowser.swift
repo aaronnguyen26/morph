@@ -1,10 +1,13 @@
 import AppKit
+import Combine
 import Foundation
+import SwiftUI
 import WebKit
 
 /// Morph's isolated, offscreen virtual browser (`1280x800` `WKWebView`).
 /// Runs offscreen by default without stealing focus, and can temporarily attach to
-/// a dedicated interactive sign-in / debug window while preserving its persistent data store.
+/// the dedicated **Morph Virtual Computer** viewer window while preserving its
+/// isolated persistent data store. Never opens or touches the user's real browser.
 @MainActor
 public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate, ObservableObject {
     public static let shared = MorphSandboxBrowser()
@@ -38,11 +41,28 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     @Published public private(set) var currentURL: String?
     @Published public private(set) var pageTitle: String?
     @Published public private(set) var isBusy: Bool = false
+    @Published public private(set) var estimatedProgress: Double = 0
+    @Published public private(set) var canGoBackState: Bool = false
+    @Published public private(set) var canGoForwardState: Bool = false
     @Published public private(set) var lastSnapshotImage: NSImage?
     @Published public private(set) var lastSnapshotPath: String?
     @Published public private(set) var snapshotVersion: Int = 0
     @Published public private(set) var isInteractiveWindowPresented: Bool = false
     @Published public private(set) var needsUserSignIn: Bool = false
+    @Published public private(set) var isShowingHomeScreen: Bool = false
+
+    /// Monotonic observation counter bumped on navigation commit/finish/reset so
+    /// NOCA actions remain bound to the latest observed page state.
+    @Published public private(set) var observationGeneration: Int = 0
+
+    /// Current observation identifier (`obs-N`) returned by `open()` / `readPage()`
+    /// and verified by `click()` / `typeText()`.
+    public var currentObservationID: String {
+        "obs-\(observationGeneration)"
+    }
+
+    /// Optional live NOCA action ticker displayed in the Virtual Computer viewer chrome.
+    @Published public var liveStatusText: String = ""
 
     /// Whether the virtual-computer viewer window (the live `WKWebView`
     /// detached from offscreen mode) is currently open for watching.
@@ -50,10 +70,10 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// Whether the Spotlight preview is refreshing on a live interval while
     /// the agent works (see `setLivePreviewEnabled(_:)`).
     @Published public private(set) var isLivePreviewActive: Bool = false
-    /// True after Sign In opened the user's own browser, while waiting
-    /// for them to finish signing in there.
+    /// True while waiting for the user to complete sign-in inside the isolated
+    /// Morph Virtual Computer window.
     @Published public private(set) var isSignInHandoffPending: Bool = false
-    /// The URL the user's browser was opened to for sign-in, if any.
+    /// The URL currently awaiting sign-in inside the isolated Virtual Computer, if any.
     @Published public private(set) var signInHandoffURLString: String?
 
     /// How often the Spotlight preview re-captures the virtual computer
@@ -61,17 +81,19 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// slow enough to keep `takeSnapshot` off the hot path.
     public static let livePreviewInterval: TimeInterval = 1.0
 
+    private static let savedWindowFrameDefaultsKey = "com.morph.virtualComputer.windowFrame"
+
     private let webView: WKWebView
     private var navigationContinuation: CheckedContinuation<Result<Void, Error>, Never>?
     private var navigationTimeoutTask: Task<Void, Never>?
     private var lastDialogMessage: String?
     private var sessionGeneration: Int = 0
+    private var lastReadObservationGeneration: Int?
     private var interactiveWindow: NSWindow?
-    private var interactiveURLField: NSTextField?
-    private var interactiveBackButton: NSButton?
-    private var interactiveForwardButton: NSButton?
     private var livePreviewTask: Task<Void, Never>?
     private var livePreviewRequested: Bool = false
+    private var progressObservation: NSKeyValueObservation?
+    private var themeCancellable: AnyCancellable?
     nonisolated(unsafe) private var willTerminateObserver: NSObjectProtocol?
 
     public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
@@ -84,6 +106,12 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         super.init()
         self.webView.navigationDelegate = self
         self.webView.uiDelegate = self
+        self.progressObservation = self.webView.observe(\.estimatedProgress, options: [.new]) { [weak self] _, change in
+            let progress = change.newValue ?? 0
+            Task { @MainActor [weak self] in
+                self?.estimatedProgress = progress
+            }
+        }
         if websiteDataStore.isPersistent {
             self.willTerminateObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification,
@@ -98,6 +126,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     deinit {
+        progressObservation?.invalidate()
         if let observer = willTerminateObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -127,6 +156,17 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         webView.canGoForward
     }
 
+    /// URL string formatted for the viewer address bar: empty on the home screen or `about:blank`.
+    public var displayURLString: String {
+        guard !isShowingHomeScreen,
+              let url = currentURL,
+              !url.isEmpty,
+              url != "about:blank" else {
+            return ""
+        }
+        return url
+    }
+
     // MARK: - Virtual Computer Viewer
 
     /// Opens (or focuses) the virtual-computer viewer: the same isolated
@@ -152,6 +192,20 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         reconcileLivePreview()
     }
 
+    /// Clears transient preview state (snapshot image, URL, title, sign-in banner, live status)
+    /// without wiping persistent cookies or storage. Safe to call on session reset / clear.
+    public func clearPreview() {
+        lastSnapshotImage = nil
+        lastSnapshotPath = nil
+        currentURL = nil
+        pageTitle = nil
+        needsUserSignIn = false
+        isSignInHandoffPending = false
+        signInHandoffURLString = nil
+        liveStatusText = ""
+        snapshotVersion += 1
+    }
+
     private func reconcileLivePreview() {
         if livePreviewRequested, !MorphEnvironment.isTestingEnvironment, !isInteractiveWindowPresented, livePreviewTask == nil {
             isLivePreviewActive = true
@@ -160,7 +214,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                     try? await Task.sleep(nanoseconds: UInt64(Self.livePreviewInterval * 1_000_000_000))
                     guard !Task.isCancelled, let self else { return }
                     if !self.isInteractiveWindowPresented {
-                        await self.captureAutomaticSnapshot()
+                        await self.captureLivePreviewImage()
                     }
                 }
             }
@@ -172,39 +226,117 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     /// Home screen shown inside the virtual computer when it is blank,
-    /// so the eye opens an obvious "computer", not an empty browser tab.
+    /// supporting both Light and Dark appearance via `prefers-color-scheme`.
     public static let virtualComputerHomeHTML = """
     <!doctype html><html><head><meta charset="utf-8"><title>Morph Virtual Computer</title>
-    <style>body{margin:0;background:#111214;color:#e8e8e8;font-family:-apple-system,Helvetica,Arial,sans-serif;
-    display:flex;align-items:center;justify-content:center;height:100vh;text-align:center}
-    .box{max-width:520px;padding:32px}h1{font-weight:600;letter-spacing:.02em;margin:0 0 12px}
-    p{color:#9a9aa0;line-height:1.6}code{color:#e8e8e8}</style></head>
-    <body><div class="box"><h1>Morph Virtual Computer</h1>
+    <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f6f8;
+      --card: rgba(0, 0, 0, 0.035);
+      --border: rgba(0, 0, 0, 0.08);
+      --fg: #141418;
+      --muted: #5e5e68;
+      --pill-bg: rgba(0, 0, 0, 0.06);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f1012;
+        --card: rgba(255, 255, 255, 0.04);
+        --border: rgba(255, 255, 255, 0.09);
+        --fg: #ededf0;
+        --muted: #9898a2;
+        --pill-bg: rgba(255, 255, 255, 0.08);
+      }
+    }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Helvetica, Arial, sans-serif;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100vh;
+      text-align: center;
+      -webkit-font-smoothing: antialiased;
+    }
+    .box {
+      max-width: 520px;
+      padding: 32px 36px;
+      border-radius: 16px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .pill {
+      display: inline-block;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--muted);
+      margin-bottom: 14px;
+    }
+    h1 {
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      margin: 0 0 10px;
+    }
+    p {
+      color: var(--muted);
+      font-size: 13.5px;
+      line-height: 1.6;
+      margin: 10px 0;
+    }
+    code {
+      color: var(--fg);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    </style></head>
+    <body><div class="box">
+    <div class="pill">Virtual Computer &middot; Isolated</div>
+    <h1>Morph Virtual Computer</h1>
     <p>This is Morph's isolated computer. The agent works here — in its own
-    browser, files, and session — never on your screen or in your browser.</p>
+    browser, terminal, files, and session — never on your screen or in your browser.</p>
     <p>Viewport <code>1280 &times; 800</code> &middot; isolated data store &middot; <code>~/.morph/node</code></p>
     <p>Press the eye again to hide. Morph will show pages here as it works.</p>
     </div></body></html>
     """
 
+    /// Loads the virtual-computer home screen without polluting Spotlight preview snapshots.
+    public func showVirtualComputerHome() {
+        isShowingHomeScreen = true
+        syncPublishedState()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.loadHTML(Self.virtualComputerHomeHTML)
+        }
+    }
+
     /// Loads the virtual-computer home screen when the viewer is blank.
     private func showVirtualComputerHomeIfBlank() {
         let current = webView.url?.absoluteString ?? ""
         guard current.isEmpty || current == "about:blank" else { return }
-        Task { @MainActor [weak self] in
-            _ = await self?.loadHTML(Self.virtualComputerHomeHTML)
-        }
+        showVirtualComputerHome()
     }
 
     public func presentInteractiveWindow(initialURL: String? = nil) {
+        let normalizedInitialURL = initialURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasInitialURL = (normalizedInitialURL?.isEmpty == false)
+
         if let existing = interactiveWindow {
+            applyThemeAppearance(to: existing)
             if !MorphEnvironment.isTestingEnvironment {
                 existing.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
             }
-            if let initialURL = initialURL?.trimmingCharacters(in: .whitespacesAndNewlines), !initialURL.isEmpty {
+            if let urlToOpen = normalizedInitialURL, hasInitialURL {
                 Task { @MainActor [weak self] in
-                    _ = await self?.open(urlString: initialURL)
+                    _ = await self?.open(urlString: urlToOpen)
                 }
             } else {
                 showVirtualComputerHomeIfBlank()
@@ -212,7 +344,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return
         }
 
-        let windowRect = NSRect(x: 0, y: 0, width: 1120, height: 740)
+        let windowRect = resolvedInitialViewerFrame()
         let window = NSWindow(
             contentRect: windowRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -222,86 +354,46 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         window.title = interactiveWindowTitle()
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 640, height: 420)
-        window.center()
         window.delegate = self
+        applyThemeAppearance(to: window)
 
-        let contentRoot = NSView(frame: windowRect)
+        let contentRoot = NSView(frame: NSRect(origin: .zero, size: windowRect.size))
 
-        let toolbar = NSView()
-        toolbar.translatesAutoresizingMaskIntoConstraints = false
-        toolbar.wantsLayer = true
-        toolbar.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-
-        let separator = NSBox()
-        separator.translatesAutoresizingMaskIntoConstraints = false
-        separator.boxType = .separator
-
-        let backButton = NSButton(
-            image: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "Back") ?? NSImage(),
-            target: self,
-            action: #selector(interactiveGoBack(_:))
+        let headerView = VirtualComputerHeaderView(
+            browser: self,
+            theme: MorphTheme.shared,
+            onBack: { [weak self] in _ = self?.webView.goBack() },
+            onForward: { [weak self] in _ = self?.webView.goForward() },
+            onReload: { [weak self] in _ = self?.webView.reload() },
+            onHome: { [weak self] in self?.showVirtualComputerHome() },
+            onNavigate: { [weak self] entered in
+                Task { @MainActor [weak self] in
+                    _ = await self?.open(urlString: entered)
+                }
+            },
+            onDone: { [weak self] in self?.dismissInteractiveWindow() },
+            onCompleteSignIn: { [weak self] in
+                Task { @MainActor [weak self] in
+                    _ = await self?.completeSignInHandoff()
+                }
+            }
         )
-        backButton.bezelStyle = .texturedRounded
-        backButton.isEnabled = webView.canGoBack
-
-        let forwardButton = NSButton(
-            image: NSImage(systemSymbolName: "chevron.right", accessibilityDescription: "Forward") ?? NSImage(),
-            target: self,
-            action: #selector(interactiveGoForward(_:))
-        )
-        forwardButton.bezelStyle = .texturedRounded
-        forwardButton.isEnabled = webView.canGoForward
-
-        let reloadButton = NSButton(
-            image: NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: "Reload") ?? NSImage(),
-            target: self,
-            action: #selector(interactiveReload(_:))
-        )
-        reloadButton.bezelStyle = .texturedRounded
-
-        let urlField = NSTextField()
-        urlField.placeholderString = "Virtual computer address (e.g. https://example.com)"
-        urlField.bezelStyle = .roundedBezel
-        urlField.lineBreakMode = .byTruncatingTail
-        urlField.target = self
-        urlField.action = #selector(interactiveURLSubmitted(_:))
-        urlField.stringValue = webView.url?.absoluteString ?? ""
-        urlField.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        urlField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        let doneButton = NSButton(title: "Done", target: self, action: #selector(interactiveDone(_:)))
-        doneButton.bezelStyle = .rounded
-
-        let stack = NSStackView(views: [backButton, forwardButton, reloadButton, urlField, doneButton])
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.orientation = .horizontal
-        stack.alignment = .centerY
-        stack.spacing = 6
-
-        toolbar.addSubview(stack)
-        toolbar.addSubview(separator)
+        let headerHost = NSHostingView(rootView: headerView)
+        headerHost.translatesAutoresizingMaskIntoConstraints = false
+        headerHost.sizingOptions = [.intrinsicContentSize]
 
         webView.removeFromSuperview()
         webView.translatesAutoresizingMaskIntoConstraints = false
 
-        contentRoot.addSubview(toolbar)
+        contentRoot.addSubview(headerHost)
         contentRoot.addSubview(webView)
 
         NSLayoutConstraint.activate([
-            toolbar.topAnchor.constraint(equalTo: contentRoot.topAnchor),
-            toolbar.leadingAnchor.constraint(equalTo: contentRoot.leadingAnchor),
-            toolbar.trailingAnchor.constraint(equalTo: contentRoot.trailingAnchor),
-            toolbar.heightAnchor.constraint(equalToConstant: 42),
+            headerHost.topAnchor.constraint(equalTo: contentRoot.topAnchor),
+            headerHost.leadingAnchor.constraint(equalTo: contentRoot.leadingAnchor),
+            headerHost.trailingAnchor.constraint(equalTo: contentRoot.trailingAnchor),
 
-            stack.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 10),
-            stack.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -10),
-            stack.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-
-            separator.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor),
-            separator.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor),
-            separator.bottomAnchor.constraint(equalTo: toolbar.bottomAnchor),
-
-            webView.topAnchor.constraint(equalTo: toolbar.bottomAnchor),
+            webView.topAnchor.constraint(equalTo: headerHost.bottomAnchor),
             webView.leadingAnchor.constraint(equalTo: contentRoot.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: contentRoot.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: contentRoot.bottomAnchor)
@@ -309,24 +401,75 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
         window.contentView = contentRoot
         self.interactiveWindow = window
-        self.interactiveURLField = urlField
-        self.interactiveBackButton = backButton
-        self.interactiveForwardButton = forwardButton
         self.isInteractiveWindowPresented = true
         self.isVirtualComputerVisible = true
+        self.themeCancellable = MorphTheme.shared.$isDark
+            .receive(on: RunLoop.main)
+            .sink { [weak self, weak window] _ in
+                guard let self, let window else { return }
+                self.applyThemeAppearance(to: window)
+            }
         reconcileLivePreview()
-        showVirtualComputerHomeIfBlank()
+
+        // Only load the home screen when no explicit `initialURL` was supplied,
+        // avoiding racing `loadHTML` against `open(urlString:)`.
+        if let urlToOpen = normalizedInitialURL, hasInitialURL {
+            Task { @MainActor [weak self] in
+                _ = await self?.open(urlString: urlToOpen)
+            }
+        } else {
+            showVirtualComputerHomeIfBlank()
+        }
 
         if !MorphEnvironment.isTestingEnvironment {
+            window.alphaValue = 0.0
             window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-        }
-
-        if let initialURL = initialURL?.trimmingCharacters(in: .whitespacesAndNewlines), !initialURL.isEmpty {
-            Task { @MainActor [weak self] in
-                _ = await self?.open(urlString: initialURL)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                window.animator().alphaValue = 1.0
             }
         }
+    }
+
+    private func applyThemeAppearance(to window: NSWindow) {
+        window.appearance = NSAppearance(named: MorphTheme.shared.isDark ? .darkAqua : .aqua)
+    }
+
+    private func resolvedInitialViewerFrame() -> NSRect {
+        let defaultSize = NSSize(width: 1080, height: 700)
+        guard !MorphEnvironment.isTestingEnvironment else {
+            return NSRect(origin: .zero, size: defaultSize)
+        }
+        if let saved = UserDefaults.standard.string(forKey: Self.savedWindowFrameDefaultsKey) {
+            let parsed = NSRectFromString(saved)
+            if parsed.width >= 640, parsed.height >= 420 {
+                return parsed
+            }
+        }
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        guard let visible = screen?.visibleFrame else {
+            return NSRect(origin: .zero, size: defaultSize)
+        }
+        let width = min(defaultSize.width, max(640, visible.width - 60))
+        let height = min(defaultSize.height, max(420, visible.height - 140))
+        let x = visible.midX - (width / 2.0)
+
+        // Position cleanly below Spotlight when open so toggling the eye never hides Spotlight.
+        let y: CGFloat
+        if let spotlightPanel = MorphController.shared?.panel, spotlightPanel.isVisible {
+            let belowSpotlight = spotlightPanel.frame.minY - 14.0 - height
+            y = max(visible.minY + 16.0, min(belowSpotlight, visible.maxY - height - 16.0))
+        } else {
+            // Slight downward offset from top to leave headroom for Spotlight.
+            y = max(visible.minY + 24.0, visible.maxY - height - 96.0)
+        }
+        return NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
+    }
+
+    private func persistViewerFrameIfNeeded(_ window: NSWindow) {
+        guard !MorphEnvironment.isTestingEnvironment, window === interactiveWindow else { return }
+        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: Self.savedWindowFrameDefaultsKey)
     }
 
     /// Detaches Morph's `WKWebView` from the interactive window back into offscreen mode
@@ -344,54 +487,56 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
     }
 
-    // MARK: - Sign-In Handoff (user's browser → virtual computer)
+    // MARK: - Isolated 1-Step Sign-In (strictly inside Morph Virtual Computer)
 
-    /// Opens the page that needs sign-in in the user's *own* default
-    /// browser so they can sign in there. The agent never signs in for
-    /// them and never touches their browser session directly; this is
-    /// user-initiated only. Call `completeSignInHandoff()` afterwards
-    /// to adopt the session into the virtual computer.
+    /// Opens the current sign-in page directly inside Morph's isolated
+    /// **Morph Virtual Computer** viewer window so cookies persist in Morph's
+    /// isolated `WKWebsiteDataStore` in a single step — never opening or touching
+    /// the user's host browser. Call `completeSignInHandoff()` when done.
     public func beginSignInHandoff() {
         guard let url = webView.url,
               url.scheme == "http" || url.scheme == "https" else { return }
         signInHandoffURLString = url.absoluteString
         isSignInHandoffPending = true
-        if !MorphEnvironment.isTestingEnvironment {
-            NSWorkspace.shared.open(url)
-        }
+        presentInteractiveWindow(initialURL: nil)
     }
 
-    /// Adopts the sign-in into the virtual computer: re-loads the page
-    /// inside the isolated browser and re-checks the sign-in state from
-    /// the DOM. If the virtual computer is still on a sign-in page, the
-    /// viewer opens on it so the user can finish sign-in *inside* the
-    /// virtual computer, where Morph keeps the session. Returns whether
-    /// the virtual computer now looks signed in.
+    /// Finalizes the 1-step isolated sign-in inside the Morph Virtual Computer:
+    /// flushes persistent cookies and re-checks sign-in state from the DOM.
+    /// Returns whether the virtual computer now appears signed in.
     @discardableResult
     public func completeSignInHandoff() async -> Bool {
         guard let urlString = signInHandoffURLString, !urlString.isEmpty else {
             isSignInHandoffPending = false
             return !needsUserSignIn
         }
+        isSignInHandoffPending = false
         if MorphEnvironment.isTestingEnvironment {
-            isSignInHandoffPending = false
             return !needsUserSignIn
         }
-        isSignInHandoffPending = false
-        _ = await open(urlString: urlString)
+        await flushPersistentStorage()
         await refreshSignInStateFromDOM()
-        if needsUserSignIn {
-            // Still a sign-in page inside the virtual computer: let the
-            // user finish it there, where the session persists.
-            presentInteractiveWindow(initialURL: urlString)
-            return false
+        if !needsUserSignIn {
+            await captureAutomaticSnapshot()
+            return true
         }
-        return true
+        return false
+    }
+
+    public func windowDidMove(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        persistViewerFrameIfNeeded(window)
+    }
+
+    public func windowDidResize(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        persistViewerFrameIfNeeded(window)
     }
 
     public func windowWillClose(_ notification: Notification) {
         guard let closingWindow = notification.object as? NSWindow,
               closingWindow === interactiveWindow else { return }
+        persistViewerFrameIfNeeded(closingWindow)
         detachWebViewFromInteractiveWindow()
     }
 
@@ -405,55 +550,37 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             window.delegate = nil
             window.contentView = nil
         }
+        themeCancellable = nil
         interactiveWindow = nil
-        interactiveURLField = nil
-        interactiveBackButton = nil
-        interactiveForwardButton = nil
         isInteractiveWindowPresented = false
         isVirtualComputerVisible = false
         reconcileLivePreview()
         syncPublishedState()
 
+        let onHome = isShowingHomeScreen
         Task { @MainActor [weak self] in
             await self?.flushPersistentStorage()
-            await self?.refreshSignInStateFromDOM()
-            await self?.captureAutomaticSnapshot()
+            if !onHome {
+                await self?.refreshSignInStateFromDOM()
+                await self?.captureAutomaticSnapshot()
+            }
         }
     }
 
     private func interactiveWindowTitle() -> String {
-        if let title = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty, title != "Morph Virtual Computer" {
+        if !isShowingHomeScreen,
+           let title = webView.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty,
+           title != "Morph Virtual Computer" {
             return "Morph Virtual Computer — \(title)"
         }
         return "Morph Virtual Computer"
     }
 
-    @objc private func interactiveGoBack(_ sender: Any?) {
-        _ = webView.goBack()
-    }
-
-    @objc private func interactiveGoForward(_ sender: Any?) {
-        _ = webView.goForward()
-    }
-
-    @objc private func interactiveReload(_ sender: Any?) {
-        _ = webView.reload()
-    }
-
-    @objc private func interactiveURLSubmitted(_ sender: NSTextField) {
-        let entered = sender.stringValue
-        Task { @MainActor [weak self] in
-            _ = await self?.open(urlString: entered)
-        }
-    }
-
-    @objc private func interactiveDone(_ sender: Any?) {
-        dismissInteractiveWindow()
-    }
-
     // MARK: - Public Browser Actions
 
-    /// Loads `urlString` in the offscreen browser and returns title, final URL, and first ~1500 chars of visible text.
+    /// Loads `urlString` in the offscreen browser and returns `[observation_id: obs-N]`,
+    /// title, final URL, and first ~1500 chars of visible text.
     public func open(urlString: String) async -> (ok: Bool, summary: String) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -475,6 +602,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return (false, "Invalid or unsupported URL '\(urlString)'. Use http, https, file, about, or data URLs.")
         }
 
+        isShowingHomeScreen = false
         lastDialogMessage = nil
         let navResult = await loadAndWait(url: url, timeoutSeconds: 12.0)
         if case .failure(let error) = navResult {
@@ -489,6 +617,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Loads raw HTML directly into the offscreen browser (useful for local/offline rendering and tests).
     public func loadHTML(_ html: String, baseURL: URL? = nil) async -> (ok: Bool, summary: String) {
+        isShowingHomeScreen = (html == Self.virtualComputerHomeHTML)
         lastDialogMessage = nil
         let navResult = await awaitNavigation(timeoutSeconds: 10.0) {
             webView.loadHTMLString(html, baseURL: baseURL)
@@ -506,6 +635,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         guard webView.canGoBack else {
             return (false, "No previous page in sandbox browser history.")
         }
+        isShowingHomeScreen = false
         lastDialogMessage = nil
         let navResult = await awaitNavigation(timeoutSeconds: 10.0) {
             _ = webView.goBack()
@@ -523,6 +653,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         guard webView.canGoForward else {
             return (false, "No forward page in sandbox browser history.")
         }
+        isShowingHomeScreen = false
         lastDialogMessage = nil
         let navResult = await awaitNavigation(timeoutSeconds: 10.0) {
             _ = webView.goForward()
@@ -538,6 +669,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// Clears all cookies, cache, and storage in the sandbox browser's data store and resets to `about:blank`.
     public func resetSession() async -> (ok: Bool, summary: String) {
         sessionGeneration += 1
+        bumpObservationGeneration()
+        isShowingHomeScreen = false
         lastDialogMessage = nil
         let dataStore = webView.configuration.websiteDataStore
         let allTypes = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -545,12 +678,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if let blank = URL(string: "about:blank") {
             _ = await loadAndWait(url: blank, timeoutSeconds: 5.0)
         }
-        lastSnapshotImage = nil
-        lastSnapshotPath = nil
-        needsUserSignIn = false
-        isSignInHandoffPending = false
-        signInHandoffURLString = nil
-        snapshotVersion += 1
+        clearPreview()
         syncPublishedState()
         return (true, "Sandbox browser session reset (cookies/storage cleared, navigated to about:blank).")
     }
@@ -560,7 +688,37 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         try await webView.evaluateJavaScript(script)
     }
 
+    private func bumpObservationGeneration() {
+        observationGeneration += 1
+        lastReadObservationGeneration = nil
+    }
+
+    private func validateObservationBinding(target: String, observationID: String?) -> String? {
+        if let expectedID = observationID?.trimmingCharacters(in: .whitespacesAndNewlines), !expectedID.isEmpty {
+            if expectedID != currentObservationID {
+                return "Stale observation_id '\(expectedID)' (current is '\(currentObservationID)'). Call noca_observe / readPage() before acting."
+            }
+        }
+        if Self.isIndexedSelector(target), lastReadObservationGeneration != observationGeneration {
+            return "Stale element index '\(target)' after navigation (current observation_id: \(currentObservationID)). Call noca_observe / readPage() to refresh element indices."
+        }
+        return nil
+    }
+
+    private static func isIndexedSelector(_ selector: String) -> Bool {
+        if selector.range(of: #"^\[?\d+\]?$"#, options: .regularExpression) != nil {
+            return true
+        }
+        if selector.range(of: #"\[data-morph-idx\s*=\s*["']?\d+["']?\]"#, options: [.regularExpression, .caseInsensitive]) != nil {
+            return true
+        }
+        return false
+    }
+
+    private static let signInGuidanceText = "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In to sign in directly inside Morph's isolated Virtual Computer window."
+
     private func extractPageSummary(maxTextLength: Int, fallbackURL: String) async -> (ok: Bool, summary: String) {
+        let obsHeader = "[observation_id: \(currentObservationID)]\n"
         let js = """
         (() => {
             const title = document.title || '';
@@ -586,8 +744,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             guard let data = raw.data(using: .utf8),
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 needsUserSignIn = Self.isSignInHost(webView.url ?? URL(string: fallbackURL))
-                let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.\n" : ""
-                return (true, "\(signInPrefix)Loaded \(webView.url?.absoluteString ?? fallbackURL)\nTitle: \(webView.title ?? "")")
+                let signInPrefix = needsUserSignIn ? "\(Self.signInGuidanceText)\n" : ""
+                return (true, "\(obsHeader)\(signInPrefix)Loaded \(webView.url?.absoluteString ?? fallbackURL)\nTitle: \(webView.title ?? "")")
             }
             let title = (obj["title"] as? String) ?? ""
             let finalURL = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? fallbackURL)
@@ -605,20 +763,20 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 hasAuthenticatedCues: hasAuthenticatedCues,
                 visibleTextLength: textLength
             )
-            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.\n" : ""
+            let signInPrefix = needsUserSignIn ? "\(Self.signInGuidanceText)\n" : ""
             let suffix = truncated ? "\n... [truncated]" : ""
-            return (true, "\(signInPrefix)Title: \(title)\nURL: \(finalURL)\n\nVisible Text:\n\(text)\(suffix)")
+            return (true, "\(obsHeader)\(signInPrefix)Title: \(title)\nURL: \(finalURL)\n\nVisible Text:\n\(text)\(suffix)")
         } catch {
             let finalURL = webView.url?.absoluteString ?? fallbackURL
             let title = webView.title ?? ""
             needsUserSignIn = Self.isSignInHost(URL(string: finalURL))
-            let signInPrefix = needsUserSignIn ? "[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.\n" : ""
-            return (true, "\(signInPrefix)Loaded \(finalURL) (Title: \(title)), but failed to extract body text: \(error.localizedDescription)")
+            let signInPrefix = needsUserSignIn ? "\(Self.signInGuidanceText)\n" : ""
+            return (true, "\(obsHeader)\(signInPrefix)Loaded \(finalURL) (Title: \(title)), but failed to extract body text: \(error.localizedDescription)")
         }
     }
 
-    /// Extracts `location.href`, `document.title`, `document.body.innerText`, and interactive elements
-    /// with `data-morph-idx` selectors so the agent can click or type reliably.
+    /// Extracts `[observation_id: obs-N]`, `location.href`, `document.title`, `document.body.innerText`,
+    /// and interactive elements with `data-morph-idx` selectors so the agent can click or type reliably.
     public func readPage() async -> (ok: Bool, summary: String) {
         let js = """
         (() => {
@@ -716,6 +874,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 return (false, "Failed to parse page content.")
             }
 
+            lastReadObservationGeneration = observationGeneration
+
             let url = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? "about:blank")
             let title = (obj["title"] as? String) ?? (webView.title ?? "")
             let text = (obj["text"] as? String) ?? ""
@@ -734,9 +894,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 visibleTextLength: textLength
             )
 
-            var lines: [String] = []
+            var lines: [String] = ["[observation_id: \(currentObservationID)]"]
             if needsUserSignIn {
-                lines.append("[NEEDS_SIGN_IN] User sign-in required. Ask the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer.")
+                lines.append(Self.signInGuidanceText)
             }
             lines.append(contentsOf: [
                 "Title: \(title)",
@@ -746,7 +906,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 text.isEmpty ? "(empty)" : (truncated ? "\(text)\n... [truncated]" : text)
             ])
 
-            if (!elements.isEmpty) {
+            if !elements.isEmpty {
                 lines.append("")
                 lines.append("Interactive Elements:")
                 lines.append(contentsOf: elements)
@@ -767,10 +927,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     /// Clicks a matching CSS selector, `data-morph-idx`, or visible button/link text via JS and waits briefly for updates.
-    public func click(target: String) async -> (ok: Bool, summary: String) {
+    /// Rejects stale `observationID` or stale `[idx]` targets after navigation without re-observation.
+    public func click(target: String, observationID: String? = nil) async -> (ok: Bool, summary: String) {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (false, "Click target cannot be empty.")
+        }
+        if let staleError = validateObservationBinding(target: trimmed, observationID: observationID) {
+            return (false, staleError)
         }
 
         let encodedTarget = jsStringLiteral(trimmed)
@@ -859,10 +1023,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Focuses an input/textarea matching CSS selector/placeholder/label, sets its value + dispatches
     /// `input`/`change` events, and optionally submits Enter/form.
-    public func typeText(selector: String, text: String, submit: Bool) async -> (ok: Bool, summary: String) {
+    /// Rejects stale `observationID` or stale `[idx]` selectors after navigation without re-observation.
+    public func typeText(selector: String, text: String, submit: Bool, observationID: String? = nil) async -> (ok: Bool, summary: String) {
         let trimmedSelector = selector.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedSelector.isEmpty else {
             return (false, "Selector cannot be empty.")
+        }
+        if let staleError = validateObservationBinding(target: trimmedSelector, observationID: observationID) {
+            return (false, staleError)
         }
 
         let encodedSelector = jsStringLiteral(trimmedSelector)
@@ -1219,7 +1387,26 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         return (true, "Page loaded.\nCurrent URL: \(currentURL)\nTitle: \(title)")
     }
 
+    /// In-memory-only preview snapshot for the 1s Spotlight live preview poll:
+    /// updates `lastSnapshotImage` directly with zero PNG encoding or disk writes on `@MainActor`.
+    public func captureLivePreviewImage() async {
+        guard !isShowingHomeScreen, !isInteractiveWindowPresented else { return }
+        let gen = sessionGeneration
+        let config = WKSnapshotConfiguration()
+        config.rect = webView.bounds
+        config.afterScreenUpdates = false
+        guard let image = try? await webView.takeSnapshot(configuration: config),
+              gen == sessionGeneration,
+              !isShowingHomeScreen else {
+            return
+        }
+        lastSnapshotImage = image
+        snapshotVersion += 1
+        syncPublishedState()
+    }
+
     /// Captures an offscreen PNG snapshot of the virtual `1280x800` browser viewport without opening any window.
+    /// PNG encoding runs off `@MainActor` to avoid UI thread stutter.
     public func captureSnapshotData() async -> Result<Data, Error> {
         let gen = sessionGeneration
         let config = WKSnapshotConfiguration()
@@ -1231,9 +1418,23 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             guard gen == sessionGeneration else {
                 return .failure(CancellationError())
             }
-            guard let tiffData = image.tiffRepresentation,
-                  let bitmap = NSBitmapImageRep(data: tiffData),
-                  let pngData = bitmap.representation(using: .png, properties: [:]) else {
+            let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            let fallbackTiff = cgImage == nil ? image.tiffRepresentation : nil
+
+            let pngData: Data? = await Task.detached(priority: .utility) {
+                if let cgImage {
+                    return NSBitmapImageRep(cgImage: cgImage).representation(using: .png, properties: [:])
+                }
+                if let fallbackTiff, let bitmap = NSBitmapImageRep(data: fallbackTiff) {
+                    return bitmap.representation(using: .png, properties: [:])
+                }
+                return nil
+            }.value
+
+            guard gen == sessionGeneration else {
+                return .failure(CancellationError())
+            }
+            guard let pngData else {
                 return .failure(NSError(
                     domain: "MorphSandboxBrowser",
                     code: -2,
@@ -1249,27 +1450,37 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     /// Captures an offscreen snapshot after browser actions and writes it to `~/.morph/node/browser_snapshot.png`.
+    /// Skipped while showing the Virtual Computer home screen so idle opens never pollute Spotlight previews.
     private func captureAutomaticSnapshot() async {
+        guard !isShowingHomeScreen else {
+            syncPublishedState()
+            return
+        }
         let gen = sessionGeneration
         let dataResult = await captureSnapshotData()
-        guard gen == sessionGeneration else { return }
+        guard gen == sessionGeneration, !isShowingHomeScreen else { return }
         if case .success(let pngData) = dataResult {
             let outputURL = Self.defaultSnapshotURL
-            do {
-                try FileManager.default.createDirectory(
-                    at: outputURL.deletingLastPathComponent(),
-                    withIntermediateDirectories: true
-                )
-                try pngData.write(to: outputURL, options: .atomic)
+            let wrote = await Task.detached(priority: .utility) { () -> Bool in
+                do {
+                    try FileManager.default.createDirectory(
+                        at: outputURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try pngData.write(to: outputURL, options: .atomic)
+                    return true
+                } catch {
+                    return false
+                }
+            }.value
+            if wrote, gen == sessionGeneration {
                 lastSnapshotPath = outputURL.path
-            } catch {
-                // Preserve in-memory lastSnapshotImage even if disk persistence fails.
             }
         }
         syncPublishedState()
     }
 
-    /// Captures an offscreen PNG snapshot and writes it to `toPath` (defaults to `~/.morph/sandbox/browser_snapshot.png`).
+    /// Captures an offscreen PNG snapshot and writes it to `toPath` (defaults to `~/.morph/node/browser_snapshot.png`).
     public func captureSnapshot(toPath: String? = nil) async -> (ok: Bool, path: String?, summary: String) {
         let dataResult = await captureSnapshotData()
         switch dataResult {
@@ -1306,16 +1517,12 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     private func syncPublishedState() {
-        currentURL = webView.url?.absoluteString
+        currentURL = isShowingHomeScreen ? nil : webView.url?.absoluteString
         pageTitle = webView.title
         isBusy = webView.isLoading
-        interactiveBackButton?.isEnabled = webView.canGoBack
-        interactiveForwardButton?.isEnabled = webView.canGoForward
+        canGoBackState = webView.canGoBack
+        canGoForwardState = webView.canGoForward
         interactiveWindow?.title = interactiveWindowTitle()
-        if let urlField = interactiveURLField,
-           interactiveWindow?.firstResponder !== urlField.currentEditor() {
-            urlField.stringValue = webView.url?.absoluteString ?? ""
-        }
     }
 
     // MARK: - Navigation Awaiting
@@ -1378,16 +1585,22 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     // MARK: - WKNavigationDelegate
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        bumpObservationGeneration()
+        if let urlStr = webView.url?.absoluteString, !urlStr.isEmpty, urlStr != "about:blank" {
+            isShowingHomeScreen = false
+        }
         needsUserSignIn = Self.isSignInHost(webView.url)
         syncPublishedState()
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        bumpObservationGeneration()
         let wasAwaitingNavigation = (navigationContinuation != nil)
         resolvePendingNavigation(with: .success(()))
+        let onHome = isShowingHomeScreen
         Task { @MainActor [weak self] in
             await self?.flushPersistentStorage()
-            if !wasAwaitingNavigation {
+            if !wasAwaitingNavigation && !onHome {
                 await self?.refreshSignInStateFromDOM()
                 await self?.captureAutomaticSnapshot()
             }
@@ -1403,6 +1616,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        bumpObservationGeneration()
         resolvePendingNavigation(with: .failure(NSError(
             domain: "MorphSandboxBrowser",
             code: -1,
@@ -1593,5 +1807,172 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             .replacingOccurrences(of: "\n", with: "\\n")
             .replacingOccurrences(of: "\r", with: "\\r")
         return "\"\(escaped)\""
+    }
+}
+
+// MARK: - SwiftUI Virtual Computer Viewer Chrome
+
+@MainActor
+private struct VirtualComputerHeaderView: View {
+    @ObservedObject var browser: MorphSandboxBrowser
+    @ObservedObject var theme: MorphTheme
+
+    let onBack: () -> Void
+    let onForward: () -> Void
+    let onReload: () -> Void
+    let onHome: () -> Void
+    let onNavigate: (String) -> Void
+    let onDone: () -> Void
+    let onCompleteSignIn: () -> Void
+
+    @State private var urlDraft: String = ""
+    @FocusState private var isURLFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    navButton(icon: "chevron.left", help: "Back", disabled: !browser.canGoBackState, action: onBack)
+                    navButton(icon: "chevron.right", help: "Forward", disabled: !browser.canGoForwardState, action: onForward)
+                    navButton(icon: "arrow.clockwise", help: "Reload", disabled: browser.isShowingHomeScreen, action: onReload)
+                    navButton(icon: "house", help: "Virtual Computer Home", disabled: false, action: onHome)
+                }
+
+                TextField("Virtual computer address (e.g. https://example.com)", text: $urlDraft)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundColor(theme.textPrimary)
+                    .focused($isURLFocused)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(theme.surfaceInset)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(isURLFocused ? theme.focusRingBorder : theme.hairlineBorder, lineWidth: 1)
+                    )
+                    .onSubmit {
+                        let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty else { return }
+                        isURLFocused = false
+                        onNavigate(trimmed)
+                    }
+
+                HStack(spacing: 5) {
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text("Virtual Computer · Isolated")
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundColor(theme.badgeText)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(theme.badgeBackground))
+                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 1))
+                .fixedSize()
+
+                Button("Done", action: onDone)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(theme.inactivePillBackground))
+                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 1))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            if !browser.liveStatusText.isEmpty {
+                HStack(spacing: 6) {
+                    if browser.isBusy {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Image(systemName: "bolt.horizontal")
+                            .font(.system(size: 10))
+                            .foregroundColor(theme.textSecondary)
+                    }
+                    Text(browser.liveStatusText)
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
+
+            if browser.needsUserSignIn || browser.isSignInHandoffPending {
+                HStack(spacing: 10) {
+                    Image(systemName: "lock.shield")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.semanticWarning)
+                    Text("Sign in inside Morph's isolated Virtual Computer — your session stays private to Morph.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("Done Signing In", action: onCompleteSignIn)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(theme.activePillText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(theme.activePillBackground))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(theme.cardBackground)
+                .overlay(alignment: .top) {
+                    Rectangle().fill(theme.hairlineSubtle).frame(height: 1)
+                }
+            }
+
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(theme.hairlineBorder)
+                    .frame(height: 1)
+                if browser.isBusy {
+                    GeometryReader { geo in
+                        Rectangle()
+                            .fill(theme.textPrimary.opacity(0.65))
+                            .frame(width: max(24, geo.size.width * CGFloat(min(max(browser.estimatedProgress, 0.08), 1.0))), height: 2)
+                            .animation(.easeOut(duration: 0.18), value: browser.estimatedProgress)
+                    }
+                    .frame(height: 2)
+                }
+            }
+            .frame(height: browser.isBusy ? 2 : 1)
+        }
+        .background(theme.canvasSecondary)
+        .onAppear {
+            urlDraft = browser.displayURLString
+        }
+        .onChange(of: browser.currentURL) { _, _ in
+            if !isURLFocused {
+                urlDraft = browser.displayURLString
+            }
+        }
+        .onChange(of: browser.isShowingHomeScreen) { _, _ in
+            if !isURLFocused {
+                urlDraft = browser.displayURLString
+            }
+        }
+    }
+
+    private func navButton(icon: String, help: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(disabled ? theme.textTertiary : theme.textPrimary)
+                .frame(width: 26, height: 24)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.cardBackgroundSubtle))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.hairlineSubtle, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+        .help(help)
     }
 }
