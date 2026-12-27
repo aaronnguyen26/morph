@@ -5,22 +5,42 @@ import Foundation
 // Morph's agent loop speaks one neutral chat shape (the Ollama wire types).
 // Two local runtimes serve it:
 //
-//   * Magnitude local Claude (`POST /v1/messages`, Anthropic-compatible) —
-//     the default: the local Muse model on :10100 (MUSE_LOCAL_* /
-//     ANTHROPIC_* env, or `~/.config/morph/.env`).
-//   * Ollama (`POST /api/chat`) — opt-in only via `MORPH_ALLOW_OLLAMA` or
-//     `MORPH_OLLAMA_BASE_URL`; when enabled and its server is down, Morph
-//     can start `ollama serve` itself once (prompt-triggered) and retry.
+//   * Muse / Magnitude (`POST /v1/messages`, Anthropic-compatible) —
+//     the primary default local model runtime on `127.0.0.1:10100`.
+//   * Ollama (`POST /api/chat`) — strictly opt-in via `MORPH_ALLOW_OLLAMA=1`
+//     or `MORPH_OLLAMA_BASE_URL`.
+//
+// Morph NEVER auto-starts Muse, Magnitude, or Ollama.
 
 public enum LocalModelBackendKind: String, Sendable, Equatable {
+    case muse
     case ollama
-    case magnitudeClaude
+
+    /// Backward-compatibility alias for Wave 1 callers referencing the previous name.
+    public static let magnitudeClaude: LocalModelBackendKind = .muse
+}
+
+public enum BackendConnectionState: Sendable, Equatable {
+    case unknown
+    case checking
+    case ready(backendName: String, modelDisplayName: String, baseURL: String)
+    case offline(backendName: String, baseURL: String, guidance: String)
+
+    public var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
+
+    public var isOffline: Bool {
+        if case .offline = self { return true }
+        return false
+    }
 }
 
 public protocol LocalModelBackend: Sendable {
     var kind: LocalModelBackendKind { get }
     var displayName: String { get }
-    /// The backend's base URL, for user-facing error messages.
+    /// The backend's base URL, for user-facing status and error messages.
     var baseURLString: String { get }
     func listModels() async throws -> [String]
     func chat(
@@ -31,7 +51,7 @@ public protocol LocalModelBackend: Sendable {
     ) async throws -> OllamaChatResponse
 }
 
-public enum MagnitudeBackendError: Error, LocalizedError, Sendable {
+public enum MuseBackendError: Error, LocalizedError, Sendable, Equatable {
     case invalidBaseURL(String)
     case httpError(Int, String)
     case invalidResponse(String)
@@ -41,17 +61,35 @@ public enum MagnitudeBackendError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidBaseURL(let url): return "Invalid local Claude base URL: \(url)"
-        case .httpError(let code, let message): return message.isEmpty ? "Local Claude returned HTTP \(code)." : "Local Claude returned HTTP \(code): \(message)"
-        case .invalidResponse(let detail): return "Invalid local Claude response: \(detail)"
-        case .decodingError(let detail): return "Failed to decode local Claude response: \(detail)"
-        case .cancelled: return "Local Claude request was cancelled."
-        case .unreachable(let detail): return "Local Claude (Magnitude) is not reachable at \(detail)."
+        case .invalidBaseURL(let url):
+            return "Invalid Muse base URL: \(url)"
+        case .httpError(let code, let message):
+            return message.isEmpty ? "Muse returned HTTP \(code)." : "Muse returned HTTP \(code): \(message)"
+        case .invalidResponse(let detail):
+            return "Invalid Muse response: \(detail)"
+        case .decodingError(let detail):
+            return "Failed to decode Muse response: \(detail)"
+        case .cancelled:
+            return "Muse request was cancelled."
+        case .unreachable(let detail):
+            return MuseBackend.offlineGuidance(endpoint: Self.formatEndpoint(detail))
         }
+    }
+
+    private static func formatEndpoint(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return MuseBackend.defaultEndpointDisplay }
+        if (trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://")),
+           let url = URL(string: trimmed) {
+            return MuseBackend.displayEndpoint(for: url)
+        }
+        return trimmed
     }
 }
 
-// MARK: - Ollama backend
+public typealias MagnitudeBackendError = MuseBackendError
+
+// MARK: - Ollama backend (strictly opt-in)
 
 public struct OllamaBackend: LocalModelBackend {
     public let client: OllamaClient
@@ -77,66 +115,276 @@ public struct OllamaBackend: LocalModelBackend {
     }
 }
 
-// MARK: - Magnitude local Claude (Anthropic-compatible) backend
+// MARK: - Muse resolved configuration
 
-public struct MagnitudeClaudeBackend: LocalModelBackend {
+public struct MuseResolvedConfig: Sendable, Equatable {
+    public let baseURL: URL
+    public let model: String?
+    public let authToken: String
+
+    public init(baseURL: URL, model: String?, authToken: String) {
+        self.baseURL = baseURL
+        self.model = model
+        self.authToken = authToken
+    }
+}
+
+// MARK: - Muse (Magnitude Anthropic-compatible) backend
+
+public struct MuseBackend: LocalModelBackend {
     public typealias Transport = @Sendable (_ request: URLRequest) async throws -> (Data, URLResponse)
+
+    public static let defaultBaseURL = URL(string: "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code")!
+    public static let defaultEndpointDisplay = "127.0.0.1:10100"
+    public static let defaultAuthToken = "magnitude-local"
+    public static let defaultMaxTokens = 8192
+    public static let discoveryTimeoutInterval: TimeInterval = 2.5
+
+    public static var defaultRuntimeSettingsURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".config/muse-team/runtime-settings.json")
+    }
+
+    public static let defaultSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 600
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 4
+        return URLSession(configuration: config)
+    }()
 
     public let baseURL: URL
     public let defaultModel: String?
+    public let authToken: String?
     public let timeoutInterval: TimeInterval
+    private let session: URLSession?
     private let transport: Transport
 
-    public var kind: LocalModelBackendKind { .magnitudeClaude }
-    public var displayName: String { "local Claude (Magnitude)" }
+    public var kind: LocalModelBackendKind { .muse }
+    public var displayName: String { "Muse" }
     public var baseURLString: String { baseURL.absoluteString }
 
-    /// Resolves the proxy base URL from the process environment, then
-    /// `~/.config/morph/.env` / Secrets.plist (so a Finder-launched Morph.app,
-    /// which does not inherit terminal env, still finds Magnitude), then the
-    /// Magnitude default. Same chain for the model id and auth token.
+    /// Resolves Muse configuration in strict read-only priority order:
+    /// 1. Process environment (`MUSE_LOCAL_BASE_URL`/`ANTHROPIC_BASE_URL`, `MUSE_LOCAL_MODEL`/`ANTHROPIC_MODEL`, `ANTHROPIC_AUTH_TOKEN`)
+    /// 2. `MorphSecrets` (`~/.config/morph/.env`, `Secrets.plist`)
+    /// 3. Read-only fallback `~/.config/muse-team/runtime-settings.json`
+    /// 4. Defaults (`http://127.0.0.1:10100/inference/anthropic/proxies/claude-code`, `nil` model, `"magnitude-local"`)
+    public static func resolveConfig(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        secretsLookup: (_ env: String, _ plistKey: String) -> String? = { MorphSecrets.value(env: $0, plistKey: $1) },
+        runtimeSettingsURL: URL = defaultRuntimeSettingsURL
+    ) -> MuseResolvedConfig {
+        let runtimeEnv = readRuntimeSettingsEnv(from: runtimeSettingsURL)
+
+        func nonEmpty(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed
+        }
+
+        func resolveKey(_ keys: [String]) -> String? {
+            for key in keys {
+                if let val = nonEmpty(environment[key]) { return val }
+            }
+            for key in keys {
+                if let val = nonEmpty(secretsLookup(key, key)) { return val }
+            }
+            for key in keys {
+                if let val = nonEmpty(runtimeEnv[key]) { return val }
+            }
+            return nil
+        }
+
+        let rawBaseURL = resolveKey(["MUSE_LOCAL_BASE_URL", "ANTHROPIC_BASE_URL"])
+        let parsedURL = rawBaseURL.flatMap { URL(string: $0) }
+        let baseURL = normalizeBaseURL(parsedURL ?? defaultBaseURL)
+        let model = resolveKey(["MUSE_LOCAL_MODEL", "ANTHROPIC_MODEL"])
+        let authToken = resolveKey(["ANTHROPIC_AUTH_TOKEN"]) ?? defaultAuthToken
+
+        return MuseResolvedConfig(baseURL: baseURL, model: model, authToken: authToken)
+    }
+
     public static var environmentBaseURL: URL {
-        let raw = ProcessInfo.processInfo.environment["MUSE_LOCAL_BASE_URL"]
-            ?? ProcessInfo.processInfo.environment["ANTHROPIC_BASE_URL"]
-            ?? MorphSecrets.value(env: "MUSE_LOCAL_BASE_URL", plistKey: "MUSE_LOCAL_BASE_URL")
-            ?? MorphSecrets.value(env: "ANTHROPIC_BASE_URL", plistKey: "ANTHROPIC_BASE_URL")
-            ?? "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code"
-        return URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) ?? URL(string: "http://127.0.0.1:10100/inference/anthropic/proxies/claude-code")!
+        resolveConfig().baseURL
     }
 
     public static var environmentModel: String? {
-        let raw = ProcessInfo.processInfo.environment["MUSE_LOCAL_MODEL"]
-            ?? ProcessInfo.processInfo.environment["ANTHROPIC_MODEL"]
-            ?? MorphSecrets.value(env: "MUSE_LOCAL_MODEL", plistKey: "MUSE_LOCAL_MODEL")
-            ?? MorphSecrets.value(env: "ANTHROPIC_MODEL", plistKey: "ANTHROPIC_MODEL")
-        return raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? raw : nil
+        resolveConfig().model
     }
 
     public static var environmentAuthToken: String? {
-        let raw = ProcessInfo.processInfo.environment["ANTHROPIC_AUTH_TOKEN"]
-            ?? MorphSecrets.value(env: "ANTHROPIC_AUTH_TOKEN", plistKey: "ANTHROPIC_AUTH_TOKEN")
-        return raw?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? raw : "magnitude-local"
+        resolveConfig().authToken
     }
 
-    public init(baseURL: URL? = nil, defaultModel: String? = nil, timeoutInterval: TimeInterval = 120, transport: Transport? = nil) {
-        self.baseURL = baseURL ?? Self.environmentBaseURL
-        self.defaultModel = defaultModel ?? Self.environmentModel
+    /// Reads the `env` dictionary from `~/.config/muse-team/runtime-settings.json` (read-only).
+    public static func readRuntimeSettingsEnv(from url: URL = defaultRuntimeSettingsURL) -> [String: String] {
+        guard let data = try? Data(contentsOf: url),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return [:]
+        }
+        let source = (json["env"] as? [String: Any]) ?? json
+        var result: [String: String] = [:]
+        for (key, value) in source {
+            if let str = value as? String {
+                let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    result[key] = trimmed
+                }
+            }
+        }
+        return result
+    }
+
+    /// Normalizes a Muse/Anthropic base URL by removing trailing slashes and any
+    /// accidentally appended `/v1`, `/v1/models`, or `/v1/messages` suffixes.
+    public static func normalizeBaseURL(_ url: URL) -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var path = components.path
+        while path.hasSuffix("/") {
+            path.removeLast()
+        }
+        for suffix in ["/v1/messages", "/v1/models", "/v1"] {
+            if path.hasSuffix(suffix) {
+                path = String(path.dropLast(suffix.count))
+                break
+            }
+        }
+        components.path = path
+        return components.url ?? url
+    }
+
+    /// Builds a normalized endpoint URL such as `{baseURL}/v1/models` or `{baseURL}/v1/messages`.
+    public static func endpointURL(baseURL: URL, path: String) -> URL {
+        let normalized = normalizeBaseURL(baseURL)
+        let trimmedPath = path.hasPrefix("/") ? String(path.dropFirst()) : path
+        return normalized.appendingPathComponent(trimmedPath)
+    }
+
+    public static func displayEndpoint(for baseURL: URL) -> String {
+        guard let host = baseURL.host, !host.isEmpty else {
+            return defaultEndpointDisplay
+        }
+        if let port = baseURL.port {
+            return "\(host):\(port)"
+        }
+        return host
+    }
+
+    public static func offlineGuidance(for baseURL: URL = MuseBackend.environmentBaseURL) -> String {
+        offlineGuidance(endpoint: displayEndpoint(for: baseURL))
+    }
+
+    public static func offlineGuidance(endpoint: String) -> String {
+        let cleanEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? defaultEndpointDisplay
+            : endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "Muse is not running at \(cleanEndpoint). Start Magnitude (e.g. muse-fast in Terminal or open Magnitude.app), then retry."
+    }
+
+    /// Formats a verbose raw model identifier (such as a Magnitude/HuggingFace GGUF path)
+    /// into a clean human-readable display name.
+    /// Example:
+    /// `anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`
+    /// -> `"Muse Glimmer 1.5 30B"`
+    public static func formatDisplayName(_ rawModelID: String) -> String {
+        let trimmed = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        var working = trimmed
+        for prefix in ["anthropic-local/", "openai-local/", "hf:"] {
+            if working.lowercased().hasPrefix(prefix) {
+                working = String(working.dropFirst(prefix.count))
+            }
+        }
+        if working.lowercased().hasPrefix("hf:") {
+            working = String(working.dropFirst(3))
+        }
+
+        let hadPathSeparator = working.contains("/")
+        if hadPathSeparator, let lastComponent = working.split(separator: "/").last {
+            working = String(lastComponent)
+        }
+
+        // Preserve concise Ollama-style tags (e.g. "gemma4:12b") when there is no path/file suffix.
+        let lowerWorking = working.lowercased()
+        let hasModelFileExtension = lowerWorking.hasSuffix(".gguf")
+            || lowerWorking.hasSuffix(".bin")
+            || lowerWorking.hasSuffix(".safetensors")
+            || lowerWorking.hasSuffix(".mlx")
+        if !hadPathSeparator && !hasModelFileExtension && working.contains(":") {
+            return working
+        }
+
+        for ext in [".gguf", ".bin", ".safetensors", ".mlx"] {
+            if working.lowercased().hasSuffix(ext) {
+                working = String(working.dropLast(ext.count))
+                break
+            }
+        }
+
+        // Strip trailing quantization / packaging suffixes (e.g. -INT4, -Q4_K, -Q4_K_M, -GGUF, -BF16, -QAT).
+        let quantSuffixPattern = #"(?i)[-_](?:I?Q\d+(?:_[A-Z0-9]+)*|INT[48]|FP(?:4|8|16|32)|BF16|F(?:16|32)|GGUF|QAT)$"#
+        while let range = working.range(of: quantSuffixPattern, options: .regularExpression) {
+            let candidate = String(working[..<range.lowerBound])
+            if candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                break
+            }
+            working = candidate
+        }
+
+        let formatted = working
+            .replacingOccurrences(of: "-", with: " ")
+            .replacingOccurrences(of: "_", with: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+
+        return formatted.isEmpty ? trimmed : formatted
+    }
+
+    public init(
+        baseURL: URL? = nil,
+        defaultModel: String? = MuseBackend.environmentModel,
+        authToken: String? = MuseBackend.environmentAuthToken,
+        timeoutInterval: TimeInterval = 120,
+        session: URLSession? = nil,
+        transport: Transport? = nil
+    ) {
+        self.baseURL = Self.normalizeBaseURL(baseURL ?? Self.environmentBaseURL)
+        let trimmedModel = defaultModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.defaultModel = (trimmedModel?.isEmpty == false) ? trimmedModel : nil
+        let trimmedToken = authToken?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.authToken = (trimmedToken?.isEmpty == false) ? trimmedToken : nil
         self.timeoutInterval = timeoutInterval
-        self.transport = transport ?? { request in try await URLSession.shared.data(for: request) }
+        if let transport {
+            self.session = nil
+            self.transport = transport
+        } else {
+            let liveSession = session ?? Self.defaultSession
+            self.session = liveSession
+            self.transport = { request in
+                try await liveSession.data(for: request)
+            }
+        }
     }
 
     public func listModels() async throws -> [String] {
-        var request = URLRequest(url: baseURL.appendingPathComponent("v1/models"))
+        var request = URLRequest(url: Self.endpointURL(baseURL: baseURL, path: "v1/models"))
         request.httpMethod = "GET"
-        request.timeoutInterval = min(timeoutInterval, 5)
+        request.timeoutInterval = min(timeoutInterval, Self.discoveryTimeoutInterval)
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         applyAuth(&request)
         let data = try await perform(request)
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let entries = json["data"] as? [[String: Any]] else {
-            throw MagnitudeBackendError.invalidResponse("missing data[] in /v1/models")
+            throw MuseBackendError.invalidResponse("missing data[] in /v1/models")
         }
-        return entries.compactMap { ($0["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        return entries
+            .compactMap { ($0["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
     }
 
     public func chat(
@@ -145,41 +393,128 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
         tools: [OllamaTool]?,
         think: Bool?
     ) async throws -> OllamaChatResponse {
-        var resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? (defaultModel ?? "") : model
+        var resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedModel.isEmpty {
-            // No env/configured model: discover the one Magnitude is serving.
-            resolvedModel = (try? await listModels().first) ?? ""
+            resolvedModel = defaultModel ?? ""
+        }
+        if resolvedModel.isEmpty {
+            // Auto-discover the active served model via /v1/models when none was configured.
+            resolvedModel = (try await listModels()).first ?? ""
         }
         guard !resolvedModel.isEmpty else {
-            throw MagnitudeBackendError.invalidResponse("no local Claude model configured")
+            throw MuseBackendError.invalidResponse("no Muse model configured or advertised by /v1/models")
         }
-        var request = URLRequest(url: baseURL.appendingPathComponent("v1/messages"))
+
+        let useStreaming = (session != nil)
+        var request = URLRequest(url: Self.endpointURL(baseURL: baseURL, path: "v1/messages"))
         request.httpMethod = "POST"
         request.timeoutInterval = timeoutInterval
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(useStreaming ? "text/event-stream" : "application/json", forHTTPHeaderField: "Accept")
         request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         applyAuth(&request)
-        request.httpBody = try JSONSerialization.data(withJSONObject: Self.buildRequest(model: resolvedModel, messages: messages, tools: tools))
+        request.httpBody = try JSONSerialization.data(
+            withJSONObject: Self.buildRequest(
+                model: resolvedModel,
+                messages: messages,
+                tools: tools,
+                stream: useStreaming
+            )
+        )
+
+        if let session {
+            return try await performStreamingChat(request, session: session, model: resolvedModel)
+        }
 
         let data = try await perform(request)
         return try Self.parseResponse(data: data, model: resolvedModel)
     }
 
-    // MARK: - Conversion
+    // MARK: - Image media type detection
 
-    /// Converts neutral chat history into Anthropic Messages format.
-    /// Tool calls get stable ids (stored on the call when available, else
-    /// generated sequentially); subsequent `role: "tool"` results dequeue
-    /// those ids in order, which matches how `AgentRunner` appends them.
+    /// Detects the MIME media type for a base64-encoded image string (with optional `data:` URI prefix).
+    /// Sniffs PNG (`iVBOR`), JPEG (`/9j/`), GIF (`R0lGOD`), WebP (`UklGR`), defaulting to `image/jpeg`.
+    public static func imageMediaType(forBase64 raw: String) -> String {
+        let (mediaType, _) = parseBase64Image(raw)
+        return mediaType
+    }
+
+    private static func parseBase64Image(_ raw: String) -> (mediaType: String, data: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("data:"),
+           let commaIndex = trimmed.firstIndex(of: ",") {
+            let header = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 5)..<commaIndex])
+            let payload = String(trimmed[trimmed.index(after: commaIndex)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let semiIndex = header.firstIndex(of: ";") {
+                let declaredType = String(header[..<semiIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !declaredType.isEmpty {
+                    return (declaredType, payload)
+                }
+            }
+            return (sniffMediaType(payload), payload)
+        }
+        return (sniffMediaType(trimmed), trimmed)
+    }
+
+    private static func sniffMediaType(_ base64Data: String) -> String {
+        if base64Data.hasPrefix("iVBOR") {
+            return "image/png"
+        }
+        if base64Data.hasPrefix("/9j/") {
+            return "image/jpeg"
+        }
+        if base64Data.hasPrefix("R0lGOD") {
+            return "image/gif"
+        }
+        if base64Data.hasPrefix("UklGR") {
+            return "image/webp"
+        }
+        return "image/jpeg"
+    }
+
+    private static func imageContentBlocks(from images: [String]?) -> [[String: Any]] {
+        guard let images, !images.isEmpty else { return [] }
+        return images.compactMap { raw in
+            let (mediaType, data) = parseBase64Image(raw)
+            guard !data.isEmpty else { return nil }
+            return [
+                "type": "image",
+                "source": [
+                    "type": "base64",
+                    "media_type": mediaType,
+                    "data": data
+                ]
+            ]
+        }
+    }
+
+    // MARK: - Request & Response Conversion
+
+    /// Converts neutral chat history into Anthropic Messages API format.
+    /// - Encodes `message.images` as Anthropic base64 `image` content blocks in `user` and `tool_result` messages.
+    /// - Merges consecutive `role: "tool"` messages into ONE `role: "user"` message containing all `tool_result` blocks in order.
+    /// - Generates stable sequential tool IDs when missing and pairs `tool_result` blocks in FIFO order.
     public static func buildRequest(
         model: String,
         messages: [OllamaChatMessage],
-        tools: [OllamaTool]?
+        tools: [OllamaTool]?,
+        stream: Bool = false,
+        maxTokens: Int = defaultMaxTokens
     ) -> [String: Any] {
         var systemParts: [String] = []
         var anthropicMessages: [[String: Any]] = []
         var pendingToolUseIDs: [String] = []
+        var pendingToolResultBlocks: [[String: Any]] = []
         var generatedCounter = 0
+
+        func flushPendingToolResults() {
+            guard !pendingToolResultBlocks.isEmpty else { return }
+            anthropicMessages.append([
+                "role": "user",
+                "content": pendingToolResultBlocks
+            ])
+            pendingToolResultBlocks.removeAll(keepingCapacity: true)
+        }
 
         for message in messages {
             switch message.role {
@@ -187,7 +522,9 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
                 if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     systemParts.append(message.content)
                 }
+
             case "assistant":
+                flushPendingToolResults()
                 var blocks: [[String: Any]] = []
                 if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     blocks.append(["type": "text", "text": message.content])
@@ -206,26 +543,61 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
                 if !blocks.isEmpty {
                     anthropicMessages.append(["role": "assistant", "content": blocks])
                 }
+
             case "tool":
                 let id = pendingToolUseIDs.isEmpty ? "morph_call_unknown" : pendingToolUseIDs.removeFirst()
-                anthropicMessages.append([
-                    "role": "user",
-                    "content": [[
-                        "type": "tool_result",
-                        "tool_use_id": id,
-                        "content": message.content
-                    ]]
+                let imgBlocks = imageContentBlocks(from: message.images)
+                let toolResultContent: Any
+                if imgBlocks.isEmpty {
+                    toolResultContent = message.content
+                } else {
+                    var blocks: [[String: Any]] = []
+                    if !message.content.isEmpty {
+                        blocks.append(["type": "text", "text": message.content])
+                    }
+                    blocks.append(contentsOf: imgBlocks)
+                    toolResultContent = blocks
+                }
+                pendingToolResultBlocks.append([
+                    "type": "tool_result",
+                    "tool_use_id": id,
+                    "content": toolResultContent
                 ])
+
             default: // "user" and anything else
-                anthropicMessages.append(["role": "user", "content": message.content])
+                let imgBlocks = imageContentBlocks(from: message.images)
+                if !pendingToolResultBlocks.isEmpty {
+                    // Maintain strict role alternation by appending any trailing user content
+                    // into the same `user` turn as the pending `tool_result` blocks.
+                    var combined = pendingToolResultBlocks
+                    pendingToolResultBlocks.removeAll(keepingCapacity: true)
+                    combined.append(contentsOf: imgBlocks)
+                    if !message.content.isEmpty {
+                        combined.append(["type": "text", "text": message.content])
+                    }
+                    anthropicMessages.append(["role": "user", "content": combined])
+                } else if !imgBlocks.isEmpty {
+                    var blocks: [[String: Any]] = imgBlocks
+                    if !message.content.isEmpty {
+                        blocks.append(["type": "text", "text": message.content])
+                    }
+                    anthropicMessages.append(["role": "user", "content": blocks])
+                } else {
+                    anthropicMessages.append(["role": "user", "content": message.content])
+                }
             }
         }
 
+        flushPendingToolResults()
+
         var body: [String: Any] = [
             "model": model,
-            "max_tokens": 4096,
+            "max_tokens": maxTokens,
             "messages": anthropicMessages
         ]
+        if stream {
+            body["stream"] = true
+        }
         if !systemParts.isEmpty {
             body["system"] = systemParts.joined(separator: "\n\n")
         }
@@ -243,13 +615,13 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
 
     public static func parseResponse(data: Data, model: String) throws -> OllamaChatResponse {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw MagnitudeBackendError.decodingError("response is not JSON")
+            throw MuseBackendError.decodingError("response is not JSON")
         }
         if let error = json["error"] as? [String: Any], let message = error["message"] as? String {
-            throw MagnitudeBackendError.httpError(500, message)
+            throw MuseBackendError.httpError(500, message)
         }
         guard let blocks = json["content"] as? [[String: Any]] else {
-            throw MagnitudeBackendError.invalidResponse("missing content[] in response")
+            throw MuseBackendError.invalidResponse("missing content[] in response")
         }
         var content = ""
         var toolCalls: [OllamaToolCall] = []
@@ -280,11 +652,246 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
         )
     }
 
+    /// Parses a buffered Anthropic Messages SSE payload (`text/event-stream`) into `OllamaChatResponse`.
+    public static func parseSSEResponse(data: Data, model: String) throws -> OllamaChatResponse {
+        let text = String(decoding: data, as: UTF8.self)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map {
+            String($0).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        }
+        return try parseSSEResponse(lines: lines, model: model)
+    }
+
+    /// Parses Anthropic Messages SSE lines (`event:` / `data:`) into `OllamaChatResponse`,
+    /// accumulating `text_delta` and `input_json_delta` tool inputs while skipping `thinking_delta`.
+    public static func parseSSEResponse(lines: [String], model: String) throws -> OllamaChatResponse {
+        var parser = MuseSSEParser(fallbackModel: model)
+        for line in lines {
+            let shouldStop = try parser.consume(line: line)
+            if shouldStop {
+                break
+            }
+        }
+        return try parser.finish()
+    }
+
+    // MARK: - SSE Stream Parser
+
+    struct MuseSSEParser {
+        private enum StreamBlock {
+            case text
+            case thinking
+            case toolUse(id: String?, name: String, initialInput: [String: JSONValue], jsonFragments: String)
+        }
+
+        private var resolvedModel: String
+        private var stopReason: String?
+        private var textBuffer = ""
+        private var blocks: [Int: StreamBlock] = [:]
+        private var toolOrder: [Int] = []
+        private var sawEvent = false
+        private var nextFallbackIndex = 0
+
+        init(fallbackModel: String) {
+            self.resolvedModel = fallbackModel
+        }
+
+        /// Consumes one SSE line. Returns `true` when `message_stop` is reached.
+        mutating func consume(line: String) throws -> Bool {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("data:") else {
+                return false
+            }
+            let payloadString = trimmed.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+            if payloadString.isEmpty || payloadString == "[DONE]" {
+                return false
+            }
+            guard let payloadData = payloadString.data(using: .utf8),
+                  let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+                throw MuseBackendError.decodingError("invalid SSE JSON frame")
+            }
+
+            sawEvent = true
+            let eventType = json["type"] as? String ?? ""
+
+            switch eventType {
+            case "message_start":
+                if let message = json["message"] as? [String: Any] {
+                    if let m = message["model"] as? String, !m.isEmpty {
+                        resolvedModel = m
+                    }
+                    if let sr = message["stop_reason"] as? String, !sr.isEmpty {
+                        stopReason = sr
+                    }
+                }
+
+            case "content_block_start":
+                let index = json["index"] as? Int ?? nextFallbackIndex
+                nextFallbackIndex = max(nextFallbackIndex, index + 1)
+                let contentBlock = json["content_block"] as? [String: Any]
+                switch contentBlock?["type"] as? String {
+                case "text":
+                    blocks[index] = .text
+                    if let initialText = contentBlock?["text"] as? String, !initialText.isEmpty {
+                        textBuffer += initialText
+                    }
+                case "tool_use":
+                    let id = contentBlock?["id"] as? String
+                    let name = contentBlock?["name"] as? String ?? ""
+                    let initialInput = (contentBlock?["input"] as? [String: Any] ?? [:]).mapValues { JSONValue.fromAny($0) }
+                    blocks[index] = .toolUse(id: id, name: name, initialInput: initialInput, jsonFragments: "")
+                    if !toolOrder.contains(index) {
+                        toolOrder.append(index)
+                    }
+                default:
+                    blocks[index] = .thinking
+                }
+
+            case "content_block_delta":
+                let delta = json["delta"] as? [String: Any]
+                switch delta?["type"] as? String {
+                case "text_delta":
+                    if let text = delta?["text"] as? String {
+                        textBuffer += text
+                    }
+                case "input_json_delta":
+                    if let index = json["index"] as? Int,
+                       case .toolUse(let id, let name, let initialInput, var fragments) = blocks[index],
+                       let partial = delta?["partial_json"] as? String {
+                        fragments += partial
+                        blocks[index] = .toolUse(id: id, name: name, initialInput: initialInput, jsonFragments: fragments)
+                    }
+                default:
+                    // Ignore thinking_delta, signature_delta, and unknown delta types.
+                    break
+                }
+
+            case "message_delta":
+                if let delta = json["delta"] as? [String: Any],
+                   let sr = delta["stop_reason"] as? String, !sr.isEmpty {
+                    stopReason = sr
+                }
+
+            case "message_stop":
+                return true
+
+            case "error":
+                let message = ((json["error"] as? [String: Any])?["message"] as? String) ?? "Muse stream error"
+                throw MuseBackendError.httpError(500, message)
+
+            default:
+                break
+            }
+
+            return false
+        }
+
+        func finish() throws -> OllamaChatResponse {
+            guard sawEvent else {
+                throw MuseBackendError.invalidResponse("empty SSE stream")
+            }
+
+            var toolCalls: [OllamaToolCall] = []
+            for index in toolOrder {
+                guard case .toolUse(let id, let name, let initialInput, let fragments) = blocks[index],
+                      !name.isEmpty else {
+                    continue
+                }
+                let trimmed = fragments.trimmingCharacters(in: .whitespacesAndNewlines)
+                let arguments: [String: JSONValue]
+                if trimmed.isEmpty {
+                    arguments = initialInput
+                } else {
+                    guard let data = trimmed.data(using: .utf8),
+                          let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                        throw MuseBackendError.decodingError("invalid tool_use input_json_delta for \(name)")
+                    }
+                    arguments = parsed.mapValues { JSONValue.fromAny($0) }
+                }
+                toolCalls.append(OllamaToolCall(
+                    id: id,
+                    function: OllamaToolCallFunction(name: name, arguments: arguments)
+                ))
+            }
+
+            return OllamaChatResponse(
+                model: resolvedModel,
+                message: OllamaChatMessage(
+                    role: "assistant",
+                    content: textBuffer,
+                    toolCalls: toolCalls.isEmpty ? nil : toolCalls
+                ),
+                done: true,
+                doneReason: stopReason
+            )
+        }
+    }
+
+    // MARK: - Transport Helpers
+
     private func applyAuth(_ request: inout URLRequest) {
-        if let token = Self.environmentAuthToken {
+        if let token = authToken {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             request.setValue(token, forHTTPHeaderField: "x-api-key")
         }
+    }
+
+    private func performStreamingChat(
+        _ request: URLRequest,
+        session: URLSession,
+        model: String
+    ) async throws -> OllamaChatResponse {
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch {
+            throw mapTransportError(error)
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            throw MuseBackendError.invalidResponse("non-HTTP response")
+        }
+
+        guard (200..<300).contains(http.statusCode) else {
+            var errorData = Data()
+            do {
+                for try await byte in bytes {
+                    errorData.append(byte)
+                    if errorData.count >= 8192 { break }
+                }
+            } catch {
+                // Fall back to empty/partial error body on stream read failure.
+            }
+            throw MuseBackendError.httpError(http.statusCode, extractErrorMessage(from: errorData))
+        }
+
+        let contentType = http.value(forHTTPHeaderField: "Content-Type")?.lowercased() ?? ""
+        if contentType.contains("application/json") && !contentType.contains("text/event-stream") {
+            var data = Data()
+            do {
+                for try await byte in bytes {
+                    data.append(byte)
+                }
+            } catch {
+                throw mapTransportError(error)
+            }
+            return try Self.parseResponse(data: data, model: model)
+        }
+
+        var parser = MuseSSEParser(fallbackModel: model)
+        do {
+            for try await line in bytes.lines {
+                if try parser.consume(line: line) {
+                    break
+                }
+            }
+        } catch let museError as MuseBackendError {
+            throw museError
+        } catch {
+            throw mapTransportError(error)
+        }
+
+        return try parser.finish()
     }
 
     private func perform(_ request: URLRequest) async throws -> Data {
@@ -293,44 +900,74 @@ public struct MagnitudeClaudeBackend: LocalModelBackend {
         do {
             (data, response) = try await transport(request)
         } catch {
-            if let urlError = error as? URLError {
-                switch urlError.code {
-                case .cancelled: throw MagnitudeBackendError.cancelled
-                case .timedOut: throw MagnitudeBackendError.httpError(408, "Local Claude request timed out.")
-                case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
-                    throw MagnitudeBackendError.unreachable(baseURL.absoluteString)
-                default: throw MagnitudeBackendError.unreachable("\(baseURL.absoluteString) (\(urlError.localizedDescription))")
-                }
-            }
-            if error is CancellationError { throw MagnitudeBackendError.cancelled }
-            throw MagnitudeBackendError.unreachable(baseURL.absoluteString)
+            throw mapTransportError(error)
         }
         guard let http = response as? HTTPURLResponse else {
-            throw MagnitudeBackendError.invalidResponse("non-HTTP response")
+            throw MuseBackendError.invalidResponse("non-HTTP response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let body = String(decoding: data, as: UTF8.self)
-            throw MagnitudeBackendError.httpError(http.statusCode, body)
+            throw MuseBackendError.httpError(http.statusCode, extractErrorMessage(from: data))
         }
         return data
     }
+
+    private func mapTransportError(_ error: Error) -> MuseBackendError {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled:
+                return .cancelled
+            case .timedOut:
+                return .httpError(408, "Muse request timed out.")
+            case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
+                return .unreachable(Self.displayEndpoint(for: baseURL))
+            default:
+                return .unreachable(Self.displayEndpoint(for: baseURL))
+            }
+        }
+        if error is CancellationError {
+            return .cancelled
+        }
+        return .unreachable(Self.displayEndpoint(for: baseURL))
+    }
+
+    private func extractErrorMessage(from data: Data) -> String {
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let error = json["error"] as? [String: Any],
+           let message = error["message"] as? String,
+           !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return message.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
-// MARK: - Discovery & Ollama auto-start
+public typealias MagnitudeClaudeBackend = MuseBackend
+
+// MARK: - Discovery
 
 public struct DiscoveredBackend: Sendable {
     public let backend: any LocalModelBackend
     public let models: [String]
+
+    public init(backend: any LocalModelBackend, models: [String]) {
+        self.backend = backend
+        self.models = models
+    }
 }
 
 public enum LocalModelDiscovery {
     /// Ollama base URL from `MORPH_OLLAMA_BASE_URL` / `OLLAMA_HOST`, else :11434.
     public static var ollamaBaseURL: URL {
-        if let raw = ProcessInfo.processInfo.environment["MORPH_OLLAMA_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty, let url = URL(string: raw) {
+        if let raw = ProcessInfo.processInfo.environment["MORPH_OLLAMA_BASE_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !raw.isEmpty,
+           let url = URL(string: raw) {
             return url
         }
-        if let host = ProcessInfo.processInfo.environment["OLLAMA_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines), !host.isEmpty {
-            if let url = URL(string: host.hasPrefix("http") ? host : "http://\(host)") { return url }
+        if let host = ProcessInfo.processInfo.environment["OLLAMA_HOST"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !host.isEmpty {
+            if let url = URL(string: host.hasPrefix("http") ? host : "http://\(host)") {
+                return url
+            }
         }
         return OllamaClient.defaultBaseURL
     }
@@ -339,13 +976,18 @@ public enum LocalModelDiscovery {
         OllamaBackend(client: OllamaClient(baseURL: ollamaBaseURL))
     }
 
-    public static func magnitudeBackend() -> MagnitudeClaudeBackend {
-        MagnitudeClaudeBackend()
+    public static func museBackend(timeoutInterval: TimeInterval = 120) -> MuseBackend {
+        MuseBackend(timeoutInterval: timeoutInterval)
+    }
+
+    /// Backward-compatibility alias for Wave 1 callers.
+    public static func magnitudeBackend() -> MuseBackend {
+        museBackend()
     }
 
     /// True only when the user explicitly opts into Ollama:
     /// `MORPH_ALLOW_OLLAMA=1` or an explicit `MORPH_OLLAMA_BASE_URL`.
-    /// By default Morph talks only to the local Claude (Magnitude) model.
+    /// By default Morph talks only to Muse.
     public static var ollamaExplicitlyEnabled: Bool {
         if let flag = ProcessInfo.processInfo.environment["MORPH_ALLOW_OLLAMA"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
             return flag == "1" || flag == "true" || flag == "yes"
@@ -357,70 +999,31 @@ public enum LocalModelDiscovery {
         return false
     }
 
-    /// Probes the local Claude (Magnitude) first — Morph's default model
-    /// source. Ollama is only probed when explicitly enabled via
-    /// `MORPH_ALLOW_OLLAMA` / `MORPH_OLLAMA_BASE_URL`.
-    public static func discover() async -> DiscoveredBackend? {
-        if let models = try? await magnitudeBackend().listModels(), !models.isEmpty {
-            return DiscoveredBackend(backend: magnitudeBackend(), models: models)
+    /// Probes Muse first — Morph's default local model runtime.
+    /// Ollama is only probed when explicitly enabled via `MORPH_ALLOW_OLLAMA` / `MORPH_OLLAMA_BASE_URL`.
+    /// Morph NEVER auto-starts Muse, Magnitude, or Ollama.
+    public static func discover(
+        museBackend: MuseBackend? = nil,
+        ollamaBackend: OllamaBackend? = nil,
+        allowOllama: Bool? = nil
+    ) async -> DiscoveredBackend? {
+        let muse = museBackend ?? self.museBackend()
+        if let models = try? await muse.listModels(), !models.isEmpty {
+            return DiscoveredBackend(backend: muse, models: models)
         }
-        if ollamaExplicitlyEnabled,
-           let models = try? await ollamaBackend().listModels(), !models.isEmpty {
-            return DiscoveredBackend(backend: ollamaBackend(), models: models)
+        let ollamaEnabled = allowOllama ?? ollamaExplicitlyEnabled
+        if ollamaEnabled {
+            let ollama = ollamaBackend ?? self.ollamaBackend()
+            if let models = try? await ollama.listModels(), !models.isEmpty {
+                return DiscoveredBackend(backend: ollama, models: models)
+            }
         }
         return nil
     }
 
-    /// Starts `ollama serve` once (detached, logging to `~/.morph/ollama.log`)
-    /// and waits briefly for it to answer. Only invoked from the prompt path
-    /// when Ollama was expected but unreachable — never on app launch.
+    /// No-op stub kept so Wave 1 compiles cleanly with existing `AgentRunner.swift` until Wave 2 removes the caller.
+    /// Morph NEVER spawns `muse`, `magnitude`, or `ollama`.
     public static func startOllamaServerIfNeeded() async -> Bool {
-        if let models = try? await ollamaBackend().listModels(), !models.isEmpty { return true }
-        guard let binary = findOllamaBinary() else { return false }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let logURL = home.appendingPathComponent(".morph/ollama.log")
-        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["serve"]
-        process.standardOutput = FileHandle(forWritingAtPath: logURL.path)
-        process.standardError = process.standardOutput
-        process.currentDirectoryURL = home
-        do {
-            try process.run()
-        } catch {
-            return false
-        }
-        // Poll for up to ~8s.
-        for _ in 0..<16 {
-            try? await Task.sleep(nanoseconds: 500_000_000)
-            if let models = try? await ollamaBackend().listModels(), !models.isEmpty { return true }
-        }
-        return false
-    }
-
-    public static func findOllamaBinary(
-        candidates: [String] = ["/usr/local/bin/ollama", "/opt/homebrew/bin/ollama"]
-    ) -> String? {
-        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
-            return candidate
-        }
-        // Fall back to PATH lookup.
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/which")
-        process.arguments = ["ollama"]
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else { return nil }
-            let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return output.isEmpty ? nil : output
-        } catch {
-            return nil
-        }
+        false
     }
 }
