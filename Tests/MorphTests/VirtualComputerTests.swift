@@ -46,12 +46,19 @@ final class VirtualComputerTests: XCTestCase {
     func testUserBrowserToolsAreGatedBehindUserDesktopOptIn() async {
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
-        for gated in ["ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab", "read_browser_page", "mouse_click", "type_text", "open_url"] {
+        for gated in [
+            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
+            "read_browser_page", "read_screen_vision", "get_screen_context", "compose_email",
+            "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url"
+        ] {
             XCTAssertFalse(defaultNames.contains(gated), "\(gated) must be gated by default")
             XCTAssertTrue(AgentToolRegistry.userDesktopToolNames.contains(gated))
         }
-        for sandboxTool in ["browser_open", "browser_read", "browser_click", "browser_type", "browser_snapshot"] {
-            XCTAssertTrue(defaultNames.contains(sandboxTool), "\(sandboxTool) must be available by default")
+        for nocaTool in ["noca_open", "noca_observe", "noca_click", "noca_type", "noca_snapshot", "noca_terminal", "noca_file_read", "noca_clipboard_read"] {
+            XCTAssertTrue(defaultNames.contains(nocaTool), "\(nocaTool) must be available by default")
+        }
+        for legacyDuplicate in ["browser_open", "browser_read", "browser_click", "browser_type", "browser_snapshot", "run_shell"] {
+            XCTAssertFalse(defaultNames.contains(legacyDuplicate), "\(legacyDuplicate) must be excluded from default NOCA toolset")
         }
         let desktopNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
         XCTAssertTrue(desktopNames.contains("ext_click"))

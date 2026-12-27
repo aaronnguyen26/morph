@@ -1020,10 +1020,4 @@ public enum LocalModelDiscovery {
         }
         return nil
     }
-
-    /// No-op stub kept so Wave 1 compiles cleanly with existing `AgentRunner.swift` until Wave 2 removes the caller.
-    /// Morph NEVER spawns `muse`, `magnitude`, or `ollama`.
-    public static func startOllamaServerIfNeeded() async -> Bool {
-        false
-    }
 }

@@ -694,9 +694,24 @@ final class LocalModelBackendTests: XCTestCase {
         XCTAssertFalse(LocalModelDiscovery.ollamaExplicitlyEnabled)
     }
 
-    func testStartOllamaServerIfNeededIsNoOpAndNeverSpawnsProcesses() async {
-        let started = await LocalModelDiscovery.startOllamaServerIfNeeded()
-        XCTAssertFalse(started)
+    func testDiscoveryNeverAutoStartsAnyServerWhenOffline() async {
+        let offlineMuse = MuseBackend(
+            baseURL: MuseBackend.defaultBaseURL,
+            defaultModel: nil,
+            transport: { _ in throw URLError(.cannotConnectToHost) }
+        )
+        let offlineOllama = OllamaBackend(
+            client: OllamaClient(
+                baseURL: OllamaClient.defaultBaseURL,
+                transport: { _ in throw URLError(.cannotConnectToHost) }
+            )
+        )
+        let discovered = await LocalModelDiscovery.discover(
+            museBackend: offlineMuse,
+            ollamaBackend: offlineOllama,
+            allowOllama: true
+        )
+        XCTAssertNil(discovered)
     }
 
     func testDiscoveryPrefersMuseAndKeepsOllamaStrictlyOptIn() async {

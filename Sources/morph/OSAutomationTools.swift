@@ -990,19 +990,37 @@ public enum OSAutomationTools {
         MorphMiniComputer.provisionNode().workspaceURL
     }
 
-    /// Executes a shell command via `/bin/zsh -lc` with a bounded timeout and returns exit code + stdout/stderr.
-    public static func runShell(_ command: String, timeout: TimeInterval = 15) -> AgentToolResult {
+    /// Executes a shell command with a bounded timeout and returns exit code + stdout/stderr.
+    /// In Virtual Computer mode (`allowUserDesktop == false`, default), enforces `VirtualTerminalPolicy`
+    /// command validation and host-secret environment sanitization as defense-in-depth.
+    public static func runShell(
+        _ command: String,
+        timeout: TimeInterval = 15,
+        allowUserDesktop: Bool = false
+    ) -> AgentToolResult {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return AgentToolResult(success: false, output: "Shell command cannot be empty.")
         }
 
+        if !allowUserDesktop {
+            let validation = VirtualTerminalPolicy.validateCommand(trimmed)
+            if !validation.allowed {
+                return AgentToolResult(
+                    success: false,
+                    output: "Command blocked in Morph Virtual Computer: \(validation.reason ?? "host desktop or GUI automation command is not allowed")."
+                )
+            }
+        }
+
         let nodePaths = MorphMiniComputer.provisionNode()
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = ["-lc", command]
+        proc.arguments = allowUserDesktop ? ["-lc", command] : ["-c", command]
         proc.currentDirectoryURL = nodePaths.workspaceURL
-        proc.environment = MorphMiniComputer.shellEnvironment(for: nodePaths)
+        proc.environment = allowUserDesktop
+            ? MorphMiniComputer.shellEnvironment(for: nodePaths)
+            : VirtualTerminalPolicy.sanitizedEnvironment(for: nodePaths)
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -2015,7 +2033,7 @@ public enum OSAutomationTools {
 
     /// Captures a silent screenshot of the main display via ScreenCaptureKit, extracts visible window
     /// metadata and on-device Vision OCR text in < 1s by default, and optionally summarizes with local
-    /// Ollama vision when `includeVision` is true (downscaled to 768px with a tight timeout cap).
+    /// Muse vision when `includeVision` is true (downscaled to 768px with a tight timeout cap).
     public static func readScreenVision(
         question: String = "Describe what is currently visible on the screen, including any text, profile details, and interactive UI elements.",
         includeVision: Bool = false,
@@ -2071,9 +2089,17 @@ public enum OSAutomationTools {
 
                 do {
                     visionSummary = try await runWithTimeout(seconds: clampedTimeout) {
-                        let client = OllamaClient(timeoutInterval: clampedTimeout)
-                        let visionModel = await resolveVisionModel(client: client)
-                        let response = try await client.chat(model: visionModel, messages: [message])
+                        let muse = MuseBackend(timeoutInterval: clampedTimeout)
+                        guard let discovered = await LocalModelDiscovery.discover(museBackend: muse) else {
+                            throw MuseBackendError.unreachable(MuseBackend.displayEndpoint(for: muse.baseURL))
+                        }
+                        let visionModel = resolveVisionModel(from: discovered.models)
+                        let response = try await discovered.backend.chat(
+                            model: visionModel,
+                            messages: [message],
+                            tools: nil,
+                            think: false
+                        )
                         let content = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
                         if content.isEmpty {
                             throw NSError(
@@ -2320,21 +2346,27 @@ public enum OSAutomationTools {
         }
     }
 
-    private static func resolveVisionModel(client: OllamaClient) async -> String {
-        let preferredVisionModels = ["gemma4:12b", "gemma4", "qwen3.8:27b", "qwen3.8"]
-        guard let tags = try? await client.listModels(), !tags.isEmpty else {
-            return "gemma4:12b"
+    private static func resolveVisionModel(from models: [String]) -> String {
+        guard !models.isEmpty else {
+            return MuseBackend.environmentModel ?? ""
         }
-        let names = tags.map(\.name)
+        if let envModel = MuseBackend.environmentModel,
+           let match = models.first(where: { $0.caseInsensitiveCompare(envModel) == .orderedSame }) {
+            return match
+        }
+        let preferredVisionModels = ["muse", "anthropic-local", "gemma4:12b", "gemma4", "qwen3.8:27b", "qwen3.8"]
         for candidate in preferredVisionModels {
-            if let exact = names.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
+            if let exact = models.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
                 return exact
             }
-            if let prefix = names.first(where: { $0.lowercased().hasPrefix(candidate) }) {
+            if let prefix = models.first(where: { $0.lowercased().hasPrefix(candidate) }) {
                 return prefix
             }
+            if let contains = models.first(where: { $0.lowercased().contains(candidate) }) {
+                return contains
+            }
         }
-        return "gemma4:12b"
+        return models[0]
     }
 
     private static func fallbackInspectWithoutAccessibility(appName: String?) async -> AgentToolResult {

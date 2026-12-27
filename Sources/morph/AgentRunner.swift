@@ -70,13 +70,31 @@ public struct AgentApprovalRequest: Identifiable, Sendable, Equatable {
 // MARK: - Model Router
 
 public enum ModelRouter: Sendable {
-    /// Selects the fastest capable local model consistently to avoid GPU memory thrashing
-    /// between large 27B models and the 12B multimodal model used by vision tools.
-    public static func selectModel(for goal: String, availableModels: [String]) -> String {
+    /// Selects the preferred local model, prioritizing configured Muse models first.
+    public static func selectModel(
+        for goal: String,
+        availableModels: [String],
+        preferredMuseModel: String? = MuseBackend.environmentModel
+    ) -> String {
         guard !availableModels.isEmpty else { return "" }
         _ = goal
 
-        let preferredOrder = ["gemma4:12b", "gemma4", "gemma", "qwen3.8:27b", "qwen"]
+        if let preferredMuseModel {
+            let trimmed = preferredMuseModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if let exact = availableModels.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                    return exact
+                }
+                if let prefix = availableModels.first(where: { $0.lowercased().hasPrefix(trimmed.lowercased()) }) {
+                    return prefix
+                }
+                if let match = availableModels.first(where: { $0.lowercased().contains(trimmed.lowercased()) }) {
+                    return match
+                }
+            }
+        }
+
+        let preferredOrder = ["muse", "anthropic-local", "gemma4:12b", "gemma4", "gemma", "qwen3.8:27b", "qwen"]
 
         for candidate in preferredOrder {
             if let exact = availableModels.first(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame }) {
@@ -102,16 +120,35 @@ public final class AgentRunner: ObservableObject {
     public typealias IrreversibleChecker = @Sendable (_ toolName: String, _ arguments: [String: JSONValue]) -> String?
     public typealias ToolDefinitionsProvider = @Sendable () -> [OllamaTool]
 
-    public static let preferredModels = ["qwen3.8:27b", "gemma4:12b"]
+    public static let preferredModels = ["muse", "qwen3.8:27b", "gemma4:12b"]
     public static let maxDelegationDepth = 2
+    public static let identicalCallNudgeThreshold = 2
+    public static let identicalCallStopThreshold = 3
     private static let maxToolOutputChars = 4000
-    private static let maxConversationMessages = 28
-    private static let identicalCallNudgeThreshold = 4
-    private static let identicalCallStopThreshold = 5
-    private static let verificationReminderPrompt = "Verify the effect of your last action with one read-only check before concluding."
+    public static let maxConversationMessages = 28
+    private static let maxVerificationReminders = 2
+    private static let verificationReminderPrompt = "Verify the effect of your last action with one read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding."
 
     @Published public var availableModels: [String] = []
-    @Published public var selectedModel: String = ""
+    @Published public var selectedModel: String = "" {
+        didSet {
+            let formatted = MuseBackend.formatDisplayName(selectedModel)
+            if selectedModelDisplayName != formatted {
+                selectedModelDisplayName = formatted
+            }
+        }
+    }
+    @Published public var backendState: BackendConnectionState = .unknown {
+        didSet {
+            let ready = backendState.isReady
+            if isOllamaReachable != ready {
+                isOllamaReachable = ready
+            }
+        }
+    }
+    @Published public var activeBackendName: String = "Muse"
+    @Published public var selectedModelDisplayName: String = ""
+    /// Synced with `backendState.isReady` for backward compatibility with Wave 3 UI consumers.
     @Published public var isOllamaReachable: Bool = false
     @Published public var isRunning: Bool = false
     @Published public var steps: [AgentStepReceipt] = []
@@ -119,12 +156,15 @@ public final class AgentRunner: ObservableObject {
     @Published public var finalAnswer: String?
     @Published public var errorMessage: String?
 
+    /// Count of GUI interaction yield attempts during the current/last run (for isolation verification).
+    public private(set) var guiInteractionYieldAttempts: Int = 0
+
     /// Explicitly injected Ollama client (tests / custom endpoints). `nil`
     /// means use backend discovery instead.
     private let injectedClient: OllamaClient?
-    /// Injected backend for tests; `nil` means discover Ollama → local Claude.
+    /// Injected backend for tests; `nil` means discover Muse (and opt-in Ollama).
     private let injectedBackend: (any LocalModelBackend)?
-    /// The backend that last answered discovery. `nil` until a prompt runs.
+    /// The backend that last answered discovery. `nil` until discovered or adopted.
     private var activeBackend: (any LocalModelBackend)?
     private let maxSteps: Int?
     private let brainStore: SecondBrainStore
@@ -157,11 +197,11 @@ public final class AgentRunner: ObservableObject {
         self.brainStore = brainStore
         self.allowUserDesktop = allowUserDesktop
         self.toolDefinitionsProvider = toolDefinitionsProvider ?? {
-            // Read the NOCA flag at call time so toggling it in Settings
+            // Read the NOCA flag safely at call time so toggling it in Settings
             // takes effect on the next run without restarting Morph.
             AgentToolRegistry.ollamaTools(
                 includeUserDesktop: allowUserDesktop,
-                includeNOCA: NOCAStore.shared.isEnabled
+                includeNOCA: NOCAStore.shared.snapshotConfig().enabled
             )
         }
         self.irreversibleChecker = irreversibleChecker
@@ -178,73 +218,129 @@ public final class AgentRunner: ObservableObject {
     // MARK: - Model Discovery
 
     public func refreshModels() async {
-        // Prefer the backend that already answered; fall back to discovery
-        // (Ollama → local Claude) and, if Ollama is down, auto-start it once.
-        if let activeBackend, let names = try? await activeBackend.listModels(), !names.isEmpty {
-            isOllamaReachable = true
-            lastDiscoveryError = nil
-            availableModels = names
-            selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
+        if !backendState.isReady {
+            backendState = .checking
+        }
+
+        // An explicitly injected backend (tests / custom Muse transport) takes
+        // exclusive precedence and never probes the host machine on failure.
+        if let injectedBackend {
+            if let names = try? await injectedBackend.listModels(), !names.isEmpty {
+                applyBackendReady(injectedBackend, models: names)
+                return
+            }
+            applyBackendOffline(
+                backendName: injectedBackend.displayName,
+                baseURLString: injectedBackend.baseURLString,
+                kind: injectedBackend.kind
+            )
             return
         }
 
-        if let injectedBackend, let names = try? await injectedBackend.listModels(), !names.isEmpty {
-            activeBackend = injectedBackend
-            isOllamaReachable = true
-            lastDiscoveryError = nil
-            availableModels = names
-            selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
-            return
-        }
-
-        // An explicitly injected Ollama client (tests, custom endpoints)
-        // takes precedence over probing the machine's default servers.
+        // An explicitly injected Ollama client (tests / custom endpoints)
+        // takes exclusive precedence over probing the machine's default servers.
         if let injectedClient {
             let ollama = OllamaBackend(client: injectedClient)
             if let names = try? await ollama.listModels(), !names.isEmpty {
-                activeBackend = ollama
-                isOllamaReachable = true
-                lastDiscoveryError = nil
-                availableModels = names
-                selectedModel = Self.choosePreferredModel(current: selectedModel, available: names)
+                applyBackendReady(ollama, models: names)
                 return
             }
+            applyBackendOffline(
+                backendName: ollama.displayName,
+                baseURLString: ollama.baseURLString,
+                kind: .ollama
+            )
+            return
+        }
+
+        if let activeBackend, let names = try? await activeBackend.listModels(), !names.isEmpty {
+            applyBackendReady(activeBackend, models: names)
+            return
         }
 
         if let discovered = await LocalModelDiscovery.discover() {
-            activeBackend = discovered.backend
-            isOllamaReachable = true
-            lastDiscoveryError = nil
-            availableModels = discovered.models
-            selectedModel = Self.choosePreferredModel(current: selectedModel, available: discovered.models)
+            applyBackendReady(discovered.backend, models: discovered.models)
             return
         }
 
-        // Ollama is opt-in only (MORPH_ALLOW_OLLAMA / MORPH_OLLAMA_BASE_URL).
-        // When explicitly enabled and its server is down, start it once and
-        // retry before giving up. By default Morph never touches Ollama.
-        if !MorphEnvironment.isTestingEnvironment,
-           LocalModelDiscovery.ollamaExplicitlyEnabled,
-           await LocalModelDiscovery.startOllamaServerIfNeeded(),
-           let discovered = await LocalModelDiscovery.discover() {
-            activeBackend = discovered.backend
-            isOllamaReachable = true
-            lastDiscoveryError = nil
-            availableModels = discovered.models
-            selectedModel = Self.choosePreferredModel(current: selectedModel, available: discovered.models)
-            return
+        // Morph NEVER auto-starts Muse, Magnitude, or Ollama.
+        let museBaseURL = MuseBackend.environmentBaseURL
+        let guidance: String
+        if LocalModelDiscovery.ollamaExplicitlyEnabled {
+            guidance = "\(MuseBackend.offlineGuidance(for: museBaseURL)) (Opt-in Ollama at \(LocalModelDiscovery.ollamaBaseURL.absoluteString) was also unreachable.)"
+        } else {
+            guidance = MuseBackend.offlineGuidance(for: museBaseURL)
         }
-
-        isOllamaReachable = false
-        lastDiscoveryError = LocalModelDiscovery.ollamaExplicitlyEnabled
-            ? "No local model server is reachable. The local Claude (Magnitude) proxy was not found at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString) and Ollama was not found at \(LocalModelDiscovery.ollamaBaseURL.absoluteString). Start Magnitude or Ollama (`ollama serve`), then try again."
-            : "The local Claude (Magnitude) model is not reachable at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString). Start Magnitude, then try again."
+        activeBackend = nil
         availableModels = []
+        selectedModel = ""
+        activeBackendName = "Muse"
+        lastDiscoveryError = guidance
+        backendState = .offline(
+            backendName: "Muse",
+            baseURL: museBaseURL.absoluteString,
+            guidance: guidance
+        )
     }
 
-    public static func choosePreferredModel(current: String, available: [String]) -> String {
+    private func applyBackendReady(_ backend: any LocalModelBackend, models: [String]) {
+        activeBackend = backend
+        activeBackendName = backend.displayName
+        lastDiscoveryError = nil
+        availableModels = models
+        selectedModel = Self.choosePreferredModel(current: selectedModel, available: models)
+        backendState = .ready(
+            backendName: backend.displayName,
+            modelDisplayName: selectedModelDisplayName,
+            baseURL: backend.baseURLString
+        )
+    }
+
+    private func applyBackendOffline(
+        backendName: String,
+        baseURLString: String,
+        kind: LocalModelBackendKind
+    ) {
+        let baseURL = URL(string: baseURLString) ?? MuseBackend.environmentBaseURL
+        let guidance: String
+        if kind == .muse {
+            guidance = MuseBackend.offlineGuidance(for: baseURL)
+        } else {
+            guidance = "Ollama is not reachable at \(baseURLString). Start Ollama (`ollama serve`), then retry."
+        }
+        activeBackend = nil
+        availableModels = []
+        selectedModel = ""
+        activeBackendName = backendName
+        lastDiscoveryError = guidance
+        backendState = .offline(
+            backendName: backendName,
+            baseURL: baseURLString,
+            guidance: guidance
+        )
+    }
+
+    public static func choosePreferredModel(
+        current: String,
+        available: [String],
+        preferredMuseModel: String? = MuseBackend.environmentModel
+    ) -> String {
         if !current.isEmpty, available.contains(current) {
             return current
+        }
+        if let preferredMuseModel {
+            let trimmed = preferredMuseModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                if let exact = available.first(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                    return exact
+                }
+                if let prefixMatch = available.first(where: { $0.lowercased().hasPrefix(trimmed.lowercased()) }) {
+                    return prefixMatch
+                }
+                if let containsMatch = available.first(where: { $0.lowercased().contains(trimmed.lowercased()) }) {
+                    return containsMatch
+                }
+            }
         }
         for preferred in preferredModels {
             if let exact = available.first(where: { $0.caseInsensitiveCompare(preferred) == .orderedSame }) {
@@ -252,6 +348,9 @@ public final class AgentRunner: ObservableObject {
             }
             if let prefixMatch = available.first(where: { $0.lowercased().hasPrefix(preferred.lowercased()) }) {
                 return prefixMatch
+            }
+            if let containsMatch = available.first(where: { $0.lowercased().contains(preferred.lowercased()) }) {
+                return containsMatch
             }
         }
         return available.first ?? ""
@@ -272,6 +371,7 @@ public final class AgentRunner: ObservableObject {
         finalAnswer = nil
         errorMessage = nil
         pendingApproval = nil
+        guiInteractionYieldAttempts = 0
         isRunning = true
 
         let taskID = UUID()
@@ -291,6 +391,8 @@ public final class AgentRunner: ObservableObject {
         finalAnswer = nil
         errorMessage = nil
         pendingApproval = nil
+        guiInteractionYieldAttempts = 0
+        MorphSandboxBrowser.shared.clearPreview()
     }
 
     public func approvePending() {
@@ -319,6 +421,8 @@ public final class AgentRunner: ObservableObject {
         } else {
             pendingApproval = nil
         }
+
+        MorphSandboxBrowser.shared.liveStatusText = ""
 
         if isRunning {
             isRunning = false
@@ -350,6 +454,7 @@ public final class AgentRunner: ObservableObject {
 
         defer {
             if isCurrentRootRun() {
+                MorphSandboxBrowser.shared.liveStatusText = ""
                 if !MorphEnvironment.isTestingEnvironment && didYieldPanelForGUI {
                     didYieldPanelForGUI = false
                     if let controller = MorphController.shared, controller.isAgentPopupOpen {
@@ -377,6 +482,13 @@ public final class AgentRunner: ObservableObject {
             let routed = ModelRouter.selectModel(for: goal, availableModels: availableModels)
             if !routed.isEmpty {
                 selectedModel = routed
+                if let backend = activeBackend {
+                    backendState = .ready(
+                        backendName: backend.displayName,
+                        modelDisplayName: selectedModelDisplayName,
+                        baseURL: backend.baseURLString
+                    )
+                }
             }
         }
 
@@ -384,10 +496,10 @@ public final class AgentRunner: ObservableObject {
             let msg: String
             if let discoveryError = lastDiscoveryError, !discoveryError.isEmpty {
                 msg = discoveryError
-            } else if isOllamaReachable {
-                msg = "The local Claude model returned no models. Restart Magnitude, then try again."
+            } else if backendState.isReady {
+                msg = "Muse returned no available models. Verify Magnitude has a model loaded, then retry."
             } else {
-                msg = "The local Claude (Magnitude) model is not reachable at \(MagnitudeClaudeBackend.environmentBaseURL.absoluteString). Start Magnitude, then try again."
+                msg = MuseBackend.offlineGuidance(for: MuseBackend.environmentBaseURL)
             }
             if isCurrentRootRun() { errorMessage = msg }
             return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)
@@ -397,15 +509,18 @@ public final class AgentRunner: ObservableObject {
         // trip (tests preset `selectedModel` and skip `refreshModels`).
         if activeBackend == nil, let injectedBackend {
             activeBackend = injectedBackend
+            activeBackendName = injectedBackend.displayName
         } else if activeBackend == nil, let injectedClient {
-            activeBackend = OllamaBackend(client: injectedClient)
+            let ollama = OllamaBackend(client: injectedClient)
+            activeBackend = ollama
+            activeBackendName = ollama.displayName
         }
-        guard let backend = activeBackend else {
-            if isCurrentRootRun() { errorMessage = lastDiscoveryError ?? "No local model backend was discovered." }
-            return LoopOutcome(finalAnswer: nil, errorMessage: lastDiscoveryError ?? "No local model backend was discovered.", stepCount: 0, verified: false, hitStepLimit: false)
+        guard activeBackend != nil else {
+            let msg = lastDiscoveryError ?? MuseBackend.offlineGuidance(for: MuseBackend.environmentBaseURL)
+            if isCurrentRootRun() { errorMessage = msg }
+            return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)
         }
 
-        let model = selectedModel
         let rawTools = toolDefinitionsProvider()
         let scopedTools = allowUserDesktop
             ? rawTools
@@ -423,8 +538,8 @@ public final class AgentRunner: ObservableObject {
 
         var stepCounter = 0
         var toolsUsed: [String] = []
-        var needsVerification = false
-        var didInjectVerificationReminder = false
+        var evidenceLedger = NOCAEvidenceLedger()
+        var verificationRemindersInjected = 0
         var unverifiedMutationIndices: [Int] = []
         var lastToolCallName: String?
         var lastToolCallArgs: [String: JSONValue]?
@@ -439,36 +554,68 @@ public final class AgentRunner: ObservableObject {
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
             }
 
+            // Read activeBackend and selectedModel inside the loop so mid-run
+            // recovery picks up the freshly discovered backend and model.
+            guard let currentBackend = activeBackend else {
+                let msg = lastDiscoveryError ?? MuseBackend.offlineGuidance(for: MuseBackend.environmentBaseURL)
+                if isCurrentRootRun() { errorMessage = msg }
+                return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: stepCounter, verified: false, hitStepLimit: false)
+            }
+            let currentModel = selectedModel
+            guard !currentModel.isEmpty else {
+                let msg = lastDiscoveryError ?? MuseBackend.offlineGuidance(for: MuseBackend.environmentBaseURL)
+                if isCurrentRootRun() { errorMessage = msg }
+                return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: stepCounter, verified: false, hitStepLimit: false)
+            }
+
             Self.trimConversationIfNeeded(&messages)
 
             let response: OllamaChatResponse
             do {
-                response = try await backend.chat(
-                    model: model,
+                response = try await currentBackend.chat(
+                    model: currentModel,
                     messages: messages,
                     tools: tools.isEmpty ? nil : tools,
                     think: false
                 )
-                isOllamaReachable = true
+                activeBackendName = currentBackend.displayName
+                backendState = .ready(
+                    backendName: currentBackend.displayName,
+                    modelDisplayName: MuseBackend.formatDisplayName(currentModel),
+                    baseURL: currentBackend.baseURLString
+                )
             } catch OllamaClientError.cancelled {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
-            } catch MagnitudeBackendError.cancelled {
+            } catch MuseBackendError.cancelled {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
             } catch is CancellationError {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
             } catch {
-                if (error is OllamaClientError || error is MagnitudeBackendError), !didBackendRecoveryAttempt {
+                if (error is OllamaClientError || error is MuseBackendError), !didBackendRecoveryAttempt {
                     // A dead backend mid-run: rediscover and retry this turn
-                    // exactly once, then fail loudly instead of looping.
+                    // exactly once using the refreshed backend/model.
                     didBackendRecoveryAttempt = true
+                    activeBackend = nil
                     await refreshModels()
                     if activeBackend != nil, !availableModels.isEmpty {
+                        if selectedModel.isEmpty || !availableModels.contains(selectedModel) {
+                            let routed = ModelRouter.selectModel(for: goal, availableModels: availableModels)
+                            selectedModel = routed.isEmpty
+                                ? Self.choosePreferredModel(current: "", available: availableModels)
+                                : routed
+                        }
                         continue
                     }
-                    isOllamaReachable = false
+                }
+                if case MuseBackendError.unreachable = error, !backendState.isOffline {
+                    applyBackendOffline(
+                        backendName: currentBackend.displayName,
+                        baseURLString: currentBackend.baseURLString,
+                        kind: currentBackend.kind
+                    )
                 }
                 let msg = error.localizedDescription
                 if isCurrentRootRun() {
@@ -489,34 +636,39 @@ public final class AgentRunner: ObservableObject {
             messages.append(response.message)
 
             guard let toolCalls = response.message.toolCalls, !toolCalls.isEmpty else {
-                if needsVerification && !didInjectVerificationReminder {
-                    didInjectVerificationReminder = true
+                let text = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                let proposedAnswer = text.isEmpty ? "Completed." : text
+                let assessment = NOCAAssessor.assessCompletion(
+                    proposedAnswer: proposedAnswer,
+                    ledger: evidenceLedger,
+                    requiresEvidenceForMutations: true
+                )
+                if !assessment.approved && verificationRemindersInjected < Self.maxVerificationReminders {
+                    verificationRemindersInjected += 1
                     messages.append(
                         OllamaChatMessage(
                             role: "user",
-                            content: Self.verificationReminderPrompt
+                            content: "\(assessment.reason) \(Self.verificationReminderPrompt)"
                         )
                     )
                     continue
                 }
 
-                let text = response.message.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                let answer = text.isEmpty ? "Completed." : text
                 if isCurrentRootRun() {
-                    finalAnswer = answer
+                    finalAnswer = proposedAnswer
                     brainStore.recordTaskOutcome(
                         goal: goal,
-                        outcome: answer,
+                        outcome: proposedAnswer,
                         success: true,
                         stepCount: stepCounter,
                         toolsUsed: toolsUsed
                     )
                 }
                 return LoopOutcome(
-                    finalAnswer: answer,
+                    finalAnswer: proposedAnswer,
                     errorMessage: nil,
                     stepCount: stepCounter,
-                    verified: !needsVerification,
+                    verified: assessment.verified,
                     hitStepLimit: false
                 )
             }
@@ -554,7 +706,7 @@ public final class AgentRunner: ObservableObject {
                         finalAnswer: loopMsg,
                         errorMessage: nil,
                         stepCount: stepCounter,
-                        verified: !needsVerification,
+                        verified: !evidenceLedger.hasPendingUnverifiedMutation && evidenceLedger.verifiedObservationCount > 0,
                         hitStepLimit: false
                     )
                 }
@@ -582,8 +734,18 @@ public final class AgentRunner: ObservableObject {
                     receiptIndex = nil
                 }
 
-                if toolName != "delegate_subtask",
-                   !(!allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName)),
+                // Hard-reject any host-desktop tool or desktop-targeted NOCA call
+                // BEFORE irreversibleChecker and BEFORE isGUIInteractionTool /
+                // yieldPanelForGUIInteraction() so Morph never prompts, hides itself,
+                // or activates a user window on a blocked desktop call.
+                let isBlockedDesktopCall = Self.isBlockedInVirtualComputerMode(
+                    toolName: toolName,
+                    arguments: args,
+                    allowUserDesktop: allowUserDesktop
+                )
+
+                if !isBlockedDesktopCall,
+                   toolName != "delegate_subtask",
                    let reason = irreversibleChecker(toolName, args) {
                     if let idx = receiptIndex {
                         steps[idx].status = .pendingApproval
@@ -628,7 +790,12 @@ public final class AgentRunner: ObservableObject {
                 let result: AgentToolResult
                 var subOutcome: LoopOutcome?
 
-                if toolName == "delegate_subtask" {
+                if isBlockedDesktopCall {
+                    result = AgentToolResult(
+                        success: false,
+                        output: "Tool '\(toolName)' targeting the host desktop is disabled in Morph's isolated Virtual Computer mode. Run all browser, terminal, file, and clipboard tasks strictly inside Morph's Virtual Computer (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`) inside `~/.morph/node`."
+                    )
+                } else if toolName == "delegate_subtask" {
                     if depth >= Self.maxDelegationDepth {
                         result = AgentToolResult(
                             success: false,
@@ -660,14 +827,15 @@ public final class AgentRunner: ObservableObject {
                             output: "Missing required string parameter 'goal' for delegate_subtask."
                         )
                     }
-                } else if !allowUserDesktop && AgentToolRegistry.userDesktopToolNames.contains(toolName) {
-                    result = AgentToolResult(
-                        success: false,
-                        output: "Tool '\(toolName)' is disabled in Morph's isolated mini-computer mode. Run all web, Gmail, Drive, and account tasks exclusively in MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`). If `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, tell the user to click Sign In on Morph's virtual-computer preview: Morph opens their browser to sign in, then adopts the session into the virtual computer."
-                    )
                 } else {
-                    if !MorphEnvironment.isTestingEnvironment && Self.isGUIInteractionTool(toolName, arguments: args) {
-                        yieldPanelForGUIInteraction()
+                    if Self.isGUIInteractionTool(toolName, arguments: args) {
+                        guiInteractionYieldAttempts += 1
+                        if !MorphEnvironment.isTestingEnvironment {
+                            yieldPanelForGUIInteraction()
+                        }
+                    }
+                    if isRoot && (AgentToolRegistry.nocaToolNames.contains(toolName) || toolName.hasPrefix("browser_")) {
+                        MorphSandboxBrowser.shared.liveStatusText = stepSummary
                     }
                     result = await toolExecutor(toolName, args)
                 }
@@ -681,22 +849,40 @@ public final class AgentRunner: ObservableObject {
                 }
 
                 if result.success {
+                    let target = Self.nocaTarget(for: toolName, arguments: args)
                     if toolName == "delegate_subtask" {
                         let subVerified = subOutcome?.verified ?? false
                         if subVerified {
+                            evidenceLedger.recordObservation(
+                                toolName: toolName,
+                                target: .virtualBrowser,
+                                summary: result.output,
+                                succeeded: true
+                            )
+                            verificationRemindersInjected = 0
                             if let idx = receiptIndex {
                                 steps[idx].verified = true
                             }
                         } else {
-                            needsVerification = true
-                            didInjectVerificationReminder = false
+                            evidenceLedger.recordMutation(
+                                toolName: toolName,
+                                target: .virtualBrowser,
+                                summary: result.output,
+                                succeeded: true
+                            )
+                            verificationRemindersInjected = 0
                             if let idx = receiptIndex {
                                 unverifiedMutationIndices.append(idx)
                             }
                         }
                     } else if Self.isVerificationTool(toolName: toolName, arguments: args) {
-                        needsVerification = false
-                        didInjectVerificationReminder = false
+                        evidenceLedger.recordObservation(
+                            toolName: toolName,
+                            target: target,
+                            summary: result.output,
+                            succeeded: true
+                        )
+                        verificationRemindersInjected = 0
                         if let idx = receiptIndex {
                             steps[idx].verified = true
                         }
@@ -707,10 +893,27 @@ public final class AgentRunner: ObservableObject {
                             unverifiedMutationIndices.removeAll()
                         }
                     } else if Self.isMutatingTool(toolName: toolName, arguments: args) {
-                        needsVerification = true
-                        didInjectVerificationReminder = false
+                        evidenceLedger.recordMutation(
+                            toolName: toolName,
+                            target: target,
+                            summary: result.output,
+                            succeeded: true
+                        )
+                        verificationRemindersInjected = 0
                         if let idx = receiptIndex {
                             unverifiedMutationIndices.append(idx)
+                        }
+                    } else if (toolName == "noca_open" || toolName == "browser_open"),
+                              !evidenceLedger.hasPendingUnverifiedMutation,
+                              NOCAEvidenceLedger.extractObservationID(from: result.output) != nil {
+                        evidenceLedger.recordObservation(
+                            toolName: toolName,
+                            target: .virtualBrowser,
+                            summary: result.output,
+                            succeeded: true
+                        )
+                        if let idx = receiptIndex {
+                            steps[idx].verified = true
                         }
                     }
                 }
@@ -749,7 +952,7 @@ public final class AgentRunner: ObservableObject {
             finalAnswer: limitMsg,
             errorMessage: nil,
             stepCount: stepCounter,
-            verified: !needsVerification,
+            verified: !evidenceLedger.hasPendingUnverifiedMutation && evidenceLedger.verifiedObservationCount > 0,
             hitStepLimit: true
         )
     }
@@ -804,41 +1007,86 @@ public final class AgentRunner: ObservableObject {
 
     // MARK: - Verification Classification & Formatting
 
+    /// Returns `true` when `toolName` (or its target/surface) attempts to touch
+    /// the host desktop while running in Virtual Computer mode (`!allowUserDesktop`).
+    public static func isBlockedInVirtualComputerMode(
+        toolName: String,
+        arguments: [String: JSONValue],
+        allowUserDesktop: Bool
+    ) -> Bool {
+        guard !allowUserDesktop else { return false }
+        if AgentToolRegistry.userDesktopToolNames.contains(toolName) {
+            return true
+        }
+        if AgentToolRegistry.nocaToolNames.contains(toolName) {
+            if toolName == "noca_drag" { return true }
+            if let target = arguments["target"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               target == "desktop" {
+                return true
+            }
+            if let surface = arguments["surface"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               surface == "desktop" {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func nocaTarget(for toolName: String, arguments: [String: JSONValue]) -> NOCATarget {
+        switch toolName {
+        case "noca_terminal", "run_shell":
+            return .virtualTerminal
+        case "noca_file_read", "noca_file_write", "noca_file_list":
+            return .virtualFiles
+        case "noca_clipboard_read", "noca_clipboard_write":
+            return .virtualClipboard
+        case "noca_drag":
+            return .desktop
+        default:
+            if let raw = arguments["target"]?.stringValue ?? arguments["surface"]?.stringValue,
+               let parsed = NOCATarget(rawValue: raw) {
+                return parsed
+            }
+            return .virtualBrowser
+        }
+    }
+
     public static func isGUIInteractionTool(_ toolName: String) -> Bool {
         switch toolName {
         case "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key":
             return true
         case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag":
             // Conservative default: treat as GUI interaction; the arguments
-            // overload below refines this for sandbox-targeted NOCA actions.
+            // overload below refines this for Virtual Computer NOCA actions.
             return true
         default:
             return false
         }
     }
 
-    /// Argument-aware variant: sandbox-targeted NOCA actions stay in the
+    /// Argument-aware variant: Virtual Computer NOCA actions stay in the
     /// isolated mini-computer and must not yield the panel for the desktop.
     public static func isGUIInteractionTool(_ toolName: String, arguments: [String: JSONValue]) -> Bool {
         if AgentToolRegistry.nocaToolNames.contains(toolName) {
             // noca_drag is desktop-only regardless of the target argument.
             if toolName == "noca_drag" { return true }
-            if let target = arguments["target"]?.stringValue?.lowercased() {
+            if let target = arguments["target"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
                 return target == "desktop"
             }
-            return false // default target is the sandbox
+            return false // default target is Virtual Computer
         }
         return isGUIInteractionTool(toolName)
     }
 
     public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
-        if toolName == "noca_observe" { return true }
         switch toolName {
-        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "browser_snapshot", "browser_history", "browser_bookmarks", "find_files":
+        case "noca_observe", "noca_snapshot", "noca_file_read", "noca_file_list", "noca_clipboard_read":
             return true
-        case "run_shell":
+        case "noca_terminal", "run_shell":
             guard let command = arguments["command"]?.stringValue else { return false }
             return isReadOnlyShellCommand(command)
+        case "get_screen_context", "inspect_ui_elements", "read_browser_page", "read_screen_vision", "clipboard_read", "browser_read", "browser_snapshot", "browser_history", "browser_bookmarks", "find_files":
+            return true
         default:
             return false
         }
@@ -849,17 +1097,13 @@ public final class AgentRunner: ObservableObject {
             return true
         }
         switch toolName {
-        case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag":
+        case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_back", "noca_forward", "noca_drag", "noca_file_write", "noca_clipboard_write":
             return true
-        default:
-            break
-        }
-        switch toolName {
-        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type", "browser_press_key", "main_browser_click", "main_browser_type":
-            return true
-        case "run_shell":
+        case "noca_terminal", "run_shell":
             guard let command = arguments["command"]?.stringValue else { return true }
             return !isReadOnlyShellCommand(command)
+        case "type_text", "press_key", "open_app", "open_url", "compose_email", "browser_click", "browser_type", "browser_press_key", "main_browser_click", "main_browser_type":
+            return true
         default:
             return false
         }
@@ -1086,23 +1330,51 @@ public final class AgentRunner: ObservableObject {
             return "Find files matching \"\(truncate(str(["query", "q"]) ?? "", limit: 40))\""
         case "delegate_subtask":
             return "Delegate: \(truncate(str(["goal"]) ?? "", limit: 50))"
+        case "noca_open":
+            return "Open \(truncate(str(["url", "urlString"]) ?? "URL", limit: 50))"
         case "noca_observe":
-            return "NOCA observe \(str(["target"]) ?? "sandbox")"
+            let target = str(["target", "surface"])?.lowercased()
+            return target == "desktop" ? "Observe desktop" : "Observe virtual browser"
         case "noca_click":
-            if str(["selector"]) != nil {
-                return "NOCA click \"\(truncate(str(["selector"]) ?? "", limit: 44))\""
+            if let selector = str(["selector", "text"]) {
+                return "Click \"\(truncate(selector, limit: 44))\""
             }
-            return "NOCA click at (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?"))"
+            return "Click (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?"))"
         case "noca_type":
-            return "NOCA type \"\(truncate(str(["text"]) ?? "", limit: 36))\""
+            let text = truncate(str(["text"]) ?? "", limit: 34)
+            if let selector = str(["selector"]) {
+                return "Type \"\(text)\" into \(truncate(selector, limit: 24))"
+            }
+            return "Type \"\(text)\""
         case "noca_key":
-            return "NOCA key \(str(["key"]) ?? "?")"
+            return "Press \(str(["key", "name"]) ?? "?")"
         case "noca_scroll":
-            return "NOCA scroll (\(num(["delta_y", "deltaY"]) ?? "0"))"
-        case "noca_drag":
-            return "NOCA drag (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?")) to (\(num(["to_x", "toX"]) ?? "?"), \(num(["to_y", "toY"]) ?? "?"))"
+            return "Scroll (\(num(["delta_y", "deltaY"]) ?? "0"))"
+        case "noca_back":
+            return "Go back"
+        case "noca_forward":
+            return "Go forward"
         case "noca_wait":
-            return "NOCA wait \(num(["milliseconds"]) ?? "500")ms"
+            return "Wait \(num(["milliseconds", "ms"]) ?? "500")ms"
+        case "noca_snapshot":
+            return "Capture snapshot"
+        case "noca_terminal":
+            return "Run `\(truncate(str(["command"]) ?? "", limit: 52))`"
+        case "noca_file_read":
+            return "Read \(truncate(str(["path"]) ?? "file", limit: 48))"
+        case "noca_file_write":
+            return "Write \(truncate(str(["path"]) ?? "file", limit: 48))"
+        case "noca_file_list":
+            if let path = str(["path"]) {
+                return "List \(truncate(path, limit: 48))"
+            }
+            return "List workspace files"
+        case "noca_clipboard_read":
+            return "Read virtual clipboard"
+        case "noca_clipboard_write":
+            return "Copy text to virtual clipboard"
+        case "noca_drag":
+            return "Drag (\(num(["x"]) ?? "?"), \(num(["y"]) ?? "?")) to (\(num(["to_x", "toX"]) ?? "?"), \(num(["to_y", "toY"]) ?? "?"))"
         default:
             return toolName
         }
@@ -1127,59 +1399,74 @@ public final class AgentRunner: ObservableObject {
         return String(output.prefix(headCount)) + "\n...[truncated \(output.count - headCount) chars]"
     }
 
-    private static func trimConversationIfNeeded(_ messages: inout [OllamaChatMessage]) {
-        guard messages.count > maxConversationMessages else { return }
-        let keepHead = 2 // system + initial user goal
-        let keepTail = maxConversationMessages - keepHead
-        let tailStart = messages.count - keepTail
-        if tailStart > keepHead {
+    /// Trims long conversations while preserving `[system, initial user goal]` and
+    /// advancing `tailStart` past any orphaned `role: "tool"` messages so Anthropic
+    /// `/v1/messages` never receives an unmatched `tool_result`.
+    public static func trimConversationIfNeeded(
+        _ messages: inout [OllamaChatMessage],
+        maxMessages: Int = maxConversationMessages
+    ) {
+        guard messages.count > maxMessages else { return }
+        let keepHead = min(2, messages.count) // system + initial user goal
+        let keepTail = max(1, maxMessages - keepHead)
+        var tailStart = messages.count - keepTail
+        while tailStart < messages.count && messages[tailStart].role == "tool" {
+            tailStart += 1
+        }
+        if tailStart > keepHead && tailStart <= messages.count {
             messages.removeSubrange(keepHead..<tailStart)
         }
     }
 
-    private static func systemPrompt(allowUserDesktop: Bool) -> String {
-        let nocaLine = NOCAStore.shared.config.enabled
-            ? "\n- NOCA computer-use (enabled): when a task needs grounded GUI interaction, use `noca_observe` first, then `noca_click` / `noca_type` / `noca_key` / `noca_scroll` / `noca_wait`. Prefer `target=\"sandbox\"` (Morph's isolated mini-computer); use `target=\"desktop\"` only when the goal genuinely requires the user's visible desktop, and expect approval."
-            : ""
+    public static func systemPrompt(allowUserDesktop: Bool) -> String {
+        let nocaEnabled = NOCAStore.shared.snapshotConfig().enabled
         if allowUserDesktop {
+            let desktopNOCALine = nocaEnabled
+                ? "\n- NOCA computer-use (enabled): use `noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write` inside Morph's Virtual Computer first. Use `target=\"desktop\"` only when the goal genuinely requires the user's visible desktop, and expect approval."
+                : ""
             return """
-            You are Morph, an autonomous local macOS automation agent running via Ollama.
+            You are Morph, an autonomous local macOS automation agent running locally via Muse.
 
             Choose the right tools autonomously for each step—no mode-switching is needed:
+            - Primary NVIDIA NOCA Virtual Computer (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`): run web, shell, file, and clipboard tasks inside Morph's isolated Virtual Computer (`~/.morph/node`).
             - Zero-Key Mac Connectors (no API keys required): use `calendar_list` / `calendar_create` for Calendar, `reminders_list` / `reminders_create` for Reminders, `notes_search` / `notes_create` for Apple Notes, `contacts_search` for Apple Contacts, and `browser_history` / `browser_bookmarks` for browser history/bookmarks.
-            - Logged-in Browser Extension (`ext_list_tabs`, `ext_open_tab`, `ext_read_tab`, `ext_click`, `ext_type`, `ext_close_tab`): for logged-in web, Gmail, or Google Drive tasks without Google OAuth tokens (or when `gmail_search` / `drive_search` is turned off), check `ext_list_tabs` / `ext_open_tab` / `ext_read_tab` first to work in background tabs of the user's already-logged-in browser with zero API keys and without stealing focus. If the extension isn't connected, fall back to `MorphSandboxBrowser` (`browser_*`).
             - Optional Google OAuth Connectors: if enabled and signed in, `gmail_search` / `gmail_read` and `drive_search` query Gmail and Drive directly.
-            - User's logged-in main browser (`open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`): use only when extension tabs aren't available and direct main-browser interaction is needed.
-            - Sandbox browser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`): use your local offscreen browser for general/anonymous web research or fallback when the extension isn't connected.
-            - Screen reading & live desktop (`read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use `read_screen_vision` for visual/media content on screen, `inspect_ui_elements` for native app controls, and `get_screen_context` for frontmost app/window context. Pick one inspection tool per check rather than chaining redundant checks.
-            - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`): recall or store durable user preferences, context, and project notes.
-            - Files & shell (`find_files`, `run_shell`): search local files and run commands (defaults to `~/.morph/sandbox`).
+            - User desktop & logged-in browser tools (`ext_*`, `open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`, `read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use only when explicitly needed on the user's visible desktop.
+            - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `find_files`: recall or store durable user preferences, context, and project notes.
 
             Rules:
-            1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
-            2. After any mutating action, verify once with a single read-only check before concluding.
-            3. Never invent output; cite only observed tool results and keep your final answer terse.\(nocaLine)
+            1. Always observe (`noca_observe`) before clicking or typing by index, pass `observation_id` when available, and do not repeat identical calls without changing approach.
+            2. After any mutating action, verify once with a read-only check before concluding.
+            3. Never invent output; cite only observed tool results and keep your final answer terse.\(desktopNOCALine)
             """
         }
 
+        let virtualWorkflow = nocaEnabled
+            ? """
+            - Primary NVIDIA NOCA Virtual Browser: use `noca_open`, `noca_observe`, `noca_click`, `noca_type` (with `submit` and `observation_id`), `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` inside Morph's isolated Virtual Computer browser.
+            - Primary NVIDIA NOCA Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
+            - Primary NVIDIA NOCA Virtual Clipboard: use `noca_clipboard_read` and `noca_clipboard_write` (backed by `~/.morph/node/clipboard.txt`, never the host macOS clipboard).
+            """
+            : """
+            - Virtual Browser: use `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, and `browser_snapshot` inside Morph's isolated Virtual Computer browser.
+            - Workspace shell: use `run_shell` (jailed inside `~/.morph/node`).
+            """
+
         return """
-        You are Morph, an autonomous local macOS agent operating strictly inside your isolated background mini-computer (`MorphSandboxBrowser` + `~/.morph/sandbox`).
-        NEVER switch the user's windows, open tabs in the user's main browser, or hijack the user's raw mouse cursor, keyboard, or visible desktop.
+        You are Morph, an autonomous local macOS agent running locally via Muse and operating strictly inside your isolated Virtual Computer (`MorphSandboxBrowser` + `~/.morph/node`).
+        NEVER interact with the user's real screen, windows, host clipboard, Mail.app, or main browser.
 
         Tool routing:
-        - Zero-Key Mac Connectors (no API keys required, never steal focus): use `calendar_list` / `calendar_create` for Calendar, `reminders_list` / `reminders_create` for Reminders, `notes_search` / `notes_create` for Apple Notes, `contacts_search` for Apple Contacts, and `browser_history` / `browser_bookmarks` for browser history/bookmarks.
-        - Logged-in web, Gmail, and Google Drive tasks run ONLY inside Morph's virtual computer (`browser_*`). The browser extension and the user's main browser are disabled in this mode — never act in the user's real browser or touch their screen.
+        \(virtualWorkflow)
+        - Sign-in required: if `noca_open` or `noca_observe` reports `NEEDS_SIGN_IN`, stop and ask the user to click **Sign In** on Morph's Virtual Computer preview so they can sign in directly inside Morph's isolated Virtual Computer window without touching their real browser.
+        - Zero-Key Mac Connectors (no API keys required, never steal focus): use `calendar_list` / `calendar_create` for Calendar, `reminders_list` / `reminders_create` for Reminders, `notes_search` / `notes_create` for Apple Notes, `contacts_search` for Apple Contacts, and `browser_history` / `browser_bookmarks` for read-only browser history/bookmarks.
         - Optional Google OAuth Connectors: if enabled and signed in, `gmail_search` / `gmail_read` and `drive_search` query Gmail and Drive directly.
-        - User browser history/bookmarks (read-only data only): use `browser_history` and `browser_bookmarks`. Never read or act in an already-open tab of the user's browser.
-        - All web navigation: run inside Morph's own virtual computer `MorphSandboxBrowser` (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`).
-        - Sign-in required: if `browser_open` or `browser_read` reports `NEEDS_SIGN_IN`, stop and ask the user to click **Sign In** on Morph's virtual-computer preview. Morph opens their browser to sign in, then adopts the session into the virtual computer. Do not work around sign-in by using the user's real browser.
-        - Files, scripts & local compute: use `run_shell` (defaults to `~/.morph/sandbox`), `find_files`, and Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`).
-        - Subtasks: use `delegate_subtask` for independent multi-step subtasks.
+        - Memory, file lookup & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), `find_files`, and `delegate_subtask`.
 
         Rules:
-        1. Execute multi-step tasks thoroughly until genuinely complete; do not repeat identical calls without changing approach.
-        2. After any mutating action, verify once with a single read-only check before concluding.
-        3. Never invent output; cite only observed tool results and keep your final answer terse.\(nocaLine)
+        1. Always observe (`noca_observe`) before clicking or typing by index, pass `observation_id` when available, and do not repeat identical calls without changing approach.
+        2. After any mutating action, verify once with a read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding.
+        3. Never invent output; cite only observed tool results and keep your final answer terse.
         """
     }
 }

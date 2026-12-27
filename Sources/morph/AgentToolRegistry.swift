@@ -330,7 +330,7 @@ public enum AgentToolRegistry {
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "path": .object(["type": .string("string"), "description": .string("Optional output path (defaults to ~/.morph/sandbox/browser_snapshot.png).")])
+                    "path": .object(["type": .string("string"), "description": .string("Optional output path (defaults to ~/.morph/node/browser_snapshot.png).")])
                 ]),
                 "required": .array([])
             ])
@@ -637,14 +637,25 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "noca_open",
+            description: "Open a URL inside Morph's isolated Virtual Computer browser and return [observation_id: obs-N], page title, final URL, and visible text.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Morph's Virtual Computer browser.")])
+                ]),
+                "required": .array([.string("url")])
+            ])
+        ),
+        ToolSpec(
             name: "noca_observe",
-            description: "NOCA grounding step: observe the current UI (sandbox browser page by default, or the user's desktop with target=\"desktop\") and return elements/selectors/coordinates to ground the next action in.",
+            description: "NOCA grounding step: observe the current UI (Virtual Computer browser by default, or the user's desktop with target=\"desktop\") and return [observation_id: obs-N], elements, selectors, or coordinates to ground the next action.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "target": .object([
-                        "type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]),
-                        "description": .string("Where to observe (default: sandbox).")
+                        "type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]),
+                        "description": .string("Where to observe (default: virtual_browser).")
                     ])
                 ]),
                 "required": .array([])
@@ -652,12 +663,13 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_click",
-            description: "NOCA grounded click. Sandbox: pass \"selector\" (CSS selector or visible text). Desktop: pass \"x\" and \"y\" screen coordinates from a prior noca_observe (requires user-desktop approval).",
+            description: "NOCA grounded click. Virtual browser: pass \"selector\" (CSS selector, [idx], or visible text) and optional \"observation_id\". Desktop: pass \"x\" and \"y\" coordinates from a prior noca_observe (requires user-desktop approval).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to click (default: sandbox).")]),
-                    "selector": .object(["type": .string("string"), "description": .string("Sandbox only: CSS selector or visible text.")]),
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to click (default: virtual_browser).")]),
+                    "selector": .object(["type": .string("string"), "description": .string("Virtual browser: CSS selector, [idx], or visible text.")]),
+                    "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1) from the latest noca_observe or noca_open.")]),
                     "x": .object(["type": .string("number"), "description": .string("Desktop only: X coordinate.")]),
                     "y": .object(["type": .string("number"), "description": .string("Desktop only: Y coordinate.")])
                 ]),
@@ -666,24 +678,26 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_type",
-            description: "NOCA grounded typing. Sandbox: pass \"selector\" and \"text\". Desktop: pass only \"text\" (requires user-desktop approval).",
+            description: "NOCA grounded typing. Virtual browser: pass \"selector\", \"text\", optional \"submit\", and optional \"observation_id\". Desktop: pass \"text\" (requires user-desktop approval).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to type (default: sandbox).")]),
-                    "selector": .object(["type": .string("string"), "description": .string("Sandbox only: CSS selector, placeholder, or label.")]),
-                    "text": .object(["type": .string("string"), "description": .string("Text to type.")])
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to type (default: virtual_browser).")]),
+                    "selector": .object(["type": .string("string"), "description": .string("Virtual browser: CSS selector, [idx], placeholder, or label.")]),
+                    "text": .object(["type": .string("string"), "description": .string("Text to type.")]),
+                    "submit": .object(["type": .string("boolean"), "description": .string("Whether to submit/press Enter after typing (default: false).")]),
+                    "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1) from the latest noca_observe or noca_open.")])
                 ]),
                 "required": .array([.string("text")])
             ])
         ),
         ToolSpec(
             name: "noca_key",
-            description: "NOCA grounded key press. Sandbox: key into the isolated browser. Desktop: key into the focused app (requires user-desktop approval).",
+            description: "NOCA grounded key press. Virtual browser: send key into the isolated browser. Desktop: send key into the focused app (requires user-desktop approval).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to send the key (default: sandbox).")]),
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to send the key (default: virtual_browser).")]),
                     "key": .object(["type": .string("string"), "description": .string("Key name, e.g. Enter, Tab, Escape, ArrowDown.")])
                 ]),
                 "required": .array([.string("key")])
@@ -691,15 +705,121 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_scroll",
-            description: "NOCA grounded scroll by pixel deltas (sandbox: delta_y only).",
+            description: "NOCA grounded scroll by pixel deltas in the Virtual Computer browser (positive delta_y scrolls down, negative scrolls up).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("sandbox"), .string("desktop")]), "description": .string("Where to scroll (default: sandbox).")]),
-                    "delta_x": .object(["type": .string("integer"), "description": .string("Horizontal scroll delta (desktop only).")]),
-                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta.")])
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to scroll (default: virtual_browser).")]),
+                    "delta_x": .object(["type": .string("integer"), "description": .string("Optional horizontal scroll delta in pixels.")]),
+                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta in pixels.")])
                 ]),
                 "required": .array([.string("delta_y")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_back",
+            description: "Navigate back to the previous page in Morph's Virtual Computer browser history.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_forward",
+            description: "Navigate forward in Morph's Virtual Computer browser history.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_wait",
+            description: "NOCA wait for dynamic content to settle in the Virtual Computer (milliseconds, clamped to 0–30000).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "milliseconds": .object(["type": .string("integer"), "description": .string("Duration to wait in milliseconds (default: 500).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_snapshot",
+            description: "Capture an offscreen PNG snapshot of Morph's Virtual Computer browser without touching the user's screen.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string"), "description": .string("Optional jailed output path inside ~/.morph/node (defaults to ~/.morph/node/browser_snapshot.png).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_terminal",
+            description: "Run a shell command inside Morph's isolated Virtual Computer workspace (~/.morph/node/workspace) with sanitized environment and host-GUI escape protection.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "command": .object(["type": .string("string"), "description": .string("Shell command to execute inside ~/.morph/node/workspace.")]),
+                    "timeout": .object(["type": .string("integer"), "description": .string("Optional timeout in seconds (default: 30, max: 60).")])
+                ]),
+                "required": .array([.string("command")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_file_read",
+            description: "Read a text file inside Morph's jailed Virtual Computer directory (~/.morph/node/).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string"), "description": .string("Relative or jailed file path inside ~/.morph/node/.")])
+                ]),
+                "required": .array([.string("path")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_file_write",
+            description: "Write UTF-8 text content to a file inside Morph's jailed Virtual Computer directory (~/.morph/node/).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string"), "description": .string("Relative or jailed file path inside ~/.morph/node/.")]),
+                    "content": .object(["type": .string("string"), "description": .string("UTF-8 content to write to the file.")])
+                ]),
+                "required": .array([.string("path"), .string("content")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_file_list",
+            description: "List files and directories inside Morph's jailed Virtual Computer directory (~/.morph/node/).",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string"), "description": .string("Optional relative or jailed directory path inside ~/.morph/node/ (defaults to workspace root).")])
+                ]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_clipboard_read",
+            description: "Read the plain-text contents of Morph's isolated Virtual Computer clipboard (~/.morph/node/clipboard.txt). Never accesses the host macOS clipboard.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_clipboard_write",
+            description: "Write plain text to Morph's isolated Virtual Computer clipboard (~/.morph/node/clipboard.txt). Never modifies the host macOS clipboard.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "text": .object(["type": .string("string"), "description": .string("Text to store in Morph's Virtual Computer clipboard.")])
+                ]),
+                "required": .array([.string("text")])
             ])
         ),
         ToolSpec(
@@ -715,36 +835,44 @@ public enum AgentToolRegistry {
                 ]),
                 "required": .array([.string("x"), .string("y"), .string("to_x"), .string("to_y")])
             ])
-        ),
-        ToolSpec(
-            name: "noca_wait",
-            description: "NOCA wait for dynamic content to settle (milliseconds, clamped to 0–30000).",
-            parameters: .object([
-                "type": .string("object"),
-                "properties": .object([
-                    "milliseconds": .object(["type": .string("integer"), "description": .string("Duration to wait (default: 500).")])
-                ]),
-                "required": .array([])
-            ])
         )
     ]
 
-    /// NOCA tool names (gated behind `NOCAStore.config.enabled`).
-    public static let nocaToolNames: Set<String> = [
-        "noca_observe", "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag", "noca_wait"
+    /// Primary NVIDIA NOCA Virtual Computer toolset (16 tools across virtual browser,
+    /// virtual terminal, virtual files, and virtual clipboard).
+    public static let nocaVirtualComputerToolNames: Set<String> = [
+        "noca_open", "noca_observe", "noca_click", "noca_type", "noca_key",
+        "noca_scroll", "noca_back", "noca_forward", "noca_wait", "noca_snapshot",
+        "noca_terminal", "noca_file_read", "noca_file_write", "noca_file_list",
+        "noca_clipboard_read", "noca_clipboard_write"
     ]
 
-    /// Foreground desktop-hijacking and user main-browser tools that must stay
-    /// gated behind `allowUserDesktop` so Morph never switches the user's windows
-    /// or opens tabs in the user's main browser by default.
+    /// All NOCA tool names (Virtual Computer tools + desktop-gated `noca_drag`).
+    public static let nocaToolNames: Set<String> = nocaVirtualComputerToolNames.union(["noca_drag"])
+
+    /// Legacy sandbox browser wrapper tools superseded by `noca_*` when NOCA is active.
+    public static let legacySandboxBrowserToolNames: Set<String> = [
+        "browser_open", "browser_read", "browser_click", "browser_type",
+        "browser_scroll", "browser_back", "browser_press_key", "browser_wait",
+        "browser_snapshot"
+    ]
+
     /// Tools that act on (or read from) the user's real screen, real
-    /// mouse/keyboard, or real browser tabs. Gated behind
-    /// `allowUserDesktop` so the default mode is virtual-computer only.
+    /// mouse/keyboard, real clipboard, real Mail.app, or real browser tabs.
+    /// Gated behind `allowUserDesktop` so the default mode is Virtual Computer only.
     public static let userDesktopToolNames: Set<String> = [
         // Browser extension bridge: operates on the user's logged-in tabs.
         "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
         // Reads the user's already-open main-browser tab.
         "read_browser_page",
+        // Host screen capture / context / Mail.app / host clipboard / desktop drag.
+        "read_screen_vision",
+        "get_screen_context",
+        "compose_email",
+        "clipboard_read",
+        "clipboard_write",
+        "noca_drag",
+        // Raw host mouse/keyboard/app/main-browser control.
         "mouse_move",
         "mouse_click",
         "mouse_drag",
@@ -758,19 +886,107 @@ public enum AgentToolRegistry {
         "main_browser_type"
     ]
 
-    private static func filteredSpecs(includeUserDesktop: Bool, includeNOCA: Bool = false) -> [ToolSpec] {
+    /// Strips `"desktop"` targets and desktop-only parameters/descriptions from `noca_*`
+    /// schemas when `includeUserDesktop == false`.
+    private static func stripDesktopFromNOCASpec(_ spec: ToolSpec) -> ToolSpec {
+        guard nocaToolNames.contains(spec.name) else { return spec }
+        switch spec.name {
+        case "noca_observe":
+            return ToolSpec(
+                name: spec.name,
+                description: "Observe Morph's Virtual Computer browser page and return [observation_id: obs-N], URL, title, visible text, and indexed interactive elements.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "target": .object([
+                            "type": .string("string"),
+                            "enum": .array([.string("virtual_browser")]),
+                            "description": .string("Virtual Computer surface to observe (default: virtual_browser).")
+                        ])
+                    ]),
+                    "required": .array([])
+                ])
+            )
+        case "noca_click":
+            return ToolSpec(
+                name: spec.name,
+                description: "Click an element in Morph's Virtual Computer browser by CSS selector, [idx], or visible text, bound to an optional observation_id.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "selector": .object(["type": .string("string"), "description": .string("CSS selector, [idx] from noca_observe, or visible element text.")]),
+                        "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1) from the latest noca_observe or noca_open.")])
+                    ]),
+                    "required": .array([.string("selector")])
+                ])
+            )
+        case "noca_type":
+            return ToolSpec(
+                name: spec.name,
+                description: "Type text into an input or editable element in Morph's Virtual Computer browser and optionally submit, bound to an optional observation_id.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "selector": .object(["type": .string("string"), "description": .string("CSS selector, [idx], placeholder, or label of the input field.")]),
+                        "text": .object(["type": .string("string"), "description": .string("Text to enter into the field.")]),
+                        "submit": .object(["type": .string("boolean"), "description": .string("Whether to submit/press Enter after typing (default: false).")]),
+                        "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1) from the latest noca_observe or noca_open.")])
+                    ]),
+                    "required": .array([.string("selector"), .string("text")])
+                ])
+            )
+        case "noca_key":
+            return ToolSpec(
+                name: spec.name,
+                description: "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown) inside Morph's Virtual Computer browser.",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "key": .object(["type": .string("string"), "description": .string("Key name, e.g. Enter, Tab, Escape, ArrowDown.")])
+                    ]),
+                    "required": .array([.string("key")])
+                ])
+            )
+        case "noca_scroll":
+            return ToolSpec(
+                name: spec.name,
+                description: "Scroll Morph's Virtual Computer browser by pixel deltas (positive delta_y scrolls down, negative scrolls up).",
+                parameters: .object([
+                    "type": .string("object"),
+                    "properties": .object([
+                        "delta_x": .object(["type": .string("integer"), "description": .string("Optional horizontal scroll delta in pixels.")]),
+                        "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta in pixels.")])
+                    ]),
+                    "required": .array([.string("delta_y")])
+                ])
+            )
+        default:
+            return spec
+        }
+    }
+
+    private static func filteredSpecs(includeUserDesktop: Bool, includeNOCA: Bool = true) -> [ToolSpec] {
         var result = includeUserDesktop
             ? specs
             : specs.filter { !userDesktopToolNames.contains($0.name) }
         if !includeNOCA {
             result = result.filter { !nocaToolNames.contains($0.name) }
+        } else if !includeUserDesktop {
+            // Default NOCA Virtual Computer toolset excludes duplicate legacy browser_*
+            // wrapper tools and host run_shell so the model uses NOCA as its main toolset.
+            result = result.filter {
+                !legacySandboxBrowserToolNames.contains($0.name) && $0.name != "run_shell"
+            }
+        }
+        if !includeUserDesktop {
+            result = result.map { stripDesktopFromNOCASpec($0) }
         }
         return result
     }
 
-    /// Typed Ollama tool definitions for `OllamaClient`.
-    /// Defaults to Morph's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
-    public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = false) -> [OllamaTool] {
+    /// Typed tool definitions for `LocalModelBackend` / `OllamaClient`.
+    /// Defaults to Morph's NVIDIA NOCA Virtual Computer toolset (`includeNOCA: true, includeUserDesktop: false`).
+    public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = true) -> [OllamaTool] {
         filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             OllamaTool(
                 type: "function",
@@ -783,9 +999,9 @@ public enum AgentToolRegistry {
         }
     }
 
-    /// Untyped dictionary representation of Ollama tool definitions.
-    /// Defaults to Morph's isolated mini-computer / sandbox toolset (`includeUserDesktop == false`).
-    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = false) -> [[String: Any]] {
+    /// Untyped dictionary representation of tool definitions.
+    /// Defaults to Morph's NVIDIA NOCA Virtual Computer toolset (`includeNOCA: true, includeUserDesktop: false`).
+    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = true) -> [[String: Any]] {
         filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             [
                 "type": "function",
@@ -813,12 +1029,11 @@ public enum AgentToolRegistry {
             return "Controlling the user's visible desktop or main browser ('\(toolName)') requires explicit UserDesktop approval."
         }
 
-        // NOCA: sandbox actions run in Morph's isolated mini-computer and are
-        // safe; any desktop-targeted mutating action needs approval, matching
-        // NOCA's configurable tool approvals.
+        // NOCA: Virtual Computer actions run inside Morph's isolated mini-computer
+        // and are safe; any desktop-targeted mutating action needs approval.
         if nocaToolNames.contains(toolName),
            toolName != "noca_observe", toolName != "noca_wait" {
-            let target = stringArg(arguments, keys: ["target"]) ?? "sandbox"
+            let target = stringArg(arguments, keys: ["target"])?.lowercased() ?? "virtual_browser"
             if target == "desktop" || toolName == "noca_drag" {
                 return "NOCA desktop action '\(toolName)' controls the user's visible desktop and requires explicit approval."
             }
@@ -832,7 +1047,7 @@ public enum AgentToolRegistry {
             }
             return nil
 
-        case "run_shell":
+        case "run_shell", "noca_terminal":
             guard let command = stringArg(arguments, keys: ["command"]) else {
                 return nil
             }
@@ -905,7 +1120,7 @@ public enum AgentToolRegistry {
         if !allowUserDesktop && userDesktopToolNames.contains(toolName) {
             return AgentToolResult(
                 success: false,
-                output: "Tool '\(toolName)' is disabled in Morph's isolated sandbox mode. Use MorphSandboxBrowser (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`) or `~/.morph/sandbox` (`run_shell`, `find_files`, `brain_*`) instead."
+                output: "Tool '\(toolName)' is disabled in Morph's isolated Virtual Computer mode. Use NOCA Virtual Computer tools (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`) inside `~/.morph/node` instead."
             )
         }
 
@@ -993,8 +1208,9 @@ public enum AgentToolRegistry {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'command' for run_shell.")
             }
             let timeout = doubleArg(arguments, keys: ["timeout"]) ?? 15.0
+            let desktopAllowed = allowUserDesktop
             return await Task.detached(priority: .userInitiated) {
-                OSAutomationTools.runShell(command, timeout: timeout)
+                OSAutomationTools.runShell(command, timeout: timeout, allowUserDesktop: desktopAllowed)
             }.value
 
         case "clipboard_read":
@@ -1369,48 +1585,79 @@ public enum AgentToolRegistry {
         case "delegate_subtask":
             return AgentToolResult(success: false, output: "delegate_subtask requires an active AgentRunner loop.")
 
+        case "noca_open":
+            guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'url' for noca_open.")
+            }
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .open, target: .virtualBrowser, url: url),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
         case "noca_observe", "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_drag", "noca_wait":
-            let target = NOCATarget(rawValue: (stringArg(arguments, keys: ["target"]) ?? "sandbox").lowercased()) ?? .sandboxBrowser
+            let rawTarget = stringArg(arguments, keys: ["target", "surface"])?.lowercased() ?? "virtual_browser"
+            let target = NOCATarget(rawValue: rawTarget) ?? .virtualBrowser
             switch toolName {
             case "noca_observe":
                 return await NOCAExecutor.execute(
                     NOCAAction(kind: .observe, target: target),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             case "noca_click":
                 return await NOCAExecutor.execute(
-                    NOCAAction(kind: .click, target: target,
-                               selector: stringArg(arguments, keys: ["selector", "text"]),
-                               x: doubleArg(arguments, keys: ["x"]),
-                               y: doubleArg(arguments, keys: ["y"])),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    NOCAAction(
+                        kind: .click,
+                        target: target,
+                        selector: stringArg(arguments, keys: ["selector", "text"]),
+                        observationID: stringArg(arguments, keys: ["observation_id", "observationID"]),
+                        x: doubleArg(arguments, keys: ["x"]),
+                        y: doubleArg(arguments, keys: ["y"])
+                    ),
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             case "noca_type":
                 guard let text = stringArg(arguments, keys: ["text"]) else {
                     return AgentToolResult(success: false, output: "Missing required string parameter 'text' for noca_type.")
                 }
                 return await NOCAExecutor.execute(
-                    NOCAAction(kind: .type, target: target,
-                               selector: stringArg(arguments, keys: ["selector"]), text: text),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    NOCAAction(
+                        kind: .type,
+                        target: target,
+                        selector: stringArg(arguments, keys: ["selector"]),
+                        text: text,
+                        submit: boolArg(arguments, keys: ["submit"]),
+                        observationID: stringArg(arguments, keys: ["observation_id", "observationID"])
+                    ),
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             case "noca_key":
-                guard let key = stringArg(arguments, keys: ["key"]) else {
+                guard let key = stringArg(arguments, keys: ["key", "name"]) else {
                     return AgentToolResult(success: false, output: "Missing required string parameter 'key' for noca_key.")
                 }
                 return await NOCAExecutor.execute(
                     NOCAAction(kind: .key, target: target, key: key),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             case "noca_scroll":
                 guard let deltaY = intArg(arguments, keys: ["delta_y", "deltaY"]) else {
                     return AgentToolResult(success: false, output: "Missing required integer parameter 'delta_y' for noca_scroll.")
                 }
                 return await NOCAExecutor.execute(
-                    NOCAAction(kind: .scroll, target: target,
-                               deltaX: intArg(arguments, keys: ["delta_x", "deltaX"]) ?? 0,
-                               deltaY: deltaY),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    NOCAAction(
+                        kind: .scroll,
+                        target: target,
+                        x: doubleArg(arguments, keys: ["x"]),
+                        y: doubleArg(arguments, keys: ["y"]),
+                        deltaX: intArg(arguments, keys: ["delta_x", "deltaX"]) ?? 0,
+                        deltaY: deltaY
+                    ),
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             case "noca_drag":
                 guard let x = doubleArg(arguments, keys: ["x"]), let y = doubleArg(arguments, keys: ["y"]),
@@ -1419,15 +1666,97 @@ public enum AgentToolRegistry {
                 }
                 return await NOCAExecutor.execute(
                     NOCAAction(kind: .drag, target: .desktop, x: x, y: y, toX: toX, toY: toY),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             default: // noca_wait
                 return await NOCAExecutor.execute(
-                    NOCAAction(kind: .wait, target: target,
-                               milliseconds: max(0, min(intArg(arguments, keys: ["milliseconds", "ms"]) ?? 500, 30_000))),
-                    allowUserDesktop: allowUserDesktop, brainStore: brainStore
+                    NOCAAction(
+                        kind: .wait,
+                        target: target,
+                        milliseconds: max(0, min(intArg(arguments, keys: ["milliseconds", "ms"]) ?? 500, 30_000))
+                    ),
+                    allowUserDesktop: allowUserDesktop,
+                    brainStore: brainStore
                 )
             }
+
+        case "noca_back":
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .back, target: .virtualBrowser),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_forward":
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .forward, target: .virtualBrowser),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_snapshot":
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .snapshot, target: .virtualBrowser, path: stringArg(arguments, keys: ["path"])),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_terminal":
+            guard let command = stringArg(arguments, keys: ["command"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'command' for noca_terminal.")
+            }
+            let timeout = intArg(arguments, keys: ["timeout"]).map { max(1, min($0, 60)) }
+            let action = NOCAAction(kind: .terminal, target: .virtualTerminal, command: command, timeoutSeconds: timeout)
+            let desktopAllowed = allowUserDesktop
+            return await Task.detached(priority: .userInitiated) {
+                await NOCAExecutor.execute(action, allowUserDesktop: desktopAllowed, brainStore: brainStore)
+            }.value
+
+        case "noca_file_read":
+            guard let path = stringArg(arguments, keys: ["path"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'path' for noca_file_read.")
+            }
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .fileRead, target: .virtualFiles, path: path),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_file_write":
+            guard let path = stringArg(arguments, keys: ["path"]),
+                  let content = stringArg(arguments, keys: ["content"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('path', 'content') for noca_file_write.")
+            }
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .fileWrite, target: .virtualFiles, path: path, content: content),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_file_list":
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .fileList, target: .virtualFiles, path: stringArg(arguments, keys: ["path"])),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_clipboard_read":
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .clipboardRead, target: .virtualClipboard),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
+
+        case "noca_clipboard_write":
+            guard let text = stringArg(arguments, keys: ["text"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'text' for noca_clipboard_write.")
+            }
+            return await NOCAExecutor.execute(
+                NOCAAction(kind: .clipboardWrite, target: .virtualClipboard, text: text),
+                allowUserDesktop: allowUserDesktop,
+                brainStore: brainStore
+            )
 
         default:
             return AgentToolResult(success: false, output: "Unknown tool '\(toolName)'.")

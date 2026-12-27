@@ -56,9 +56,9 @@ public enum ConnectorID: String, CaseIterable, Codable, Identifiable, Sendable {
 
     public var defaultEnabled: Bool {
         switch self {
-        case .browserExtension, .browserData, .localMacData, .screenVision:
+        case .browserData, .localMacData:
             return true
-        case .calendar, .reminders, .gmail, .googleDrive:
+        case .browserExtension, .screenVision, .calendar, .reminders, .gmail, .googleDrive:
             return false
         }
     }

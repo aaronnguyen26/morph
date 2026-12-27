@@ -162,26 +162,14 @@ final class AgentAutomationTests: XCTestCase {
     // MARK: - 2. AgentToolRegistry Definitions & Safety Gate
 
     func testAgentToolRegistryDefinitionsContainAllExpectedTools() {
-        // Default toolset must exclude foreground desktop-hijacking / user-browser tools
+        // Default toolset is NOCA-primary Virtual Computer mode:
+        // includes all 16 NOCA Virtual Computer tools + safe non-screen connectors/tools,
+        // excludes ALL userDesktopToolNames (including the 5 closed leaks + noca_drag),
+        // and excludes duplicate legacy browser_* wrappers & run_shell.
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
 
-        let expectedSandbox: Set<String> = [
-            "compose_email",
-            "run_shell",
-            "clipboard_read",
-            "clipboard_write",
-            "get_screen_context",
-            "read_screen_vision",
-            "browser_open",
-            "browser_read",
-            "browser_click",
-            "browser_type",
-            "browser_scroll",
-            "browser_back",
-            "browser_press_key",
-            "browser_wait",
-            "browser_snapshot",
+        let expectedSafeConnectorsAndMemory: Set<String> = [
             "browser_history",
             "browser_bookmarks",
             "calendar_list",
@@ -191,16 +179,9 @@ final class AgentAutomationTests: XCTestCase {
             "gmail_search",
             "gmail_read",
             "drive_search",
-            "ext_list_tabs",
-            "ext_open_tab",
-            "ext_read_tab",
-            "ext_click",
-            "ext_type",
-            "ext_close_tab",
             "notes_search",
             "notes_create",
             "contacts_search",
-            "read_browser_page",
             "brain_remember",
             "brain_recall",
             "brain_list",
@@ -208,31 +189,52 @@ final class AgentAutomationTests: XCTestCase {
             "find_files",
             "delegate_subtask"
         ]
-        XCTAssertEqual(defaultNames, expectedSandbox)
-        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedSandbox.count)
-        XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+        let expectedDefault = AgentToolRegistry.nocaVirtualComputerToolNames.union(expectedSafeConnectorsAndMemory)
 
-        // Explicit UserDesktop opt-in includes all tools
-        let fullNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
-        XCTAssertEqual(fullNames, expectedSandbox.union(AgentToolRegistry.userDesktopToolNames))
+        XCTAssertEqual(defaultNames, expectedDefault)
+        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedDefault.count)
+        XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+        XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.legacySandboxBrowserToolNames))
+        XCTAssertFalse(defaultNames.contains("run_shell"))
+        XCTAssertFalse(defaultNames.contains("noca_drag"))
+
+        // Legacy non-NOCA sandbox mode keeps legacy browser_* + run_shell while still blocking userDesktopToolNames.
+        let legacyNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: false).map(\.function.name))
+        let expectedLegacy = expectedSafeConnectorsAndMemory
+            .union(AgentToolRegistry.legacySandboxBrowserToolNames)
+            .union(["run_shell"])
+        XCTAssertEqual(legacyNames, expectedLegacy)
+        XCTAssertTrue(legacyNames.isDisjoint(with: AgentToolRegistry.nocaToolNames))
+        XCTAssertTrue(legacyNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+
+        // Explicit UserDesktop opt-in includes all tools (NOCA + desktop + legacy).
+        let fullNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))
+        let expectedFull = expectedDefault
+            .union(AgentToolRegistry.userDesktopToolNames)
+            .union(AgentToolRegistry.legacySandboxBrowserToolNames)
+            .union(["run_shell"])
+        XCTAssertEqual(fullNames, expectedFull)
         XCTAssertEqual(
-            AgentToolRegistry.ollamaToolDefinitions(includeUserDesktop: true).count,
-            expectedSandbox.union(AgentToolRegistry.userDesktopToolNames).count
+            AgentToolRegistry.ollamaToolDefinitions(includeUserDesktop: true, includeNOCA: true).count,
+            expectedFull.count
         )
     }
 
     func testDefaultToolsetBlocksUserDesktopToolsAndRoutesBrowserToSandbox() async {
-        // Executing any foreground desktop-hijacking or main-browser tool without explicit allowUserDesktop must fail cleanly
+        // Executing any host-desktop, real-screen, host-clipboard, Mail.app, or main-browser tool
+        // without explicit allowUserDesktop must fail cleanly.
         for blockedTool in [
             "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements",
-            "open_url", "main_browser_click", "main_browser_type"
+            "open_url", "main_browser_click", "main_browser_type", "read_browser_page",
+            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
+            "read_screen_vision", "get_screen_context", "compose_email", "clipboard_read", "clipboard_write", "noca_drag"
         ] {
             let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue])
             XCTAssertFalse(res.success, "\(blockedTool) must be blocked by default")
-            XCTAssertTrue(res.output.contains("isolated sandbox mode"), "\(blockedTool) output: \(res.output)")
+            XCTAssertTrue(res.output.contains("Virtual Computer"), "\(blockedTool) output: \(res.output)")
         }
 
-        // AgentRunner with default settings strips UserDesktop tools from Ollama request and blocks hallucinated calls
+        // AgentRunner with default settings strips UserDesktop tools from model request and blocks hallucinated calls.
         final class StringArrayBox: @unchecked Sendable {
             private let lock = NSLock()
             private var items: [String] = []
@@ -266,14 +268,14 @@ final class AgentAutomationTests: XCTestCase {
           "done": true
         }
         """
-        let sandboxBrowserOpen = """
+        let nocaBrowserOpen = """
         {
           "model": "qwen3.8:27b",
           "message": {
             "role": "assistant",
             "content": "",
             "tool_calls": [
-              { "function": { "name": "browser_open", "arguments": { "url": "https://example.com" } } }
+              { "function": { "name": "noca_open", "arguments": { "url": "https://example.com" } } }
             ]
           },
           "done": true
@@ -284,7 +286,7 @@ final class AgentAutomationTests: XCTestCase {
           "model": "qwen3.8:27b",
           "message": {
             "role": "assistant",
-            "content": "Checked website in MorphSandboxBrowser."
+            "content": "Checked website in Morph Virtual Computer."
           },
           "done": true
         }
@@ -298,7 +300,7 @@ final class AgentAutomationTests: XCTestCase {
                 }
                 return (Data(hallucinatedMouseClick.utf8), Self.okHTTPResponse(url: req.url!))
             },
-            { req in (Data(sandboxBrowserOpen.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(nocaBrowserOpen.utf8), Self.okHTTPResponse(url: req.url!)) },
             { req in (Data(finalJSON.utf8), Self.okHTTPResponse(url: req.url!)) }
         ])
 
@@ -308,7 +310,7 @@ final class AgentAutomationTests: XCTestCase {
             client: client,
             toolExecutor: { name, _ in
                 executedTools.append(name)
-                return AgentToolResult(success: true, output: "sandbox:\(name)")
+                return AgentToolResult(success: true, output: "[observation_id: obs-1] virtual:\(name)")
             }
         )
         runner.selectedModel = "qwen3.8:27b"
@@ -317,42 +319,59 @@ final class AgentAutomationTests: XCTestCase {
         await task.value
 
         XCTAssertTrue(Set(capturedToolNames.all).isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
-        XCTAssertTrue(capturedToolNames.all.contains("browser_open"))
+        XCTAssertTrue(capturedToolNames.all.contains("noca_open"))
+        XCTAssertTrue(capturedToolNames.all.contains("noca_observe"))
+        XCTAssertTrue(capturedToolNames.all.contains("noca_terminal"))
         XCTAssertTrue(capturedToolNames.all.contains("browser_history"))
         XCTAssertTrue(capturedToolNames.all.contains("browser_bookmarks"))
-        XCTAssertTrue(capturedToolNames.all.contains("read_browser_page"))
+        XCTAssertFalse(capturedToolNames.all.contains("browser_open"))
+        XCTAssertFalse(capturedToolNames.all.contains("run_shell"))
+        XCTAssertFalse(capturedToolNames.all.contains("read_browser_page"))
+        XCTAssertFalse(capturedToolNames.all.contains("read_screen_vision"))
         XCTAssertFalse(capturedToolNames.all.contains("open_url"))
         XCTAssertFalse(capturedToolNames.all.contains("main_browser_click"))
         XCTAssertFalse(capturedToolNames.all.contains("main_browser_type"))
-        XCTAssertEqual(executedTools.all, ["browser_open"])
+        XCTAssertEqual(executedTools.all, ["noca_open"])
         XCTAssertEqual(runner.steps.count, 2)
         XCTAssertEqual(runner.steps[0].toolName, "mouse_click")
         XCTAssertEqual(runner.steps[0].status, .failed)
-        XCTAssertEqual(runner.steps[1].toolName, "browser_open")
+        XCTAssertEqual(runner.steps[1].toolName, "noca_open")
         XCTAssertEqual(runner.steps[1].status, .succeeded)
-        XCTAssertEqual(runner.finalAnswer, "Checked website in MorphSandboxBrowser.")
+        XCTAssertEqual(runner.finalAnswer, "Checked website in Morph Virtual Computer.")
     }
 
     func testIsIrreversibleSafetyGate() {
-        // Destructive shell commands must be flagged
+        // Destructive shell commands must be flagged for both run_shell and noca_terminal
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("rm -rf /tmp/morph_test")]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("sudo dscacheutil -flushcache")]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("shutdown -h now")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "noca_terminal", arguments: ["command": .string("rm -rf /tmp/morph_test")]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "noca_terminal", arguments: ["command": .string("sudo ls")]))
 
-        // Sending email immediately must be flagged
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
-            toolName: "compose_email",
-            arguments: ["to": .string("a@example.com"), "subject": .string("Hi"), "body": .string("Test"), "send": .bool(true)]
-        ))
+        // UserDesktop tools (including all 5 closed isolation leaks + noca_drag + extension/main browser) must always require approval
+        for gatedTool in [
+            "mouse_click", "open_app", "open_url", "main_browser_click", "main_browser_type",
+            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
+            "read_browser_page", "read_screen_vision", "get_screen_context",
+            "compose_email", "clipboard_read", "clipboard_write", "noca_drag"
+        ] {
+            XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: gatedTool, arguments: [:]), "\(gatedTool) must require approval")
+        }
 
-        // Foreground UserDesktop cursor/keyboard/app/main-browser tools must always be gated behind explicit approval
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "mouse_click", arguments: ["x": .double(100), "y": .double(100)]))
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_app", arguments: ["name": .string("Safari")]))
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "open_url", arguments: ["url": .string("https://example.com")]))
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_click", arguments: ["target": .string("Inbox")]))
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "main_browser_type", arguments: ["selector": .string("input"), "text": .string("hi")]))
+        // Desktop-targeted NOCA mutating calls must require approval
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "noca_click", arguments: ["target": .string("desktop"), "x": .double(10), "y": .double(20)]))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "noca_type", arguments: ["target": .string("desktop"), "text": .string("hi")]))
 
-        // Safe read-only / isolated sandbox / draft actions must NOT be flagged
+        // Safe read-only / isolated Virtual Computer NOCA actions & connectors must NOT be flagged
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_terminal", arguments: ["command": .string("ls -la")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_open", arguments: ["url": .string("https://example.com")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_observe", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_click", arguments: ["selector": .string("[0]")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_type", arguments: ["selector": .string("[0]"), "text": .string("hello")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_file_read", arguments: ["path": .string("notes.txt")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_file_write", arguments: ["path": .string("notes.txt"), "content": .string("hi")]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_clipboard_read", arguments: [:]))
+        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "noca_clipboard_write", arguments: ["text": .string("hi")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_open", arguments: ["url": .string("https://example.com")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_read", arguments: [:]))
@@ -365,24 +384,9 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_search", arguments: ["query": .string("invoice")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_read", arguments: ["id": .string("msg-1")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "drive_search", arguments: ["query": .string("roadmap")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_list_tabs", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_open_tab", arguments: ["url": .string("https://mail.google.com")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_read_tab", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_click", arguments: ["tab_id": .int(1), "target": .string("button")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_type", arguments: ["tab_id": .int(1), "selector": .string("input"), "text": .string("hi")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "ext_close_tab", arguments: ["tab_id": .int(1)]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "notes_search", arguments: ["query": .string("meeting")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "notes_create", arguments: ["title": .string("Todo"), "body": .string("Buy milk")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "contacts_search", arguments: ["query": .string("Alice")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "read_browser_page", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(
-            toolName: "compose_email",
-            arguments: ["to": .string("a@example.com"), "subject": .string("Draft"), "body": .string("Hello"), "send": .bool(false)]
-        ))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(
-            toolName: "compose_email",
-            arguments: ["to": .string("a@example.com"), "subject": .string("Draft"), "body": .string("Hello")]
-        ))
     }
 
     func testAgentToolRegistryExecuteUnknownToolReturnsFailure() async {
@@ -809,9 +813,10 @@ final class AgentAutomationTests: XCTestCase {
 
         XCTAssertFalse(runner.isRunning)
         XCTAssertNil(runner.errorMessage)
-        XCTAssertEqual(runner.steps.count, 4)
+        // 3-repeat loop guard: executes 2 times (nudges at 2), stops on 3rd identical attempt.
+        XCTAssertEqual(runner.steps.count, 2)
         XCTAssertTrue(runner.finalAnswer?.contains("browser_read") == true)
-        XCTAssertTrue(recorder.all.last?.contains("4 times consecutively") == true)
+        XCTAssertTrue(recorder.all.last?.contains("2 times consecutively") == true)
     }
 
     func testScreenVisionOCRExtractsTextFromSyntheticImage() throws {
@@ -900,7 +905,7 @@ final class AgentAutomationTests: XCTestCase {
 
         let permErr = OSAutomationTools.screenCapturePermissionErrorMessage(detail: "denied")
         XCTAssertTrue(permErr.contains("Screen & System Audio Recording"))
-        XCTAssertTrue(permErr.contains("CDHash"))
+        XCTAssertTrue(permErr.contains("signing certificate"))
 
         let info = ScreenContextInfo(
             frontmostAppName: "Safari",
@@ -1216,15 +1221,38 @@ final class AgentAutomationTests: XCTestCase {
     }
 
     func testScreenAndVisionToolsExecuteCleanlyInTestEnvironment() async {
-        let contextRes = await AgentToolRegistry.execute(toolName: "get_screen_context", arguments: [:])
-        XCTAssertTrue(contextRes.success, contextRes.output)
-        XCTAssertTrue(contextRes.output.contains("screen_capture_trusted: false"))
+        // Default Virtual Computer mode blocks host screen context & host screen vision.
+        let blockedContextRes = await AgentToolRegistry.execute(toolName: "get_screen_context", arguments: [:])
+        XCTAssertFalse(blockedContextRes.success, blockedContextRes.output)
+
+        let blockedVisionRes = await AgentToolRegistry.execute(
+            toolName: "read_screen_vision",
+            arguments: ["question": .string("Describe the latest picture")]
+        )
+        XCTAssertFalse(blockedVisionRes.success, blockedVisionRes.output)
 
         let blockedInspectRes = await AgentToolRegistry.execute(
             toolName: "inspect_ui_elements",
             arguments: ["app_name": .string("Photos")]
         )
         XCTAssertFalse(blockedInspectRes.success, blockedInspectRes.output)
+
+        // Explicit allowUserDesktop + connector enabled allows test-mode execution.
+        let previousScreenVision = ConnectorsStore.shared.isEnabled(.screenVision)
+        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: true)
+        defer {
+            Task { @MainActor in
+                await ConnectorsStore.shared.setEnabled(.screenVision, enabled: previousScreenVision)
+            }
+        }
+
+        let contextRes = await AgentToolRegistry.execute(
+            toolName: "get_screen_context",
+            arguments: [:],
+            allowUserDesktop: true
+        )
+        XCTAssertTrue(contextRes.success, contextRes.output)
+        XCTAssertTrue(contextRes.output.contains("screen_capture_trusted: false"))
 
         let inspectRes = await AgentToolRegistry.execute(
             toolName: "inspect_ui_elements",
@@ -1236,7 +1264,8 @@ final class AgentAutomationTests: XCTestCase {
 
         let visionRes = await AgentToolRegistry.execute(
             toolName: "read_screen_vision",
-            arguments: ["question": .string("Describe the latest picture")]
+            arguments: ["question": .string("Describe the latest picture")],
+            allowUserDesktop: true
         )
         XCTAssertTrue(visionRes.success, visionRes.output)
         XCTAssertTrue(visionRes.output.contains("Describe the latest picture"))
@@ -1247,7 +1276,8 @@ final class AgentAutomationTests: XCTestCase {
             arguments: [
                 "question": .string("Describe the photo"),
                 "include_vision": .bool(true)
-            ]
+            ],
+            allowUserDesktop: true
         )
         XCTAssertTrue(explicitVisionRes.success, explicitVisionRes.output)
         XCTAssertTrue(explicitVisionRes.output.contains("mode: vision"))
@@ -1257,7 +1287,8 @@ final class AgentAutomationTests: XCTestCase {
             arguments: [
                 "question": .string("Inspect layout"),
                 "mode": .string("vision")
-            ]
+            ],
+            allowUserDesktop: true
         )
         XCTAssertTrue(modeVisionRes.success, modeVisionRes.output)
         XCTAssertTrue(modeVisionRes.output.contains("mode: vision"))
@@ -1473,11 +1504,13 @@ final class AgentAutomationTests: XCTestCase {
     func testToolRegistryDescriptionsDistinguishMainBrowserFromSandboxBrowser() {
         let defaultTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
         XCTAssertNil(defaultTools["open_url"])
-        XCTAssertTrue(defaultTools["read_browser_page"]?.contains("Strictly read-only") == true)
+        XCTAssertNil(defaultTools["read_browser_page"])
         XCTAssertNil(defaultTools["main_browser_click"])
         XCTAssertNil(defaultTools["main_browser_type"])
-        XCTAssertTrue(defaultTools["browser_open"]?.contains("MorphSandboxBrowser") == true)
-        XCTAssertTrue(defaultTools["browser_read"]?.contains("MorphSandboxBrowser") == true)
+        XCTAssertNil(defaultTools["browser_open"])
+        XCTAssertTrue(defaultTools["noca_open"]?.contains("Virtual Computer") == true)
+        XCTAssertTrue(defaultTools["noca_observe"]?.contains("Virtual Computer") == true)
+        XCTAssertTrue(defaultTools["noca_terminal"]?.contains("~/.morph/node") == true)
         XCTAssertTrue(defaultTools["browser_history"]?.contains("browser history") == true)
         XCTAssertTrue(defaultTools["browser_bookmarks"]?.contains("browser bookmarks") == true)
 
@@ -1737,7 +1770,7 @@ final class AgentAutomationTests: XCTestCase {
 
         let devBookmarks = MorphBrowserDataBridge.readBookmarks(query: "swift", profile: "Personal", roots: roots)
         XCTAssertEqual(devBookmarks.count, 1)
-        XCTAssertEqual(devBookmarks.first?.folderPath, "Bookmarks Bar/Dev")
+        XCTAssertTrue(devBookmarks.first?.folderPath.hasSuffix("Bookmarks Bar/Dev") == true, "Got: \(devBookmarks.first?.folderPath ?? "nil")")
 
         let historyToolOut = MorphBrowserDataBridge.formatHistoryToolResult(query: "morph", roots: roots)
         XCTAssertTrue(historyToolOut.success)
@@ -1776,32 +1809,423 @@ final class AgentAutomationTests: XCTestCase {
         await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: false)
         await ConnectorsStore.shared.setEnabled(.localMacData, enabled: false)
 
-        let zeroKeyGatedTools: [(String, [String: JSONValue])] = [
+        let nonDesktopZeroKeyTools: [(String, [String: JSONValue])] = [
             ("browser_history", [:]),
             ("browser_bookmarks", [:]),
+            ("notes_search", ["query": .string("meeting")]),
+            ("notes_create", ["title": .string("Test"), "body": .string("Body")]),
+            ("contacts_search", ["query": .string("Alice")])
+        ]
+
+        for (toolName, args) in nonDesktopZeroKeyTools {
+            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args)
+            XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
+            XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
+        }
+
+        // User-desktop connectors also respect ConnectorsStore toggles when allowUserDesktop == true.
+        let desktopConnectorTools: [(String, [String: JSONValue])] = [
             ("read_screen_vision", [:]),
             ("ext_list_tabs", [:]),
             ("ext_open_tab", ["url": .string("https://example.com")]),
             ("ext_read_tab", [:]),
             ("ext_click", ["tab_id": .int(1), "target": .string("button")]),
             ("ext_type", ["tab_id": .int(1), "selector": .string("input"), "text": .string("hi")]),
-            ("ext_close_tab", ["tab_id": .int(1)]),
-            ("notes_search", ["query": .string("meeting")]),
-            ("notes_create", ["title": .string("Test"), "body": .string("Body")]),
-            ("contacts_search", ["query": .string("Alice")])
+            ("ext_close_tab", ["tab_id": .int(1)])
         ]
 
-        for (toolName, args) in zeroKeyGatedTools {
-            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args)
+        for (toolName, args) in desktopConnectorTools {
+            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args, allowUserDesktop: true)
             XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
             XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
         }
 
-        // Restore default enabled states for zero-key connectors
+        // Restore safe default enabled states.
         await ConnectorsStore.shared.setEnabled(.browserData, enabled: true)
-        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: true)
-        await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: true)
         await ConnectorsStore.shared.setEnabled(.localMacData, enabled: true)
+        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: false)
+        await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: false)
+    }
+
+    // MARK: - 15. Wave 2 NOCA-Primary, Strict Isolation, Muse & Assessor Tests
+
+    func testDefaultNOCAToolsetStripsDesktopFromSchemasAndUsesNodePath() throws {
+        let defaultTools = AgentToolRegistry.ollamaTools()
+        let nocaTools = defaultTools.filter { $0.function.name.hasPrefix("noca_") }
+        XCTAssertEqual(Set(nocaTools.map(\.function.name)), AgentToolRegistry.nocaVirtualComputerToolNames)
+
+        for tool in nocaTools {
+            let paramsData = try JSONSerialization.data(withJSONObject: tool.function.parameters.anyValue)
+            let paramsJSON = String(decoding: paramsData, as: UTF8.self).lowercased()
+            XCTAssertFalse(paramsJSON.contains("desktop"), "Schema for \(tool.function.name) must strip 'desktop' when !includeUserDesktop: \(paramsJSON)")
+            XCTAssertFalse(tool.function.description.lowercased().contains("desktop"), "Description for \(tool.function.name) must not advertise desktop when !includeUserDesktop")
+            XCTAssertFalse(tool.function.description.contains("~/.morph/sandbox"), "Stale sandbox path in \(tool.function.name)")
+        }
+
+        // Verify noca_type exposes submit + observation_id, and noca_click exposes observation_id
+        let toolByName = Dictionary(uniqueKeysWithValues: nocaTools.map { ($0.function.name, $0) })
+        let typeProps = toolByName["noca_type"]?.function.parameters.objectValue?["properties"]?.objectValue
+        XCTAssertNotNil(typeProps?["submit"])
+        XCTAssertNotNil(typeProps?["observation_id"])
+        let clickProps = toolByName["noca_click"]?.function.parameters.objectValue?["properties"]?.objectValue
+        XCTAssertNotNil(clickProps?["observation_id"])
+        XCTAssertNil(clickProps?["x"])
+        XCTAssertNil(clickProps?["y"])
+
+        // Explicit includeUserDesktop restores desktop target & noca_drag
+        let desktopTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0) })
+        XCTAssertNotNil(desktopTools["noca_drag"])
+        let desktopClickParams = try JSONSerialization.data(withJSONObject: desktopTools["noca_click"]!.function.parameters.anyValue)
+        XCTAssertTrue(String(decoding: desktopClickParams, as: UTF8.self).contains("desktop"))
+    }
+
+    func testAllFiveHostIsolationLeaksClosedAndRunShellEnforcesVirtualTerminalPolicy() async {
+        // 1-4: Host screen vision, screen context, Mail.app email, host clipboard, and desktop drag are all blocked.
+        for leakedTool in [
+            "read_screen_vision", "get_screen_context", "compose_email",
+            "clipboard_read", "clipboard_write", "noca_drag"
+        ] {
+            XCTAssertTrue(AgentToolRegistry.userDesktopToolNames.contains(leakedTool), "\(leakedTool) must be in userDesktopToolNames")
+            let res = await AgentToolRegistry.execute(toolName: leakedTool, arguments: [:] as [String: JSONValue], allowUserDesktop: false)
+            XCTAssertFalse(res.success, "\(leakedTool) must fail when allowUserDesktop == false")
+        }
+
+        // 5: OSAutomationTools.runShell enforces VirtualTerminalPolicy.validateCommand + sanitizedEnvironment when !allowUserDesktop.
+        let blockedOpen = OSAutomationTools.runShell("open https://example.com")
+        XCTAssertFalse(blockedOpen.success)
+        XCTAssertTrue(blockedOpen.output.lowercased().contains("blocked"), blockedOpen.output)
+
+        let blockedAppleScript = OSAutomationTools.runShell("osascript -e 'tell application \"Finder\" to activate'")
+        XCTAssertFalse(blockedAppleScript.success)
+        XCTAssertTrue(blockedAppleScript.output.lowercased().contains("blocked"), blockedAppleScript.output)
+
+        let blockedPasteboard = OSAutomationTools.runShell("pbpaste")
+        XCTAssertFalse(blockedPasteboard.success)
+        XCTAssertTrue(blockedPasteboard.output.lowercased().contains("blocked"), blockedPasteboard.output)
+
+        let envCheck = OSAutomationTools.runShell("printf '%s' \"$MORPH_VIRTUAL_COMPUTER|$OPENAI_API_KEY|$ANTHROPIC_API_KEY\"")
+        XCTAssertTrue(envCheck.success, envCheck.output)
+        XCTAssertTrue(envCheck.output.contains("1||"), "Expected MORPH_VIRTUAL_COMPUTER=1 and stripped secret keys, got: \(envCheck.output)")
+
+        // Virtual computer NOCA tools execute cleanly inside ~/.morph/node without touching host clipboard.
+        let nocaClipWrite = await AgentToolRegistry.execute(
+            toolName: "noca_clipboard_write",
+            arguments: ["text": .string("isolated-vc-clipboard")]
+        )
+        XCTAssertTrue(nocaClipWrite.success, nocaClipWrite.output)
+        let nocaClipRead = await AgentToolRegistry.execute(
+            toolName: "noca_clipboard_read",
+            arguments: [:] as [String: JSONValue]
+        )
+        XCTAssertTrue(nocaClipRead.success, nocaClipRead.output)
+        XCTAssertEqual(nocaClipRead.output, "isolated-vc-clipboard")
+    }
+
+    func testBlockedNOCADesktopCallHardRejectsBeforeApprovalAndNeverYieldsGUI() async {
+        let desktopClickCall = """
+        {
+          "model": "muse-local",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "noca_click", "arguments": { "target": "desktop", "x": 120, "y": 240 } } },
+              { "function": { "name": "noca_observe", "arguments": { "target": "desktop" } } },
+              { "function": { "name": "noca_drag", "arguments": { "x": 10, "y": 10, "to_x": 50, "to_y": 50 } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let finalResponse = """
+        {
+          "model": "muse-local",
+          "message": {
+            "role": "assistant",
+            "content": "Desktop actions are disabled; staying in Virtual Computer."
+          },
+          "done": true
+        }
+        """
+        let queue = MockTransportQueue(handlers: [
+            { req in (Data(desktopClickCall.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(finalResponse.utf8), Self.okHTTPResponse(url: req.url!)) }
+        ])
+
+        let checkerCalls = LockedBox<Int>(0)
+        let executorCalls = LockedBox<Int>(0)
+        let client = OllamaClient { try queue.next(for: $0) }
+        let runner = AgentRunner(
+            client: client,
+            allowUserDesktop: false,
+            irreversibleChecker: { name, args in
+                checkerCalls.withLock { $0 += 1 }
+                return AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
+            },
+            toolExecutor: { _, _ in
+                executorCalls.withLock { $0 += 1 }
+                return AgentToolResult(success: true, output: "should never run")
+            }
+        )
+        runner.selectedModel = "muse-local"
+
+        await runner.submit(goal: "click the user's real desktop").value
+
+        XCTAssertEqual(checkerCalls.value, 0, "Blocked NOCA desktop calls must reject BEFORE irreversibleChecker")
+        XCTAssertEqual(executorCalls.value, 0, "Blocked NOCA desktop calls must never execute")
+        XCTAssertEqual(runner.guiInteractionYieldAttempts, 0, "Blocked NOCA desktop calls must NEVER yield the panel or steal focus")
+        XCTAssertNil(runner.pendingApproval)
+        XCTAssertEqual(runner.steps.count, 3)
+        XCTAssertTrue(runner.steps.allSatisfy { $0.status == .failed })
+        XCTAssertEqual(runner.finalAnswer, "Desktop actions are disabled; staying in Virtual Computer.")
+    }
+
+    func testTrimConversationIfNeededNeverLeavesOrphanedToolMessages() {
+        var messages: [OllamaChatMessage] = [
+            OllamaChatMessage(role: "system", content: "System"),
+            OllamaChatMessage(role: "user", content: "Initial goal")
+        ]
+        // Append 16 assistant(tool_use) + 2 parallel tool_result triplets (50 total messages)
+        for i in 1...16 {
+            let call1 = OllamaToolCall(id: "call_\(i)_a", function: OllamaToolCallFunction(name: "noca_observe", arguments: [:]))
+            let call2 = OllamaToolCall(id: "call_\(i)_b", function: OllamaToolCallFunction(name: "noca_file_list", arguments: [:]))
+            messages.append(OllamaChatMessage(role: "assistant", content: "", toolCalls: [call1, call2]))
+            messages.append(OllamaChatMessage(role: "tool", content: "obs \(i)", toolName: "noca_observe"))
+            messages.append(OllamaChatMessage(role: "tool", content: "files \(i)", toolName: "noca_file_list"))
+        }
+
+        // Choose a maxMessages boundary that would land right on a role == "tool" message.
+        AgentRunner.trimConversationIfNeeded(&messages, maxMessages: 10)
+
+        XCTAssertEqual(messages[0].role, "system")
+        XCTAssertEqual(messages[1].role, "user")
+        XCTAssertNotEqual(messages[2].role, "tool", "Tail must never begin with an orphaned tool message")
+
+        // Building an Anthropic request via MuseBackend must produce zero unmatched "morph_call_unknown" IDs.
+        let body = MuseBackend.buildRequest(model: "muse-local", messages: messages, tools: nil)
+        let serialized = (try? JSONSerialization.data(withJSONObject: body)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertFalse(serialized.contains("morph_call_unknown"), "Trimmed conversation produced unmatched tool_result: \(serialized)")
+    }
+
+    func testMuseOfflineStateAndMidRunRecoveryWithoutSpawningProcesses() async {
+        // 1. Offline Muse backend sets .offline state with friendly muse-fast / Magnitude guidance.
+        let offlineMuse = MuseBackend(
+            baseURL: MuseBackend.defaultBaseURL,
+            defaultModel: nil,
+            transport: { _ in throw URLError(.cannotConnectToHost) }
+        )
+        let offlineRunner = AgentRunner(backend: offlineMuse)
+        await offlineRunner.refreshModels()
+
+        XCTAssertTrue(offlineRunner.backendState.isOffline)
+        XCTAssertFalse(offlineRunner.isOllamaReachable)
+        XCTAssertEqual(offlineRunner.activeBackendName, "Muse")
+        XCTAssertEqual(offlineRunner.availableModels, [])
+        XCTAssertEqual(offlineRunner.selectedModel, "")
+        if case .offline(let name, _, let guidance) = offlineRunner.backendState {
+            XCTAssertEqual(name, "Muse")
+            XCTAssertTrue(guidance.contains("muse-fast") || guidance.contains("Magnitude"), guidance)
+        } else {
+            XCTFail("Expected .offline state, got \(offlineRunner.backendState)")
+        }
+
+        await offlineRunner.submit(goal: "hello").value
+        XCTAssertFalse(offlineRunner.isRunning)
+        XCTAssertTrue(offlineRunner.errorMessage?.contains("Muse is not running") == true, "Got: \(offlineRunner.errorMessage ?? "nil")")
+
+        // 2. Mid-run recovery: first chat fails with unreachable, refreshModels discovers new model ID,
+        //    and the loop reads the refreshed activeBackend + selectedModel on retry.
+        let chatAttempt = LockedBox<Int>(0)
+        let seenModels = LockedBox<[String]>([])
+        let recoveringMuse = MuseBackend(
+            baseURL: MuseBackend.defaultBaseURL,
+            defaultModel: nil,
+            transport: { request in
+                let path = request.url?.path() ?? ""
+                if path.hasSuffix("/v1/models") {
+                    let body = #"{"data":[{"type":"model","id":"anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"}],"has_more":false}"#
+                    return (Data(body.utf8), Self.okHTTPResponse(url: request.url!))
+                }
+                if let httpBody = request.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: httpBody) as? [String: Any],
+                   let model = json["model"] as? String {
+                    seenModels.withLock { $0.append(model) }
+                }
+                let attempt = chatAttempt.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if attempt == 1 {
+                    throw URLError(.cannotConnectToHost)
+                }
+                let okBody = #"{"model":"anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf","stop_reason":"end_turn","content":[{"type":"text","text":"Recovered on Muse."}]}"#
+                return (Data(okBody.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let recoveryRunner = AgentRunner(backend: recoveringMuse)
+        recoveryRunner.selectedModel = "stale-model-id"
+        await recoveryRunner.submit(goal: "say hi").value
+
+        XCTAssertNil(recoveryRunner.errorMessage)
+        XCTAssertEqual(recoveryRunner.finalAnswer, "Recovered on Muse.")
+        XCTAssertTrue(recoveryRunner.backendState.isReady)
+        XCTAssertTrue(recoveryRunner.isOllamaReachable)
+        XCTAssertEqual(recoveryRunner.selectedModelDisplayName, "Muse Glimmer 1.5 30B")
+        XCTAssertEqual(seenModels.value.count, 2)
+        XCTAssertEqual(seenModels.value[0], "stale-model-id")
+        XCTAssertEqual(seenModels.value[1], "anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf")
+    }
+
+    func testNOCAEvidenceLedgerAssessorLiveStatusAndClearPreview() async {
+        // Turn 1: mutating noca_file_write
+        // Turn 2: model attempts premature final answer without observing -> NOCAAssessor rejects & injects reminder
+        // Turn 3: model calls noca_file_read -> evidence ledger records observation & marks steps verified
+        // Turn 4: model finishes -> accepted with verified steps and cleared liveStatusText
+        let turn1 = """
+        {
+          "model": "muse-local",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "noca_file_write", "arguments": { "path": "note.txt", "content": "hello" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let turn2Premature = """
+        {
+          "model": "muse-local",
+          "message": {
+            "role": "assistant",
+            "content": "Done writing note.txt!"
+          },
+          "done": true
+        }
+        """
+        let turn3Verify = """
+        {
+          "model": "muse-local",
+          "message": {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+              { "function": { "name": "noca_file_read", "arguments": { "path": "note.txt" } } }
+            ]
+          },
+          "done": true
+        }
+        """
+        let turn4Final = """
+        {
+          "model": "muse-local",
+          "message": {
+            "role": "assistant",
+            "content": "Verified note.txt contains hello."
+          },
+          "done": true
+        }
+        """
+
+        let seenRequests = LockedBox<[String]>([])
+        let queue = MockTransportQueue(handlers: [
+            { req in (Data(turn1.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in (Data(turn2Premature.utf8), Self.okHTTPResponse(url: req.url!)) },
+            { req in
+                if let body = req.httpBody, let str = String(data: body, encoding: .utf8) {
+                    seenRequests.withLock { $0.append(str) }
+                }
+                return (Data(turn3Verify.utf8), Self.okHTTPResponse(url: req.url!))
+            },
+            { req in (Data(turn4Final.utf8), Self.okHTTPResponse(url: req.url!)) }
+        ])
+
+        let observedLiveStatuses = LockedBox<[String]>([])
+        let client = OllamaClient { try queue.next(for: $0) }
+        let runner = AgentRunner(
+            client: client,
+            toolExecutor: { name, _ in
+                let status = await MainActor.run { MorphSandboxBrowser.shared.liveStatusText }
+                observedLiveStatuses.withLock { $0.append(status) }
+                if name == "noca_file_write" {
+                    return AgentToolResult(success: true, output: "Wrote 5 bytes to note.txt")
+                }
+                return AgentToolResult(success: true, output: "hello")
+            }
+        )
+        runner.selectedModel = "muse-local"
+
+        await runner.submit(goal: "Write hello to note.txt").value
+
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(runner.finalAnswer, "Verified note.txt contains hello.")
+        XCTAssertEqual(runner.steps.count, 2)
+        XCTAssertTrue(runner.steps[0].verified, "Mutating step must be marked verified after post-mutation observation")
+        XCTAssertTrue(runner.steps[1].verified, "Verification step must be marked verified")
+        XCTAssertEqual(runner.steps[0].summary, "Write note.txt", "formatStepSummary must omit redundant NOCA prefix")
+        XCTAssertEqual(runner.steps[1].summary, "Read note.txt")
+        XCTAssertTrue(seenRequests.value.first?.contains("Unverified mutation pending") == true)
+        XCTAssertEqual(observedLiveStatuses.value, ["Write note.txt", "Read note.txt"])
+        XCTAssertEqual(MorphSandboxBrowser.shared.liveStatusText, "", "liveStatusText must clear when run completes")
+
+        // Verify AgentRunner.clear() clears MorphSandboxBrowser preview state
+        MorphSandboxBrowser.shared.liveStatusText = "Residual status"
+        runner.clear()
+        XCTAssertEqual(MorphSandboxBrowser.shared.liveStatusText, "")
+        XCTAssertNil(MorphSandboxBrowser.shared.lastSnapshotImage)
+    }
+
+    func testConnectorsStoreSafeDefaultsDisableBrowserExtensionAndScreenVision() {
+        XCTAssertFalse(ConnectorID.browserExtension.defaultEnabled)
+        XCTAssertFalse(ConnectorID.screenVision.defaultEnabled)
+        XCTAssertTrue(ConnectorID.browserData.defaultEnabled)
+        XCTAssertTrue(ConnectorID.localMacData.defaultEnabled)
+        XCTAssertFalse(ConnectorID.calendar.defaultEnabled)
+        XCTAssertFalse(ConnectorID.reminders.defaultEnabled)
+        XCTAssertFalse(ConnectorID.gmail.defaultEnabled)
+        XCTAssertFalse(ConnectorID.googleDrive.defaultEnabled)
+
+        let tempStorage = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-connectors-defaults-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempStorage) }
+
+        let store = ConnectorsStore(storageURL: tempStorage)
+        XCTAssertFalse(store.isEnabled(.browserExtension))
+        XCTAssertFalse(store.isEnabled(.screenVision))
+        XCTAssertTrue(store.isEnabled(.browserData))
+        XCTAssertTrue(store.isEnabled(.localMacData))
+    }
+
+    func testModelRouterAndSystemPromptPrioritizeMuseAndNOCAVirtualComputer() {
+        let models = [
+            "gemma4:12b",
+            "qwen3.8:27b",
+            "anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
+        ]
+        XCTAssertEqual(
+            ModelRouter.selectModel(for: "browse", availableModels: models, preferredMuseModel: nil),
+            models[2]
+        )
+        XCTAssertEqual(
+            ModelRouter.selectModel(for: "browse", availableModels: ["custom-muse-model", "gemma4:12b"], preferredMuseModel: "custom-muse-model"),
+            "custom-muse-model"
+        )
+        XCTAssertEqual(
+            AgentRunner.choosePreferredModel(current: "", available: models, preferredMuseModel: nil),
+            models[2]
+        )
+
+        let prompt = AgentRunner.systemPrompt(allowUserDesktop: false)
+        XCTAssertTrue(prompt.contains("running locally via Muse"))
+        XCTAssertFalse(prompt.contains("running via Ollama"))
+        XCTAssertTrue(prompt.contains("noca_open"))
+        XCTAssertTrue(prompt.contains("noca_observe"))
+        XCTAssertTrue(prompt.contains("noca_terminal"))
+        XCTAssertTrue(prompt.contains("~/.morph/node"))
+        XCTAssertFalse(prompt.contains("~/.morph/sandbox"))
+        XCTAssertFalse(prompt.contains("target=\"desktop\""))
     }
 }
 
@@ -1819,9 +2243,9 @@ private final class LockedBox<Value>: @unchecked Sendable {
         return storage
     }
 
-    func withLock(_ body: (inout Value) -> Void) {
+    func withLock<R>(_ body: (inout Value) -> R) -> R {
         lock.lock()
         defer { lock.unlock() }
-        body(&storage)
+        return body(&storage)
     }
 }

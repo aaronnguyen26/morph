@@ -250,16 +250,23 @@ final class NOCATests: XCTestCase {
     }
 
     func testRegistryGatesNOCAToolsAndDesktopApproval() async {
-        XCTAssertTrue(AgentToolRegistry.ollamaTools().filter { AgentToolRegistry.nocaToolNames.contains($0.function.name) }.isEmpty)
-        let withNOCA = AgentToolRegistry.ollamaTools(includeNOCA: true)
-        XCTAssertTrue(AgentToolRegistry.nocaToolNames.isSubset(of: Set(withNOCA.map(\.function.name))))
+        let defaultNames = Set(AgentToolRegistry.ollamaTools().map(\.function.name))
+        XCTAssertTrue(AgentToolRegistry.nocaVirtualComputerToolNames.isSubset(of: defaultNames))
+        XCTAssertFalse(defaultNames.contains("noca_drag"))
+
+        let withoutNOCA = AgentToolRegistry.ollamaTools(includeNOCA: false)
+        XCTAssertTrue(withoutNOCA.filter { AgentToolRegistry.nocaToolNames.contains($0.function.name) }.isEmpty)
+
+        let withDesktop = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))
+        XCTAssertTrue(AgentToolRegistry.nocaToolNames.isSubset(of: withDesktop))
+
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(
             toolName: "noca_click",
             arguments: ["target": .string("desktop"), "x": .double(1), "y": .double(2)]
         ))
         XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "noca_click",
-            arguments: ["target": .string("sandbox"), "selector": .string("#go")]
+            arguments: ["target": .string("virtual_browser"), "selector": .string("#go")]
         ))
     }
 
