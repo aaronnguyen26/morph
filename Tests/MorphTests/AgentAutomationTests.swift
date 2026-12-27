@@ -963,7 +963,8 @@ final class AgentAutomationTests: XCTestCase {
         let frontmostBefore = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let browser = MorphSandboxBrowser()
 
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("morph_sandbox_test_\(UUID().uuidString)", isDirectory: true)
+        let nodeTmp = MorphMiniComputer.provisionNode().tmpURL
+        let tempDir = nodeTmp.appendingPathComponent("morph_sandbox_test_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -1634,7 +1635,7 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNotNil(browser.lastSnapshotImage)
         XCTAssertGreaterThan(browser.snapshotVersion, vAfterType)
 
-        let tempHTML = FileManager.default.temporaryDirectory
+        let tempHTML = MorphMiniComputer.provisionNode().tmpURL
             .appendingPathComponent("morph-open-test-\(UUID().uuidString).html")
         try html.write(to: tempHTML, atomically: true, encoding: .utf8)
         defer { try? FileManager.default.removeItem(at: tempHTML) }
@@ -2226,6 +2227,69 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(prompt.contains("~/.morph/node"))
         XCTAssertFalse(prompt.contains("~/.morph/sandbox"))
         XCTAssertFalse(prompt.contains("target=\"desktop\""))
+    }
+
+    func testMultiToolIdenticalCallNudgePreservesAnthropicRoleAlternation() async throws {
+        let turn1 = #"{"model":"muse-local","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_1","name":"noca_file_read","input":{"path":"a.txt"}}]}"#
+        let turn2Batch = #"{"model":"muse-local","stop_reason":"tool_use","content":[{"type":"tool_use","id":"call_2","name":"noca_file_read","input":{"path":"a.txt"}},{"type":"tool_use","id":"call_3","name":"noca_file_list","input":{"path":"."}}]}"#
+        let turn3Final = #"{"model":"muse-local","stop_reason":"end_turn","content":[{"type":"text","text":"Concluded after nudge."}]}"#
+
+        let capturedTurn3Messages = LockedBox<[[String: Any]]>([])
+        let callIndex = LockedBox<Int>(0)
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                let idx = callIndex.withLock { c -> Int in
+                    c += 1
+                    return c
+                }
+                if idx == 3,
+                   let body = request.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let msgs = json["messages"] as? [[String: Any]] {
+                    capturedTurn3Messages.withLock { $0 = msgs }
+                }
+                let reply: String
+                switch idx {
+                case 1: reply = turn1
+                case 2: reply = turn2Batch
+                default: reply = turn3Final
+                }
+                return (Data(reply.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let runner = AgentRunner(
+            toolExecutor: { name, _ in
+                AgentToolResult(success: true, output: "ok:\(name)")
+            },
+            backend: backend
+        )
+        runner.selectedModel = "muse-local"
+
+        await runner.submit(goal: "Read a.txt").value
+
+        XCTAssertNil(runner.errorMessage)
+        XCTAssertEqual(runner.finalAnswer, "Concluded after nudge.")
+
+        let msgs = capturedTurn3Messages.value
+        XCTAssertGreaterThanOrEqual(msgs.count, 3, "Expected turn 3 request messages to be captured")
+        if msgs.count >= 2 {
+            for i in 1..<msgs.count {
+                let prevRole = msgs[i - 1]["role"] as? String
+                let currRole = msgs[i]["role"] as? String
+                XCTAssertNotEqual(prevRole, currRole, "Anthropic messages must strictly alternate roles (index \(i - 1) & \(i) both \(currRole ?? "nil"))")
+            }
+        }
+
+        let lastUser = msgs.last
+        XCTAssertEqual(lastUser?["role"] as? String, "user")
+        let blocks = lastUser?["content"] as? [[String: Any]] ?? []
+        let blockTypes = blocks.compactMap { $0["type"] as? String }
+        XCTAssertEqual(blockTypes, ["tool_result", "tool_result", "text"])
+        let nudgeText = blocks.last?["text"] as? String ?? ""
+        XCTAssertTrue(nudgeText.contains("identical arguments"), "Expected identical-call nudge text, got: \(nudgeText)")
     }
 }
 

@@ -625,7 +625,7 @@ public struct ConnectorsSettingsView: View {
                     )
                 }
                 .padding(.leading, 40)
-            } else if isEnabled, let detailMessage = actionDetailMessage(for: status) {
+            } else if isEnabled, let detailMessage = actionDetailMessage(for: status, connector: connector) {
                 HStack(spacing: 8) {
                     Text(detailMessage)
                         .font(.system(size: 11))
@@ -671,10 +671,18 @@ public struct ConnectorsSettingsView: View {
         )
     }
 
-    private func actionDetailMessage(for status: ConnectorStatus) -> String? {
+    private func actionDetailMessage(for status: ConnectorStatus, connector: ConnectorID) -> String? {
         switch status {
         case .connected(let detail):
-            return detail.isEmpty ? nil : detail
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            if Self.zeroKeyConnectors.contains(connector) {
+                return nil
+            }
+            if trimmed.caseInsensitiveCompare(connector.displayName) == .orderedSame {
+                return nil
+            }
+            return trimmed
         case .needsSetup(let reason):
             return reason.isEmpty ? nil : reason
         case .error(let message):
@@ -737,7 +745,6 @@ public struct ConnectorsSettingsView: View {
                     .overlay(theme.hairlineSubtle)
 
                 oauthSetupSection
-                    .padding(.horizontal, 14)
                     .padding(.vertical, 11)
             }
         } label: {
@@ -754,9 +761,9 @@ public struct ConnectorsSettingsView: View {
                     .foregroundColor(store.googleAccountEmail != nil ? theme.textPrimary : theme.textTertiary)
                     .lineLimit(1)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 11)
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(theme.cardBackground)

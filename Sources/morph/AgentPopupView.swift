@@ -202,7 +202,7 @@ public struct AgentPopupView: View {
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundColor(theme.textSecondary)
 
-            Text("Muse is not running — start Muse (muse-fast or Magnitude) to run tasks")
+            Text("Muse is offline — run muse-fast or open Magnitude")
                 .font(.system(size: 11.5, weight: .regular))
                 .foregroundColor(theme.textSecondary)
                 .lineLimit(1)

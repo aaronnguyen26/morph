@@ -311,28 +311,47 @@ public enum MorphVirtualComputer {
 
         // Read pipe output asynchronously on a background queue to avoid deadlocking if output > pipe buffer.
         final class DataBox: @unchecked Sendable {
-            var data = Data()
+            private let lock = NSLock()
+            private var storage = Data()
+            func append(_ chunk: Data) {
+                lock.lock()
+                storage.append(chunk)
+                lock.unlock()
+            }
+            func snapshot() -> Data {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
         }
         let box = DataBox()
         let readGroup = DispatchGroup()
+        let readHandle = pipe.fileHandleForReading
         readGroup.enter()
         DispatchQueue.global(qos: .userInitiated).async {
-            box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            while true {
+                let chunk = readHandle.availableData
+                if chunk.isEmpty { break }
+                box.append(chunk)
+            }
             readGroup.leave()
         }
 
         let waitResult = finishedSemaphore.wait(timeout: .now() + clampedTimeout)
         if waitResult == .timedOut {
             process.terminate()
-            _ = finishedSemaphore.wait(timeout: .now() + 1.0)
-            readGroup.wait()
-            let partial = String(decoding: box.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if finishedSemaphore.wait(timeout: .now() + 0.5) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = finishedSemaphore.wait(timeout: .now() + 0.25)
+            }
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            let partial = String(decoding: box.snapshot(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             let suffix = partial.isEmpty ? "" : "\nPartial output:\n\(truncateOutput(partial))"
             return (false, "Virtual terminal command timed out after \(Int(clampedTimeout))s.\(suffix)")
         }
 
-        readGroup.wait()
-        let rawOutput = String(decoding: box.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        let rawOutput = String(decoding: box.snapshot(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         let output = rawOutput.isEmpty ? "(no output)" : truncateOutput(rawOutput)
         let exitCode = process.terminationStatus
         if exitCode == 0 {

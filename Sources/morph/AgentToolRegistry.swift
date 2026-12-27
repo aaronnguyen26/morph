@@ -1033,8 +1033,9 @@ public enum AgentToolRegistry {
         // and are safe; any desktop-targeted mutating action needs approval.
         if nocaToolNames.contains(toolName),
            toolName != "noca_observe", toolName != "noca_wait" {
-            let target = stringArg(arguments, keys: ["target"])?.lowercased() ?? "virtual_browser"
-            if target == "desktop" || toolName == "noca_drag" {
+            let target = stringArg(arguments, keys: ["target"])?.lowercased()
+            let surface = stringArg(arguments, keys: ["surface"])?.lowercased()
+            if target == "desktop" || surface == "desktop" || toolName == "noca_drag" {
                 return "NOCA desktop action '\(toolName)' controls the user's visible desktop and requires explicit approval."
             }
         }
@@ -1272,7 +1273,8 @@ public enum AgentToolRegistry {
             guard let target = stringArg(arguments, keys: ["target", "selector", "text"]) else {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'target' for browser_click.")
             }
-            let (ok, summary) = await MorphSandboxBrowser.shared.click(target: target)
+            let observationID = stringArg(arguments, keys: ["observation_id", "observationId"])
+            let (ok, summary) = await MorphSandboxBrowser.shared.click(target: target, observationID: observationID)
             return AgentToolResult(success: ok, output: summary)
 
         case "browser_type":
@@ -1281,7 +1283,8 @@ public enum AgentToolRegistry {
                 return AgentToolResult(success: false, output: "Missing required parameters ('selector', 'text') for browser_type.")
             }
             let submit = boolArg(arguments, keys: ["submit"]) ?? false
-            let (ok, summary) = await MorphSandboxBrowser.shared.typeText(selector: selector, text: text, submit: submit)
+            let observationID = stringArg(arguments, keys: ["observation_id", "observationId"])
+            let (ok, summary) = await MorphSandboxBrowser.shared.typeText(selector: selector, text: text, submit: submit, observationID: observationID)
             return AgentToolResult(success: ok, output: summary)
 
         case "browser_scroll":

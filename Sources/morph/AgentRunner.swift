@@ -673,6 +673,7 @@ public final class AgentRunner: ObservableObject {
                 )
             }
 
+            var pendingIdenticalCallNudge: String?
             for toolCall in toolCalls {
                 guard !Task.isCancelled else {
                     if isCurrentRootRun() { errorMessage = "Cancelled." }
@@ -927,13 +928,17 @@ public final class AgentRunner: ObservableObject {
                 )
 
                 if consecutiveIdenticalCalls == Self.identicalCallNudgeThreshold {
-                    messages.append(
-                        OllamaChatMessage(
-                            role: "user",
-                            content: "You have called `\(toolName)` with identical arguments \(consecutiveIdenticalCalls) times consecutively. Try a different tool or arguments, or summarize what you have observed and conclude."
-                        )
-                    )
+                    pendingIdenticalCallNudge = "You have called `\(toolName)` with identical arguments \(consecutiveIdenticalCalls) times consecutively. Try a different tool or arguments, or summarize what you have observed and conclude."
                 }
+            }
+
+            if let nudge = pendingIdenticalCallNudge {
+                messages.append(
+                    OllamaChatMessage(
+                        role: "user",
+                        content: nudge
+                    )
+                )
             }
         }
 
@@ -1070,10 +1075,9 @@ public final class AgentRunner: ObservableObject {
         if AgentToolRegistry.nocaToolNames.contains(toolName) {
             // noca_drag is desktop-only regardless of the target argument.
             if toolName == "noca_drag" { return true }
-            if let target = arguments["target"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-                return target == "desktop"
-            }
-            return false // default target is Virtual Computer
+            let target = arguments["target"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let surface = arguments["surface"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return target == "desktop" || surface == "desktop"
         }
         return isGUIInteractionTool(toolName)
     }

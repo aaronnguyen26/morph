@@ -341,4 +341,137 @@ final class VirtualComputerTests: XCTestCase {
         let drag = NOCAAction(kind: .drag, target: .virtualBrowser, x: 1, y: 2, toX: 3, toY: 4)
         XCTAssertNil(drag.toolCall())
     }
+
+    func testSandboxBrowserJailsSnapshotAndOpenFileURLs() async throws {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        _ = await browser.loadHTML("<html><head><title>Jailed</title></head><body>Hello</body></html>")
+
+        // Defect 1: unjailed captureSnapshot paths must be rejected and never written.
+        let desktopEscape = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Desktop/morph_jail_escape_\(UUID().uuidString).png")
+        let snapDesktop = await browser.captureSnapshot(toPath: "~/Desktop/\(desktopEscape.lastPathComponent)")
+        XCTAssertFalse(snapDesktop.ok, "captureSnapshot must reject ~/Desktop paths")
+        XCTAssertNil(snapDesktop.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: desktopEscape.path))
+
+        let snapTmp = await browser.captureSnapshot(toPath: "/tmp/morph_jail_escape_\(UUID().uuidString).png")
+        XCTAssertFalse(snapTmp.ok, "captureSnapshot must reject /tmp host paths")
+
+        let snapTraversal = await browser.captureSnapshot(toPath: "../../escape.png")
+        XCTAssertFalse(snapTraversal.ok, "captureSnapshot must reject .. traversal")
+
+        let jailedShotName = "jailed_shot_\(UUID().uuidString).png"
+        let snapJailed = await browser.captureSnapshot(toPath: jailedShotName)
+        XCTAssertTrue(snapJailed.ok, snapJailed.summary)
+        if let writtenPath = snapJailed.path {
+            defer { try? FileManager.default.removeItem(atPath: writtenPath) }
+            let canonicalNode = MorphMiniComputer.nodeHomeURL().resolvingSymlinksInPath().path
+            XCTAssertTrue(writtenPath.hasPrefix(canonicalNode), "Jailed snapshot path \(writtenPath) must stay inside \(canonicalNode)")
+            XCTAssertTrue(FileManager.default.fileExists(atPath: writtenPath))
+        }
+
+        // Defect 2: unjailed file:// URLs and host paths must be rejected in open().
+        let openFileEtc = await browser.open(urlString: "file:///etc/passwd")
+        XCTAssertFalse(openFileEtc.ok, "open() must reject file:///etc/passwd")
+        XCTAssertFalse(openFileEtc.summary.contains("root:"))
+
+        let openRawEtc = await browser.open(urlString: "/etc/passwd")
+        XCTAssertFalse(openRawEtc.ok, "open() must reject /etc/passwd")
+        XCTAssertFalse(openRawEtc.summary.contains("root:"))
+
+        let openTilde = await browser.open(urlString: "~/Desktop")
+        XCTAssertFalse(openTilde.ok, "open() must reject ~/Desktop")
+
+        // Jailed local HTML inside ~/.morph/node/tmp must still load cleanly.
+        let jailedHTML = MorphMiniComputer.provisionNode().tmpURL
+            .appendingPathComponent("jailed_open_\(UUID().uuidString).html")
+        try "<html><head><title>Inside Jail</title></head><body>Safe content</body></html>"
+            .write(to: jailedHTML, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: jailedHTML) }
+
+        let openJailed = await browser.open(urlString: jailedHTML.absoluteString)
+        XCTAssertTrue(openJailed.ok, openJailed.summary)
+        XCTAssertTrue(openJailed.summary.contains("Inside Jail"))
+    }
+
+    func testVirtualTerminalTimeoutWithPipeHoldingChildDoesNotHang() {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-term-timeout-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let start = Date()
+        let result = MorphVirtualComputer.runVirtualTerminal(
+            command: "echo started; (sleep 30) & sleep 30",
+            timeout: 1.0,
+            nodeHome: tempRoot
+        )
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertFalse(result.ok)
+        XCTAssertTrue(result.output.lowercased().contains("timed out"), result.output)
+        XCTAssertLessThan(elapsed, 6.0, "Timed-out virtual terminal with pipe-holding child must not hang (elapsed: \(elapsed)s)")
+    }
+
+    func testCompleteSignInHandoffRefreshesDOMWhenSignInHandoffURLIsNil() async throws {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let loginHTML = """
+        <!doctype html>
+        <html>
+          <head><title>Sign in</title></head>
+          <body>
+            <form>
+              <h1>Sign in to Example</h1>
+              <input type="email" placeholder="Email" />
+              <input type="password" placeholder="Password" />
+              <button type="submit">Sign in</button>
+            </form>
+          </body>
+        </html>
+        """
+        let loadRes = await browser.loadHTML(loginHTML)
+        XCTAssertTrue(loadRes.ok, loadRes.summary)
+        XCTAssertTrue(browser.needsUserSignIn, "Login form should set needsUserSignIn")
+        XCTAssertNil(browser.signInHandoffURLString, "Direct viewer navigation has nil signInHandoffURLString")
+
+        // Simulate user completing sign-in in-place without calling beginSignInHandoff().
+        _ = try await browser.evaluateJS("document.title = 'Dashboard'; document.body.innerHTML = '<h1>Welcome</h1><button>Sign out</button>';")
+        let signedIn = await browser.completeSignInHandoff()
+        XCTAssertTrue(signedIn, "completeSignInHandoff() must refresh DOM even when signInHandoffURLString is nil")
+        XCTAssertFalse(browser.needsUserSignIn)
+    }
+
+    func testViewerFrameStaysBelowSpotlightAndDoesNotInflateOnReopen() {
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let visible = NSRect(x: 0, y: 0, width: 1512, height: 945)
+        let spotlight = NSRect(x: 476, y: 768, width: 560, height: 99)
+
+        let firstFrame = MorphSandboxBrowser.resolvedInitialViewerFrame(
+            visibleFrame: visible,
+            spotlightFrame: spotlight,
+            savedFrameString: nil
+        )
+        XCTAssertLessThanOrEqual(firstFrame.maxY, spotlight.minY - 14.0, "Initial viewer outer frame must sit at least 14pt below Spotlight")
+
+        let firstContent = NSWindow.contentRect(forFrameRect: firstFrame, styleMask: styleMask)
+        let window1 = NSWindow(contentRect: firstContent, styleMask: styleMask, backing: .buffered, defer: false)
+        window1.setFrame(firstFrame, display: false)
+        XCTAssertEqual(window1.frame.height, firstFrame.height, accuracy: 0.5)
+        XCTAssertLessThanOrEqual(window1.frame.maxY, spotlight.minY - 14.0)
+
+        // Persist outer window.frame and reopen — must NOT grow by +28pt title bar or climb upward.
+        let saved = NSStringFromRect(window1.frame)
+        let reopenedFrame = MorphSandboxBrowser.resolvedInitialViewerFrame(
+            visibleFrame: visible,
+            spotlightFrame: spotlight,
+            savedFrameString: saved
+        )
+        let reopenedContent = NSWindow.contentRect(forFrameRect: reopenedFrame, styleMask: styleMask)
+        let window2 = NSWindow(contentRect: reopenedContent, styleMask: styleMask, backing: .buffered, defer: false)
+        window2.setFrame(reopenedFrame, display: false)
+
+        XCTAssertEqual(window2.frame.origin.x, window1.frame.origin.x, accuracy: 0.5)
+        XCTAssertEqual(window2.frame.origin.y, window1.frame.origin.y, accuracy: 0.5)
+        XCTAssertEqual(window2.frame.size.width, window1.frame.size.width, accuracy: 0.5)
+        XCTAssertEqual(window2.frame.size.height, window1.frame.size.height, accuracy: 0.5)
+    }
 }

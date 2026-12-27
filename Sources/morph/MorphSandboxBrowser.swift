@@ -332,6 +332,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if let existing = interactiveWindow {
             applyThemeAppearance(to: existing)
             if !MorphEnvironment.isTestingEnvironment {
+                NSApp.activate(ignoringOtherApps: true)
                 existing.makeKeyAndOrderFront(nil)
             }
             if let urlToOpen = normalizedInitialURL, hasInitialURL {
@@ -344,20 +345,23 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return
         }
 
-        let windowRect = resolvedInitialViewerFrame()
+        let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
+        let windowFrame = resolvedInitialViewerFrame()
+        let contentRect = NSWindow.contentRect(forFrameRect: windowFrame, styleMask: styleMask)
         let window = NSWindow(
-            contentRect: windowRect,
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            contentRect: contentRect,
+            styleMask: styleMask,
             backing: .buffered,
             defer: false
         )
+        window.setFrame(windowFrame, display: false)
         window.title = interactiveWindowTitle()
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 640, height: 420)
         window.delegate = self
         applyThemeAppearance(to: window)
 
-        let contentRoot = NSView(frame: NSRect(origin: .zero, size: windowRect.size))
+        let contentRoot = NSView(frame: NSRect(origin: .zero, size: contentRect.size))
 
         let headerView = VirtualComputerHeaderView(
             browser: self,
@@ -423,6 +427,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
         if !MorphEnvironment.isTestingEnvironment {
             window.alphaValue = 0.0
+            NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
             NSAnimationContext.runAnimationGroup { context in
                 context.duration = 0.15
@@ -436,35 +441,60 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         window.appearance = NSAppearance(named: MorphTheme.shared.isDark ? .darkAqua : .aqua)
     }
 
-    private func resolvedInitialViewerFrame() -> NSRect {
+    /// Resolves the outer window frame rect (including title bar) for the Virtual Computer viewer.
+    /// Kept as a pure static helper so frame persistence and Spotlight clearance are directly testable.
+    public static func resolvedInitialViewerFrame(
+        visibleFrame: NSRect?,
+        spotlightFrame: NSRect?,
+        savedFrameString: String?
+    ) -> NSRect {
         let defaultSize = NSSize(width: 1080, height: 700)
-        guard !MorphEnvironment.isTestingEnvironment else {
-            return NSRect(origin: .zero, size: defaultSize)
-        }
-        if let saved = UserDefaults.standard.string(forKey: Self.savedWindowFrameDefaultsKey) {
+        if let saved = savedFrameString {
             let parsed = NSRectFromString(saved)
             if parsed.width >= 640, parsed.height >= 420 {
                 return parsed
             }
         }
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        guard let visible = screen?.visibleFrame else {
+        guard let visible = visibleFrame else {
             return NSRect(origin: .zero, size: defaultSize)
         }
         let width = min(defaultSize.width, max(640, visible.width - 60))
-        let height = min(defaultSize.height, max(420, visible.height - 140))
+        let maxHeightBelowSpotlight: CGFloat
+        if let spotlight = spotlightFrame {
+            maxHeightBelowSpotlight = max(420, spotlight.minY - 14.0 - (visible.minY + 16.0))
+        } else {
+            maxHeightBelowSpotlight = max(420, visible.height - 140)
+        }
+        let height = min(defaultSize.height, min(max(420, visible.height - 140), maxHeightBelowSpotlight))
         let x = visible.midX - (width / 2.0)
 
-        // Position cleanly below Spotlight when open so toggling the eye never hides Spotlight.
+        // Position outer frame cleanly below Spotlight when open so toggling the eye never overlaps Spotlight.
         let y: CGFloat
-        if let spotlightPanel = MorphController.shared?.panel, spotlightPanel.isVisible {
-            let belowSpotlight = spotlightPanel.frame.minY - 14.0 - height
+        if let spotlight = spotlightFrame {
+            let belowSpotlight = spotlight.minY - 14.0 - height
             y = max(visible.minY + 16.0, min(belowSpotlight, visible.maxY - height - 16.0))
         } else {
-            // Slight downward offset from top to leave headroom for Spotlight.
             y = max(visible.minY + 24.0, visible.maxY - height - 96.0)
         }
         return NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
+    }
+
+    private func resolvedInitialViewerFrame() -> NSRect {
+        guard !MorphEnvironment.isTestingEnvironment else {
+            return NSRect(origin: .zero, size: NSSize(width: 1080, height: 700))
+        }
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let spotlightFrame: NSRect?
+        if let spotlightPanel = MorphController.shared?.panel, spotlightPanel.isVisible {
+            spotlightFrame = spotlightPanel.frame
+        } else {
+            spotlightFrame = nil
+        }
+        return Self.resolvedInitialViewerFrame(
+            visibleFrame: screen?.visibleFrame,
+            spotlightFrame: spotlightFrame,
+            savedFrameString: UserDefaults.standard.string(forKey: Self.savedWindowFrameDefaultsKey)
+        )
     }
 
     private func persistViewerFrameIfNeeded(_ window: NSWindow) {
@@ -506,14 +536,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// Returns whether the virtual computer now appears signed in.
     @discardableResult
     public func completeSignInHandoff() async -> Bool {
-        guard let urlString = signInHandoffURLString, !urlString.isEmpty else {
-            isSignInHandoffPending = false
-            return !needsUserSignIn
-        }
         isSignInHandoffPending = false
-        if MorphEnvironment.isTestingEnvironment {
-            return !needsUserSignIn
-        }
+        signInHandoffURLString = nil
         await flushPersistentStorage()
         await refreshSignInStateFromDOM()
         if !needsUserSignIn {
@@ -590,8 +614,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         let normalized: String
         if trimmed.contains("://") || trimmed.hasPrefix("about:") || trimmed.hasPrefix("data:") {
             normalized = trimmed
-        } else if trimmed.hasPrefix("/") {
-            normalized = URL(fileURLWithPath: trimmed).absoluteString
+        } else if trimmed.hasPrefix("/") || trimmed.hasPrefix("~") {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            normalized = URL(fileURLWithPath: expanded).absoluteString
         } else {
             normalized = "https://\(trimmed)"
         }
@@ -602,15 +627,33 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return (false, "Invalid or unsupported URL '\(urlString)'. Use http, https, file, about, or data URLs.")
         }
 
+        let targetURL: URL
+        if scheme == "file" {
+            if let host = url.host?.lowercased(), !host.isEmpty, host != "localhost" {
+                return (false, "Refused to open remote file URL '\(urlString)'.")
+            }
+            let filePath = url.path
+            guard !filePath.isEmpty else {
+                return (false, "Refused to open empty file URL '\(urlString)'.")
+            }
+            do {
+                targetURL = try MorphVirtualComputer.resolvePath(filePath)
+            } catch {
+                return (false, "Refused to open local file outside Morph's Virtual Computer jail (~/.morph/node/): \(error.localizedDescription)")
+            }
+        } else {
+            targetURL = url
+        }
+
         isShowingHomeScreen = false
         lastDialogMessage = nil
-        let navResult = await loadAndWait(url: url, timeoutSeconds: 12.0)
+        let navResult = await loadAndWait(url: targetURL, timeoutSeconds: 12.0)
         if case .failure(let error) = navResult {
-            let currentURL = webView.url?.absoluteString ?? normalized
+            let currentURL = webView.url?.absoluteString ?? targetURL.absoluteString
             return (false, "Failed to load \(currentURL): \(error.localizedDescription)")
         }
 
-        let summary = await extractPageSummary(maxTextLength: 1500, fallbackURL: normalized)
+        let summary = await extractPageSummary(maxTextLength: 1500, fallbackURL: targetURL.absoluteString)
         await captureAutomaticSnapshot()
         return summary
     }
@@ -1482,19 +1525,22 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Captures an offscreen PNG snapshot and writes it to `toPath` (defaults to `~/.morph/node/browser_snapshot.png`).
     public func captureSnapshot(toPath: String? = nil) async -> (ok: Bool, path: String?, summary: String) {
+        let outputURL: URL
+        if let custom = toPath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            do {
+                outputURL = try MorphVirtualComputer.resolvePath(custom)
+            } catch {
+                return (false, nil, "Refused to write snapshot outside Morph's Virtual Computer jail (~/.morph/node/): \(error.localizedDescription)")
+            }
+        } else {
+            outputURL = Self.defaultSnapshotURL
+        }
+
         let dataResult = await captureSnapshotData()
         switch dataResult {
         case .failure(let error):
             return (false, nil, "Failed to capture sandbox browser snapshot: \(error.localizedDescription)")
         case .success(let pngData):
-            let outputURL: URL
-            if let custom = toPath?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
-                let expanded = (custom as NSString).expandingTildeInPath
-                outputURL = URL(fileURLWithPath: expanded, isDirectory: false)
-            } else {
-                outputURL = Self.defaultSnapshotURL
-            }
-
             do {
                 try FileManager.default.createDirectory(
                     at: outputURL.deletingLastPathComponent(),
@@ -1530,7 +1576,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     private func loadAndWait(url: URL, timeoutSeconds: TimeInterval) async -> Result<Void, Error> {
         await awaitNavigation(timeoutSeconds: timeoutSeconds) {
             if url.isFileURL {
-                webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+                let jailRoot = MorphMiniComputer.nodeHomeURL().resolvingSymlinksInPath()
+                webView.loadFileURL(url, allowingReadAccessTo: jailRoot)
             } else {
                 webView.load(URLRequest(url: url))
             }

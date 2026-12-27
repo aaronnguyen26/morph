@@ -349,7 +349,36 @@ final class NOCATests: XCTestCase {
         // Sandbox NOCA actions must not yield the panel for the desktop.
         XCTAssertFalse(AgentRunner.isGUIInteractionTool("noca_click", arguments: ["target": .string("sandbox")]))
         XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_click", arguments: ["target": .string("desktop")]))
+        XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_click", arguments: ["surface": .string("desktop")]))
+        XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_click", arguments: ["target": .string("virtual_browser"), "surface": .string("desktop")]))
         XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_drag", arguments: [:]))
+
+        // Irreversibility gate must check both "target" and "surface".
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
+            toolName: "noca_click",
+            arguments: ["surface": .string("desktop"), "x": .double(10), "y": .double(20)]
+        ))
+        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
+            toolName: "noca_type",
+            arguments: ["target": .string("virtual_browser"), "surface": .string("desktop"), "text": .string("hi")]
+        ))
+    }
+
+    func testLegacyBrowserClickAndTypeForwardObservationID() async {
+        _ = await MorphSandboxBrowser.shared.loadHTML("<html><body><input id='q' /><button id='go'>Go</button></body></html>")
+        let staleClick = await AgentToolRegistry.execute(
+            toolName: "browser_click",
+            arguments: ["target": .string("#go"), "observation_id": .string("obs-999999")]
+        )
+        XCTAssertFalse(staleClick.success, "browser_click must forward observation_id and reject stale IDs")
+        XCTAssertTrue(staleClick.output.lowercased().contains("stale") || staleClick.output.lowercased().contains("observation"), staleClick.output)
+
+        let staleType = await AgentToolRegistry.execute(
+            toolName: "browser_type",
+            arguments: ["selector": .string("#q"), "text": .string("hi"), "observation_id": .string("obs-999999")]
+        )
+        XCTAssertFalse(staleType.success, "browser_type must forward observation_id and reject stale IDs")
+        XCTAssertTrue(staleType.output.lowercased().contains("stale") || staleType.output.lowercased().contains("observation"), staleType.output)
     }
 
     func testNOCAStoreDefaultsSandboxFirstAndSnapshotConfigIsThreadSafe() {

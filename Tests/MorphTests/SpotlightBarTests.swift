@@ -530,4 +530,28 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 935), frame: frame)) // top strip
         XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 700), frame: frame)) // step rows
     }
+
+    func testErrorOnlySpotlightUsesCompactErrorHeightInsteadOfExpandedVoid() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        model.agentRunner.backendState = .offline(
+            backendName: "Muse",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString,
+            guidance: MuseBackend.offlineGuidance()
+        )
+        model.agentRunner.errorMessage = MuseBackend.offlineGuidance()
+        model.agentRunner.steps = []
+        model.agentRunner.finalAnswer = nil
+        model.agentRunner.isRunning = false
+
+        XCTAssertFalse(controller.isAgentPopupIdle)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupErrorCompactHeight,
+            "Error-only Spotlight state must use compact error height instead of 416pt void"
+        )
+        XCTAssertLessThan(controller.currentAgentPopupHeight, MorphController.agentPopupExpandedHeight)
+    }
 }

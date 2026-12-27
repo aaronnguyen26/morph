@@ -10,6 +10,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public static let agentPopupWidth: CGFloat = 560
     public static let agentPopupCompactHeight: CGFloat = 58
     public static let agentPopupOfflineBannerHeight: CGFloat = 40
+    public static let agentPopupErrorCompactHeight: CGFloat = 140
     public static let agentPopupExpandedHeight: CGFloat = 416
     public static let agentPopupBrowserCollapsedHeight: CGFloat = 458
     public static let agentPopupBrowserExpandedHeight: CGFloat = 636
@@ -65,6 +66,16 @@ public final class MorphController: NSObject, NSWindowDelegate {
         let offlineExtra: CGFloat = model.shouldShowOfflineBanner ? Self.agentPopupOfflineBannerHeight : 0
         guard !isAgentPopupIdle else {
             return Self.agentPopupCompactHeight + offlineExtra
+        }
+        let runner = model.agentRunner
+        let isErrorOnly = !runner.isRunning
+            && runner.steps.isEmpty
+            && (runner.finalAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && runner.pendingApproval == nil
+            && runner.errorMessage != nil
+            && !hasVirtualComputerPreview
+        if isErrorOnly {
+            return Self.agentPopupErrorCompactHeight + offlineExtra
         }
         let baseHeight: CGFloat
         if hasVirtualComputerPreview {
