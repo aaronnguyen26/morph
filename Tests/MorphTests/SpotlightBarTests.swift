@@ -448,9 +448,26 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertEqual(frame.height, 58, accuracy: 1)
         // Horizontally centered: (1920 - 560) / 2 = 680.
         XCTAssertEqual(frame.minX, 680, accuracy: 2)
-        // Near the top: topOffset clamped to 140, so y = 1080 - 140 - 58 = 882.
-        XCTAssertEqual(frame.minY, 882, accuracy: 2)
-        XCTAssertEqual(frame.maxY, 940, accuracy: 2)
+        // Dynamic Notch Island: anchored 6pt below visible.maxY (1080 - 58 - 6 = 1016).
+        XCTAssertEqual(frame.minY, 1016, accuracy: 2)
+        XCTAssertEqual(frame.maxY, 1074, accuracy: 2)
+    }
+
+    func testDefaultSpotlightFrameCentersOnScreenFrameMidXWithMenuBarAndDock() {
+        let screenFrame = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        // Left-side Dock (72pt) + top menu bar / notch (38pt).
+        let visible = NSRect(x: 72, y: 0, width: 1440, height: 944)
+        let frame = NotchPanel.defaultSpotlightFrame(
+            visible: visible,
+            screenFrame: screenFrame,
+            width: 560,
+            height: 58
+        )
+        // Centered on screenFrame.midX (756 - 280 = 476), not shifted right by the left Dock.
+        XCTAssertEqual(frame.minX, 476, accuracy: 1)
+        // Anchored 6pt below visible.maxY (944 - 58 - 6 = 880).
+        XCTAssertEqual(frame.minY, 880, accuracy: 1)
+        XCTAssertEqual(frame.maxY, 938, accuracy: 1)
     }
 
     func testAnchorFrameIsClampedToVisible() {
@@ -828,5 +845,32 @@ final class SpotlightBarTests: XCTestCase {
         MorphNotificationManager.shared.onNotificationActivated?(true)
         XCTAssertTrue(controller.isAgentPopupOpen)
         XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+    }
+
+    func testCompletionNotificationsPreferenceDefaultAndGating() {
+        let key = MorphNotificationManager.completionNotificationsEnabledKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer {
+            if let previous {
+                UserDefaults.standard.set(previous, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+
+        // Defaults to true when unset.
+        UserDefaults.standard.removeObject(forKey: key)
+        XCTAssertTrue(MorphNotificationManager.isCompletionNotificationsEnabled)
+
+        // Setting false disables completion/sign-in notifications cleanly.
+        UserDefaults.standard.set(false, forKey: key)
+        XCTAssertFalse(MorphNotificationManager.isCompletionNotificationsEnabled)
+        MorphNotificationManager.shared.notifyTaskCompleted(summary: "Done")
+        MorphNotificationManager.shared.notifyTaskFailed(error: "Failed")
+        MorphNotificationManager.shared.notifySignInRequired()
+
+        // Re-enabling restores true.
+        UserDefaults.standard.set(true, forKey: key)
+        XCTAssertTrue(MorphNotificationManager.isCompletionNotificationsEnabled)
     }
 }

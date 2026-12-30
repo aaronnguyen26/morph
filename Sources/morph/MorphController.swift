@@ -295,7 +295,12 @@ public final class MorphController: NSObject, NSWindowDelegate {
         if let anchor = model.spotlightAnchorValue {
             return NotchPanel.frame(forAnchor: anchor, visible: visible, width: width, height: height)
         }
-        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: width, height: height)
+        let frame = NotchPanel.defaultSpotlightFrame(
+            visible: visible,
+            screenFrame: screen.frame,
+            width: width,
+            height: height
+        )
         model.setSpotlightAnchor(NotchPanel.anchor(from: frame))
         return frame
     }
@@ -347,6 +352,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
         guard let screen = currentTargetScreen ?? targetScreen() else { return }
         let frame = NotchPanel.defaultSpotlightFrame(
             visible: screen.visibleFrame,
+            screenFrame: screen.frame,
             width: Self.agentPopupWidth,
             height: currentAgentPopupHeight
         )

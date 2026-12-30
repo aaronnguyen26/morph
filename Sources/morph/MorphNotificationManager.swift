@@ -11,7 +11,14 @@ import UserNotifications
 public final class MorphNotificationManager: NSObject, UNUserNotificationCenterDelegate {
     public static let shared = MorphNotificationManager()
 
+    public static let completionNotificationsEnabledKey = "morph.completionNotificationsEnabled"
+
     nonisolated private static let userInfoIsSignInKey = "isSignIn"
+
+    /// Whether completion / sign-in notifications are enabled in Morph Settings (defaults to `true`).
+    public static var isCompletionNotificationsEnabled: Bool {
+        (UserDefaults.standard.object(forKey: completionNotificationsEnabledKey) as? Bool) ?? true
+    }
 
     /// Called when the user clicks a delivered Morph notification.
     /// `isSignIn` is `true` when the notification was for a sign-in handoff.
@@ -45,6 +52,7 @@ public final class MorphNotificationManager: NSObject, UNUserNotificationCenterD
     }
 
     public func notifyTaskCompleted(summary: String) {
+        guard Self.isCompletionNotificationsEnabled else { return }
         let body = Self.formattedBody(summary, fallback: "Your task is ready to view.")
         postNotification(
             identifier: "morph.task.completed.\(UUID().uuidString)",
@@ -55,6 +63,7 @@ public final class MorphNotificationManager: NSObject, UNUserNotificationCenterD
     }
 
     public func notifyTaskFailed(error: String) {
+        guard Self.isCompletionNotificationsEnabled else { return }
         let body = Self.formattedBody(error, fallback: "Open Morph to review what happened.")
         postNotification(
             identifier: "morph.task.failed.\(UUID().uuidString)",
@@ -65,6 +74,7 @@ public final class MorphNotificationManager: NSObject, UNUserNotificationCenterD
     }
 
     public func notifySignInRequired() {
+        guard Self.isCompletionNotificationsEnabled else { return }
         postNotification(
             identifier: "morph.signin.required",
             title: "Morph Needs Sign-In",

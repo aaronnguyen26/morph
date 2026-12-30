@@ -167,12 +167,19 @@ public final class NotchPanel: NSPanel {
         return super.performKeyEquivalent(with: event)
     }
 
-    /// Default centered-near-top frame for a Spotlight bar of the given size.
-    /// Pure function of the visible frame so it is easy to test without a real screen.
-    public static func defaultSpotlightFrame(visible: NSRect, width: CGFloat, height: CGFloat) -> NSRect {
-        let x = floor(visible.midX - (width / 2))
-        let topOffset = min(140, max(48, floor(visible.height * 0.14)))
-        let y = max(visible.minY + 16, floor(visible.maxY - topOffset - height))
+    /// Default top-center Dynamic Notch Island frame directly beneath the menu bar / MacBook notch.
+    /// Pure function of the visible and screen frames so it is easy to test without a real screen.
+    public static func defaultSpotlightFrame(
+        visible: NSRect,
+        screenFrame: NSRect? = nil,
+        width: CGFloat,
+        height: CGFloat
+    ) -> NSRect {
+        let anchorFrame = screenFrame ?? visible
+        let rawX = floor(anchorFrame.midX - (width / 2))
+        let x = min(max(rawX, visible.minX), max(visible.minX, visible.maxX - width))
+        let topGap: CGFloat = 6
+        let y = max(visible.minY + 16, floor(visible.maxY - height - topGap))
         return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
     }
 
