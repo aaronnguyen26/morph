@@ -854,7 +854,9 @@ final class LocalModelBackendTests: XCTestCase {
             binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
             processSpawner: { _, _ in
                 spawnCount.value += 1
+                return 1001
             },
+            processTerminator: { _ in },
             readinessProbe: { nil },
             pollIntervalNanoseconds: 5_000_000,
             timeoutSeconds: 0.05
@@ -873,7 +875,9 @@ final class LocalModelBackendTests: XCTestCase {
             binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
             processSpawner: { _, _ in
                 spawnCount.value += 1
+                return 1002
             },
+            processTerminator: { _ in },
             readinessProbe: {
                 probeCount.value += 1
                 return ["local-muse-ready"]
@@ -899,7 +903,9 @@ final class LocalModelBackendTests: XCTestCase {
             processSpawner: { _, args in
                 spawnCount.value += 1
                 spawnedArgs.value = args
+                return 1003
             },
+            processTerminator: { _ in },
             readinessProbe: {
                 let count = probeCount.value + 1
                 probeCount.value = count
@@ -936,11 +942,16 @@ final class LocalModelBackendTests: XCTestCase {
 
     func testMuseLauncherTimeoutReturnsNilWithoutSpawningRealDaemon() async {
         let spawnCount = LockedBox(0)
+        let terminatedPIDs = LockedBox<[Int32]>([])
         let launcher = MuseLauncher(
             autoStartEnabled: true,
             binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
             processSpawner: { _, _ in
                 spawnCount.value += 1
+                return 1004
+            },
+            processTerminator: { pid in
+                terminatedPIDs.value.append(pid)
             },
             readinessProbe: { nil },
             pollIntervalNanoseconds: 10_000_000,
@@ -950,6 +961,146 @@ final class LocalModelBackendTests: XCTestCase {
         let result = await launcher.ensureRunning()
         XCTAssertNil(result)
         XCTAssertEqual(spawnCount.value, 1)
+        XCTAssertEqual(terminatedPIDs.value, [1004], "Timed-out spawn must terminate the leaked child process")
+        let owned = await launcher.hasOwnedProcess
+        XCTAssertFalse(owned)
+    }
+
+    func testMuseLauncherExternalReadyProbeNeverSetsOwnedProcessOrTerminates() async {
+        let terminatedPIDs = LockedBox<[Int32]>([])
+        let idleShutdownCount = LockedBox(0)
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in 2001 },
+            processTerminator: { pid in
+                terminatedPIDs.value.append(pid)
+            },
+            readinessProbe: { ["external-muse"] },
+            pollIntervalNanoseconds: 5_000_000,
+            timeoutSeconds: 0.5,
+            idleTimeoutSeconds: 0.05,
+            onIdleShutdown: {
+                idleShutdownCount.value += 1
+            }
+        )
+
+        let models = await launcher.ensureRunning()
+        XCTAssertEqual(models, ["external-muse"])
+        let owned = await launcher.hasOwnedProcess
+        XCTAssertFalse(owned)
+
+        await launcher.touchActivity { false }
+        try? await Task.sleep(nanoseconds: 120_000_000)
+
+        XCTAssertTrue(terminatedPIDs.value.isEmpty, "External magnitude process must never be terminated")
+        XCTAssertEqual(idleShutdownCount.value, 0)
+    }
+
+    func testMuseLauncherTerminatesOwnedProcessAfterIdleTimeoutAndFiresCallback() async {
+        let terminatedPIDs = LockedBox<[Int32]>([])
+        let idleShutdownCount = LockedBox(0)
+        let probeCount = LockedBox(0)
+
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in 3001 },
+            processTerminator: { pid in
+                terminatedPIDs.value.append(pid)
+            },
+            readinessProbe: {
+                probeCount.value += 1
+                return probeCount.value >= 2 ? ["owned-muse"] : nil
+            },
+            pollIntervalNanoseconds: 5_000_000,
+            timeoutSeconds: 1.0,
+            idleTimeoutSeconds: 0.06,
+            onIdleShutdown: {
+                idleShutdownCount.value += 1
+            }
+        )
+
+        let models = await launcher.ensureRunning()
+        XCTAssertEqual(models, ["owned-muse"])
+        let ownedBefore = await launcher.hasOwnedProcess
+        XCTAssertTrue(ownedBefore)
+
+        await launcher.touchActivity { false }
+        try? await Task.sleep(nanoseconds: 180_000_000)
+
+        XCTAssertEqual(terminatedPIDs.value, [3001])
+        XCTAssertEqual(idleShutdownCount.value, 1)
+        let ownedAfter = await launcher.hasOwnedProcess
+        XCTAssertFalse(ownedAfter)
+    }
+
+    func testMuseLauncherTouchActivityResetsIdleTimer() async {
+        let terminatedPIDs = LockedBox<[Int32]>([])
+        let probeCount = LockedBox(0)
+
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in 4001 },
+            processTerminator: { pid in
+                terminatedPIDs.value.append(pid)
+            },
+            readinessProbe: {
+                probeCount.value += 1
+                return probeCount.value >= 2 ? ["owned-muse"] : nil
+            },
+            pollIntervalNanoseconds: 5_000_000,
+            timeoutSeconds: 1.0,
+            idleTimeoutSeconds: 0.12
+        )
+
+        _ = await launcher.ensureRunning()
+        await launcher.touchActivity { false }
+        try? await Task.sleep(nanoseconds: 70_000_000)
+        // Refresh before the 120ms timeout expires.
+        await launcher.touchActivity { false }
+        try? await Task.sleep(nanoseconds: 70_000_000)
+
+        XCTAssertTrue(terminatedPIDs.value.isEmpty, "touchActivity must reset the idle countdown")
+
+        // Wait past the refreshed 120ms deadline.
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(terminatedPIDs.value, [4001])
+    }
+
+    func testMuseLauncherBusySuppressesIdleShutdown() async {
+        let terminatedPIDs = LockedBox<[Int32]>([])
+        let idleShutdownCount = LockedBox(0)
+        let probeCount = LockedBox(0)
+
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in 5001 },
+            processTerminator: { pid in
+                terminatedPIDs.value.append(pid)
+            },
+            readinessProbe: {
+                probeCount.value += 1
+                return probeCount.value >= 2 ? ["owned-muse"] : nil
+            },
+            pollIntervalNanoseconds: 5_000_000,
+            timeoutSeconds: 1.0,
+            idleTimeoutSeconds: 0.05,
+            onIdleShutdown: {
+                idleShutdownCount.value += 1
+            }
+        )
+
+        _ = await launcher.ensureRunning()
+        await launcher.touchActivity { true }
+        try? await Task.sleep(nanoseconds: 140_000_000)
+
+        XCTAssertTrue(terminatedPIDs.value.isEmpty, "isBusy == true must suppress idle shutdown")
+        XCTAssertEqual(idleShutdownCount.value, 0)
+        let owned = await launcher.hasOwnedProcess
+        XCTAssertTrue(owned)
     }
 
     func testMuseLauncherBinaryDiscoveryRespectsEnvOverride() throws {

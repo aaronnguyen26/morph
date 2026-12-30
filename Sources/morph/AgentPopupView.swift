@@ -98,6 +98,8 @@ public struct AgentPopupView: View {
                 || agentRunner.backendState == .unknown
                 || agentRunner.availableModels.isEmpty {
                 Task { await agentRunner.refreshModels(autoStartIfNeeded: true) }
+            } else if agentRunner.backendState.isReady {
+                agentRunner.touchLauncherActivity()
             }
             sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning || agentRunner.isAwaitingSignIn)
             focusTask?.cancel()

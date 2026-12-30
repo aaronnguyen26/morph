@@ -11,25 +11,62 @@ import Foundation
 /// `MORPH_DISABLE_AUTOSTART=1`), `autoStartEnabled` defaults to `false`.
 public actor MuseLauncher {
     public typealias BinaryLocator = @Sendable () -> URL?
-    public typealias ProcessSpawner = @Sendable (_ binaryURL: URL, _ arguments: [String]) throws -> Void
+    public typealias ProcessSpawner = @Sendable (_ binaryURL: URL, _ arguments: [String]) throws -> Int32?
+    public typealias ProcessTerminator = @Sendable (_ pid: Int32) -> Void
     public typealias ReadinessProbe = @Sendable () async -> [String]?
+
+    private final class LockedPID: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Int32?
+
+        func set(_ pid: Int32?) {
+            lock.lock()
+            value = pid
+            lock.unlock()
+        }
+
+        func get() -> Int32? {
+            lock.lock()
+            defer { lock.unlock() }
+            return value
+        }
+
+        func take() -> Int32? {
+            lock.lock()
+            defer { lock.unlock() }
+            let current = value
+            value = nil
+            return current
+        }
+    }
 
     public static let shared = MuseLauncher()
 
     public static let defaultPollIntervalNanoseconds: UInt64 = 500_000_000
     public static let defaultTimeoutSeconds: TimeInterval = 30.0
+    public static let defaultIdleTimeoutSeconds: TimeInterval = 300.0
     public static let defaultLogPath = "/tmp/morph-backend.log"
 
     public nonisolated let autoStartEnabled: Bool
 
     private let binaryLocator: BinaryLocator
     private let processSpawner: ProcessSpawner
+    private let processTerminator: ProcessTerminator
     private let readinessProbe: ReadinessProbe
     private let pollIntervalNanoseconds: UInt64
     private let timeoutSeconds: TimeInterval
+    private let idleTimeoutSeconds: TimeInterval
+    private var onIdleShutdown: (@Sendable () -> Void)?
 
     private var inFlightTask: Task<[String]?, Never>?
     private var inFlightTaskID: UUID?
+    private var ownedPID: Int32?
+    private let syncOwnedPID = LockedPID()
+    private var idleTask: Task<Void, Never>?
+
+    public var hasOwnedProcess: Bool {
+        ownedPID != nil && syncOwnedPID.get() != nil
+    }
 
     public static var defaultAutoStartEnabled: Bool {
         !MorphEnvironment.isTestingEnvironment
@@ -40,16 +77,26 @@ public actor MuseLauncher {
         autoStartEnabled: Bool = MuseLauncher.defaultAutoStartEnabled,
         binaryLocator: @escaping BinaryLocator = { MuseLauncher.findBinary() },
         processSpawner: @escaping ProcessSpawner = { try MuseLauncher.defaultSpawnProcess(binaryURL: $0, arguments: $1) },
+        processTerminator: @escaping ProcessTerminator = { MuseLauncher.defaultTerminateProcess(pid: $0) },
         readinessProbe: @escaping ReadinessProbe = { await MuseLauncher.defaultReadinessProbe() },
         pollIntervalNanoseconds: UInt64 = MuseLauncher.defaultPollIntervalNanoseconds,
-        timeoutSeconds: TimeInterval = MuseLauncher.defaultTimeoutSeconds
+        timeoutSeconds: TimeInterval = MuseLauncher.defaultTimeoutSeconds,
+        idleTimeoutSeconds: TimeInterval = MuseLauncher.defaultIdleTimeoutSeconds,
+        onIdleShutdown: (@Sendable () -> Void)? = nil
     ) {
         self.autoStartEnabled = autoStartEnabled
         self.binaryLocator = binaryLocator
         self.processSpawner = processSpawner
+        self.processTerminator = processTerminator
         self.readinessProbe = readinessProbe
         self.pollIntervalNanoseconds = max(1_000_000, pollIntervalNanoseconds)
         self.timeoutSeconds = max(0.01, timeoutSeconds)
+        self.idleTimeoutSeconds = max(0.01, idleTimeoutSeconds)
+        self.onIdleShutdown = onIdleShutdown
+    }
+
+    public func setOnIdleShutdown(_ handler: (@Sendable () -> Void)?) {
+        onIdleShutdown = handler
     }
 
     /// Discovers the local `magnitude` executable in priority order:
@@ -95,10 +142,11 @@ public actor MuseLauncher {
 
     /// Launches `magnitude serve` detached from Morph's lifecycle, redirecting
     /// stdout/stderr to `/tmp/morph-backend.log` (falling back to `.nullDevice`).
+    @discardableResult
     public static func defaultSpawnProcess(
         binaryURL: URL,
         arguments: [String] = ["serve"]
-    ) throws {
+    ) throws -> Int32? {
         let process = Process()
         process.executableURL = binaryURL
         process.arguments = arguments
@@ -123,6 +171,26 @@ public actor MuseLauncher {
         process.standardError = logHandle
 
         try process.run()
+        return process.processIdentifier
+    }
+
+    /// Gracefully terminates a spawned `magnitude serve` process with `SIGTERM`,
+    /// escalating to `SIGKILL` only if it does not exit within 2 seconds.
+    public static func defaultTerminateProcess(pid: Int32) {
+        guard !MorphEnvironment.isTestingEnvironment else { return }
+        guard pid > 0 else { return }
+        guard Darwin.kill(pid, SIGTERM) == 0 else { return }
+
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline {
+            if Darwin.kill(pid, 0) != 0 {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        if Darwin.kill(pid, 0) == 0 {
+            _ = Darwin.kill(pid, SIGKILL)
+        }
     }
 
     private static func openLogFileHandle(atPath path: String) -> FileHandle? {
@@ -176,21 +244,31 @@ public actor MuseLauncher {
                 return nil
             }
 
+            let spawnedPID: Int32?
             do {
-                try spawner(binaryURL, ["serve"])
+                spawnedPID = try spawner(binaryURL, ["serve"])
             } catch {
                 return nil
+            }
+            if let spawnedPID {
+                self.setOwnedPID(spawnedPID)
             }
 
             // 2. Poll until ready or timeout expires.
             let deadline = Date().addingTimeInterval(timeout)
             while Date() < deadline {
                 if Task.isCancelled {
+                    if spawnedPID != nil {
+                        self.stopOwnedProcess()
+                    }
                     return nil
                 }
                 do {
                     try await Task.sleep(nanoseconds: pollNs)
                 } catch {
+                    if spawnedPID != nil {
+                        self.stopOwnedProcess()
+                    }
                     return nil
                 }
                 if let models = await activeProbe(), !models.isEmpty {
@@ -198,6 +276,9 @@ public actor MuseLauncher {
                 }
             }
 
+            if spawnedPID != nil {
+                self.stopOwnedProcess()
+            }
             return nil
         }
 
@@ -210,5 +291,54 @@ public actor MuseLauncher {
             inFlightTaskID = nil
         }
         return result
+    }
+
+    private func setOwnedPID(_ pid: Int32) {
+        ownedPID = pid
+        syncOwnedPID.set(pid)
+    }
+
+    /// Stops any Morph-spawned `magnitude serve` process and clears the idle timer.
+    public func stopOwnedProcess() {
+        idleTask?.cancel()
+        idleTask = nil
+        ownedPID = nil
+        guard let pid = syncOwnedPID.take() else { return }
+        processTerminator(pid)
+    }
+
+    /// Synchronous shutdown hook for `applicationWillTerminate` to reclaim RAM immediately.
+    nonisolated public func stopOwnedProcessSync() {
+        guard let pid = syncOwnedPID.take() else { return }
+        processTerminator(pid)
+    }
+
+    /// Resets the idle shutdown timer when Morph owns the running `magnitude` process.
+    public func touchActivity(isBusy: @escaping @Sendable () async -> Bool) {
+        idleTask?.cancel()
+        idleTask = nil
+
+        guard ownedPID != nil else {
+            return
+        }
+
+        let timeoutNs = UInt64(max(0.01, idleTimeoutSeconds) * 1_000_000_000)
+        idleTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: timeoutNs)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            let busy = await isBusy()
+            guard !Task.isCancelled, !busy else { return }
+            await self.performIdleShutdownIfStillOwned()
+        }
+    }
+
+    private func performIdleShutdownIfStillOwned() {
+        guard ownedPID != nil else { return }
+        stopOwnedProcess()
+        onIdleShutdown?()
     }
 }

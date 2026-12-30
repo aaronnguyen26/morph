@@ -218,6 +218,36 @@ public final class AgentRunner: ObservableObject {
                 allowUserDesktop: allowUserDesktop
             )
         }
+        Task { [weak self] in
+            guard let runner = self else { return }
+            await launcher.setOnIdleShutdown { [weak runner] in
+                Task { @MainActor [weak runner] in
+                    runner?.handleLauncherIdleShutdown()
+                }
+            }
+        }
+    }
+
+    public func touchLauncherActivity() {
+        let launcher = self.launcher
+        Task { [weak self] in
+            guard let runner = self else { return }
+            await launcher.touchActivity {
+                await MainActor.run { [weak runner] in
+                    guard let runner else { return false }
+                    return runner.isRunning || runner.isAwaitingSignIn
+                }
+            }
+        }
+    }
+
+    private func handleLauncherIdleShutdown() {
+        guard !isRunning && !isAwaitingSignIn else { return }
+        activeBackend = nil
+        availableModels = []
+        selectedModel = ""
+        lastDiscoveryError = nil
+        backendState = .unknown
     }
 
     // MARK: - Model Discovery
@@ -302,6 +332,7 @@ public final class AgentRunner: ObservableObject {
             modelDisplayName: selectedModelDisplayName,
             baseURL: backend.baseURLString
         )
+        touchLauncherActivity()
     }
 
     private func applyBackendOffline(
@@ -381,6 +412,7 @@ public final class AgentRunner: ObservableObject {
         pendingApproval = nil
         guiInteractionYieldAttempts = 0
         isRunning = true
+        touchLauncherActivity()
 
         let taskID = UUID()
         runTaskID = taskID
@@ -408,6 +440,7 @@ public final class AgentRunner: ObservableObject {
         guard let continuation = approvalContinuation else { return }
         approvalContinuation = nil
         pendingApproval = nil
+        touchLauncherActivity()
         continuation.resume(returning: true)
     }
 
@@ -415,6 +448,7 @@ public final class AgentRunner: ObservableObject {
         guard let continuation = approvalContinuation else { return }
         approvalContinuation = nil
         pendingApproval = nil
+        touchLauncherActivity()
         continuation.resume(returning: false)
     }
 
@@ -426,6 +460,7 @@ public final class AgentRunner: ObservableObject {
         }
         signInContinuation = nil
         isAwaitingSignIn = false
+        touchLauncherActivity()
         continuation.resume(returning: true)
     }
 
@@ -508,6 +543,7 @@ public final class AgentRunner: ObservableObject {
                 isRunning = false
                 runTask = nil
                 runTaskID = nil
+                touchLauncherActivity()
             }
         }
 
@@ -627,6 +663,7 @@ public final class AgentRunner: ObservableObject {
                     modelDisplayName: MuseBackend.formatDisplayName(currentModel),
                     baseURL: currentBackend.baseURLString
                 )
+                touchLauncherActivity()
             } catch OllamaClientError.cancelled {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
                 return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)

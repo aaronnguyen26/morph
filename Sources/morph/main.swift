@@ -18,16 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.menuBarManager = MenuBarManager(model: model, controller: controller)
         ShortcutManager.shared.configure(model: model, controller: controller)
 
-        if !MorphEnvironment.isTestingEnvironment {
-            Task { @MainActor in
-                await model.agentRunner.refreshModels(autoStartIfNeeded: true)
-            }
-        }
-
         print("Morph Spotlight agent launched silently in menu bar (accessibilityTrusted: \(axTrusted)).")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MuseLauncher.shared.stopOwnedProcessSync()
         controller?.teardown()
         ShortcutManager.shared.removeMonitors()
         print("Morph terminating.")
