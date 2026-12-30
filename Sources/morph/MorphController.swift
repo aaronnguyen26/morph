@@ -11,9 +11,13 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public static let agentPopupCompactHeight: CGFloat = 58
     public static let agentPopupOfflineBannerHeight: CGFloat = 40
     public static let agentPopupErrorCompactHeight: CGFloat = 140
+    public static let agentPopupMiniComputerCardHeight: CGFloat = 260
+    public static let agentPopupMiniComputerCollapsedHeight: CGFloat = 46
+    public static let agentPopupSignInBannerHeight: CGFloat = 44
     public static let agentPopupExpandedHeight: CGFloat = 416
-    public static let agentPopupBrowserCollapsedHeight: CGFloat = 458
-    public static let agentPopupBrowserExpandedHeight: CGFloat = 636
+    public static let agentPopupBrowserCollapsedHeight: CGFloat = 104
+    public static let agentPopupBrowserExpandedHeight: CGFloat = 318
+    public static let agentPopupMaxWithPreviewHeight: CGFloat = 636
 
     public let model: NotchModel
     public private(set) var panel: NotchPanel!
@@ -58,26 +62,52 @@ public final class MorphController: NSObject, NSWindowDelegate {
             return Self.agentPopupCompactHeight + offlineExtra
         }
         let runner = model.agentRunner
+        let trimmedAnswer = (runner.finalAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let isErrorOnly = !runner.isRunning
             && !runner.isAwaitingSignIn
-            && runner.steps.isEmpty
-            && (runner.finalAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && trimmedAnswer.isEmpty
             && runner.pendingApproval == nil
             && runner.errorMessage != nil
             && !hasVirtualComputerPreview
         if isErrorOnly {
             return Self.agentPopupErrorCompactHeight + offlineExtra
         }
-        let baseHeight: CGFloat
-        if hasVirtualComputerPreview {
-            baseHeight = model.isBrowserPreviewExpanded
-                ? Self.agentPopupBrowserExpandedHeight
-                : Self.agentPopupBrowserCollapsedHeight
-        } else {
-            baseHeight = max(Self.agentPopupCompactHeight, model.agentPopupHeight)
+
+        var height = Self.agentPopupCompactHeight + offlineExtra
+        if runner.pendingApproval != nil {
+            height += 92
         }
-        let maxAllowed = Self.agentPopupBrowserExpandedHeight + Self.agentPopupOfflineBannerHeight
-        return min(maxAllowed, max(Self.agentPopupCompactHeight, baseHeight + offlineExtra))
+        if let err = runner.errorMessage, !err.isEmpty {
+            height += 82
+        }
+
+        if hasVirtualComputerPreview {
+            height += model.isBrowserPreviewExpanded
+                ? Self.agentPopupMiniComputerCardHeight
+                : Self.agentPopupMiniComputerCollapsedHeight
+            let sandbox = MorphSandboxBrowser.shared
+            let isPausedForSignIn = runner.isAwaitingSignIn
+                || sandbox.needsUserSignIn
+                || sandbox.isSignInHandoffPending
+            if isPausedForSignIn {
+                height += Self.agentPopupSignInBannerHeight
+            }
+        }
+
+        if !trimmedAnswer.isEmpty {
+            let lines = trimmedAnswer.split(separator: "\n", omittingEmptySubsequences: false)
+            let wrappedLines = lines.reduce(0) { partial, line in
+                partial + max(1, Int(ceil(Double(line.count) / 62.0)))
+            }
+            let maxAnswerHeight: CGFloat = hasVirtualComputerPreview ? 260 : 358
+            let estimatedAnswer = min(maxAnswerHeight, max(72, CGFloat(wrappedLines) * 20 + 28))
+            height += estimatedAnswer
+        }
+
+        let maxAllowed = (hasVirtualComputerPreview
+            ? Self.agentPopupMaxWithPreviewHeight
+            : Self.agentPopupExpandedHeight) + offlineExtra
+        return min(maxAllowed, max(Self.agentPopupCompactHeight, height))
     }
 
     public func targetScreen() -> NSScreen? {

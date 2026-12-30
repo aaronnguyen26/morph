@@ -11,7 +11,7 @@ public struct AgentPopupView: View {
 
     @State private var promptText: String = ""
     @State private var lastSubmittedGoal: String = ""
-    @State private var expandedStepIDs: Set<UUID> = []
+    @State private var isHoveringMiniComputer: Bool = false
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
     @State private var copiedAnswer: Bool = false
@@ -342,7 +342,6 @@ public struct AgentPopupView: View {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
         lastSubmittedGoal = trimmed
-        expandedStepIDs.removeAll()
         _ = agentRunner.submit(goal: trimmed)
     }
 
@@ -356,7 +355,6 @@ public struct AgentPopupView: View {
                 ? promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                 : lastSubmittedGoal
             if !goalToRun.isEmpty && !agentRunner.isRunning {
-                expandedStepIDs.removeAll()
                 _ = agentRunner.submit(goal: goalToRun)
             }
         }
@@ -366,7 +364,6 @@ public struct AgentPopupView: View {
         agentRunner.clear()
         promptText = ""
         lastSubmittedGoal = ""
-        expandedStepIDs.removeAll()
         isApprovalExpanded = false
         isErrorExpanded = false
         isPromptFocused = true
@@ -384,76 +381,38 @@ public struct AgentPopupView: View {
     // MARK: - Active Execution View
 
     private var activeContent: some View {
-        VStack(spacing: 0) {
+        let hasAnswer = !(agentRunner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        return VStack(spacing: 0) {
             if let approval = agentRunner.pendingApproval {
                 inlineApprovalRow(approval)
-                Divider().overlay(theme.hairlineSubtle)
+                if agentRunner.errorMessage != nil || shouldShowMiniBrowserBar || hasAnswer {
+                    Divider().overlay(theme.hairlineSubtle)
+                }
             }
 
             if let error = agentRunner.errorMessage, !error.isEmpty {
                 inlineErrorRow(error)
-                Divider().overlay(theme.hairlineSubtle)
+                if shouldShowMiniBrowserBar || hasAnswer {
+                    Divider().overlay(theme.hairlineSubtle)
+                }
             }
 
             if shouldShowMiniBrowserBar {
                 miniBrowserCard
-                Divider().overlay(theme.hairlineSubtle)
+                if hasAnswer {
+                    Divider().overlay(theme.hairlineSubtle)
+                }
             }
 
-            ScrollViewReader { proxy in
+            if let answer = agentRunner.finalAnswer,
+               !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if agentRunner.isRunning && agentRunner.steps.isEmpty {
-                            planningRow
-                                .id("planning-row")
-                        }
-
-                        ForEach(agentRunner.steps) { step in
-                            stepRow(step)
-                                .id(step.id)
-                        }
-
-                        if let answer = agentRunner.finalAnswer, !answer.isEmpty {
-                            finalAnswerView(answer)
-                                .id("final-answer")
-                        }
-                    }
-                    .padding(.vertical, 6)
-                }
-                .onChange(of: agentRunner.steps.count) { _, _ in
-                    if let last = agentRunner.steps.last {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
-                    }
-                }
-                .onChange(of: agentRunner.finalAnswer) { _, newValue in
-                    if newValue != nil {
-                        withAnimation(.easeOut(duration: 0.16)) {
-                            proxy.scrollTo("final-answer", anchor: .bottom)
-                        }
-                    }
+                    finalAnswerView(answer)
+                        .id("final-answer")
                 }
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private var planningRow: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.mini)
-                .frame(width: 14, height: 14)
-
-            Text("Planning in Virtual Computer...")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(theme.textSecondary)
-
-            Spacer(minLength: 8)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .accessibilityIdentifier("spotlight-planning-row")
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 
     private var shouldShowMiniBrowserBar: Bool {
@@ -513,6 +472,7 @@ public struct AgentPopupView: View {
 
         let isLiveActive = sandboxBrowser.isLivePreviewActive || sandboxBrowser.isBusy || (agentRunner.isRunning && !isPausedForSignIn)
         let hasPreviewFrame = (sandboxBrowser.lastSnapshotImage != nil && !sandboxBrowser.isShowingHomeScreen)
+            || agentRunner.isRunning
             || sandboxBrowser.isBusy
             || isPausedForSignIn
             || sandboxBrowser.isVirtualComputerVisible
@@ -599,81 +559,120 @@ public struct AgentPopupView: View {
             .frame(height: 24)
 
             // Framed 16:10 live miniature Virtual Computer screen viewport.
+            // Only hovering and clicking the Eye symbol opens the larger Virtual Computer window.
             if model.isBrowserPreviewExpanded && hasPreviewFrame {
-                Button {
-                    sandboxBrowser.setVirtualComputerVisible(true)
-                } label: {
-                    ZStack(alignment: .bottomLeading) {
-                        theme.canvasSecondary
+                ZStack {
+                    theme.canvasSecondary
 
-                        if let snapshot = sandboxBrowser.lastSnapshotImage, !sandboxBrowser.isShowingHomeScreen {
-                            Image(nsImage: snapshot)
-                                .resizable()
-                                .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else if sandboxBrowser.isVirtualComputerVisible {
-                            VStack(spacing: 6) {
-                                Image(systemName: "macwindow")
-                                    .font(.system(size: 18, weight: .regular))
-                                    .foregroundColor(theme.textSecondary)
-                                Text("Viewing in larger Virtual Computer")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(theme.textSecondary)
-                            }
+                    if let snapshot = sandboxBrowser.lastSnapshotImage, !sandboxBrowser.isShowingHomeScreen {
+                        Image(nsImage: snapshot)
+                            .resizable()
+                            .aspectRatio(16.0 / 10.0, contentMode: .fit)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        } else {
-                            VStack(spacing: 8) {
-                                ProgressView()
-                                    .controlSize(.small)
-                                Text("Starting Virtual Computer...")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(theme.textSecondary)
-                            }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else if sandboxBrowser.isVirtualComputerVisible {
+                        VStack(spacing: 6) {
+                            Image(systemName: "macwindow")
+                                .font(.system(size: 18, weight: .regular))
+                                .foregroundColor(theme.textSecondary)
+                            Text("Viewing in larger Virtual Computer")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.textSecondary)
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(liveTickerText.isEmpty ? "Starting Virtual Computer..." : liveTickerText)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(theme.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
 
-                        if !liveTickerText.isEmpty {
-                            HStack(spacing: 6) {
-                                if isPausedForSignIn {
-                                    Image(systemName: "lock.circle")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundColor(Color.white.opacity(0.92))
-                                } else {
-                                    Circle()
-                                        .fill(Color.white.opacity(0.9))
-                                        .frame(width: 5, height: 5)
+                    if !liveTickerText.isEmpty {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                HStack(spacing: 6) {
+                                    if isPausedForSignIn {
+                                        Image(systemName: "lock.circle")
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundColor(Color.white.opacity(0.92))
+                                    } else {
+                                        Circle()
+                                            .fill(Color.white.opacity(0.9))
+                                            .frame(width: 5, height: 5)
+                                    }
+
+                                    Text(liveTickerText)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(Color.white.opacity(0.94))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
                                 }
-
-                                Text(liveTickerText)
-                                    .font(.system(size: 10.5, weight: .medium))
-                                    .foregroundColor(Color.white.opacity(0.94))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(Color.black.opacity(0.68))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                                )
+                                .padding(8)
+                                Spacer()
                             }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4)
+                        }
+                    }
+
+                    if isHoveringMiniComputer {
+                        Button {
+                            sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
+                                    .font(.system(size: 12, weight: .semibold))
+                                Text(sandboxBrowser.isVirtualComputerVisible ? "Hide" : "View")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                            }
+                            .foregroundColor(theme.activePillText)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(Color.black.opacity(0.68))
+                                    .fill(theme.activePillBackground.opacity(0.92))
                             )
                             .overlay(
                                 Capsule(style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                             )
-                            .padding(8)
+                            .shadow(color: Color.black.opacity(0.22), radius: 8, y: 3)
                         }
+                        .buttonStyle(.plain)
+                        .help(sandboxBrowser.isVirtualComputerVisible
+                              ? "Hide larger Virtual Computer"
+                              : "View larger Virtual Computer")
+                        .accessibilityIdentifier("miniComputerHoverEyeButton")
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                    )
                 }
-                .buttonStyle(.plain)
-                .help("Click to open larger Virtual Computer")
-                .accessibilityIdentifier("miniComputerViewportButton")
+                .frame(maxWidth: .infinity)
+                .frame(height: 208)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isHoveringMiniComputer = hovering
+                    }
+                }
+                .accessibilityIdentifier("miniComputerViewport")
             }
 
             // Full-width monochrome sign-in pause/resume sub-banner directly below the mini-computer frame.
@@ -909,133 +908,10 @@ public struct AgentPopupView: View {
         .padding(.vertical, 9)
     }
 
-    // MARK: - Step Row
-
-    private func stepRow(_ step: AgentStepReceipt) -> some View {
-        let isExpanded = expandedStepIDs.contains(step.id)
-        let summaryText = step.summary.isEmpty ? step.argumentsSummary : step.summary
-        let hasDetails = !step.output.isEmpty || (!step.argumentsSummary.isEmpty && !step.summary.isEmpty)
-        let meta = ToolPresentation.metadata(for: step.toolName)
-
-        return VStack(alignment: .leading, spacing: 4) {
-            Button {
-                guard hasDetails else { return }
-                if isExpanded {
-                    expandedStepIDs.remove(step.id)
-                } else {
-                    expandedStepIDs.insert(step.id)
-                }
-            } label: {
-                HStack(spacing: 8) {
-                    stepIndicator(step.status, toolIcon: meta.icon)
-                        .frame(width: 14, height: 14)
-
-                    Text(meta.label)
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(theme.textPrimary)
-
-                    if !summaryText.isEmpty {
-                        Text(summaryText)
-                            .font(.system(size: 12))
-                            .foregroundColor(theme.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    if step.verified {
-                        Image(systemName: "checkmark.circle")
-                            .font(.system(size: 10.5, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
-                            .help("Verified in Virtual Computer")
-                            .accessibilityLabel("Verified")
-                    }
-
-                    if let durationMs = step.durationMs {
-                        Text(formatDuration(durationMs))
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(theme.textTertiary)
-                    }
-
-                    if hasDetails {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundColor(theme.textTertiary)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 5)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("spotlight-step-\(step.stepNumber)")
-
-            if isExpanded && hasDetails {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(step.toolName)
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .foregroundColor(theme.textTertiary)
-                        if !step.argumentsSummary.isEmpty && !step.summary.isEmpty {
-                            Text(step.argumentsSummary)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(theme.textSecondary)
-                                .textSelection(.enabled)
-                        }
-                        if !step.output.isEmpty {
-                            Text(step.output)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundColor(step.status == .failed ? theme.semanticError : theme.textPrimary.opacity(0.84))
-                                .textSelection(.enabled)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(maxHeight: 140)
-                .padding(.leading, 38)
-                .padding(.trailing, 16)
-                .padding(.bottom, 6)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func stepIndicator(_ status: AgentStepStatus, toolIcon: String) -> some View {
-        switch status {
-        case .running:
-            ProgressView()
-                .controlSize(.mini)
-        case .pendingApproval:
-            Image(systemName: "exclamationmark.triangle")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(theme.semanticWarning)
-        case .succeeded:
-            Image(systemName: toolIcon)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(theme.textSecondary)
-        case .failed:
-            Image(systemName: "xmark")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(theme.semanticError)
-        case .denied:
-            Image(systemName: "nosign")
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(theme.semanticWarning)
-        }
-    }
-
     // MARK: - Final Answer
 
     private func finalAnswerView(_ answer: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !agentRunner.steps.isEmpty {
-                Divider()
-                    .overlay(theme.hairlineSubtle)
-                    .padding(.bottom, 4)
-            }
-
             HStack(alignment: .top, spacing: 10) {
                 formattedAnswerText(answer)
                     .font(.system(size: 13.5, weight: .regular))
@@ -1072,8 +948,7 @@ public struct AgentPopupView: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, agentRunner.steps.isEmpty ? 6 : 8)
-        .padding(.bottom, 10)
+        .padding(.vertical, 10)
     }
 
     private func formattedAnswerText(_ answer: String) -> Text {
@@ -1084,13 +959,6 @@ public struct AgentPopupView: View {
             return Text(attributed)
         }
         return Text(answer)
-    }
-
-    private func formatDuration(_ ms: Int) -> String {
-        if ms < 1000 {
-            return "\(ms)ms"
-        }
-        return String(format: "%.1fs", Double(ms) / 1000.0)
     }
 }
 

@@ -112,9 +112,10 @@ public final class NotchModel: ObservableObject {
         needsUserSignIn: Bool,
         isSignInHandoffPending: Bool,
         isInteractiveWindowPresented: Bool,
-        isAwaitingSignIn: Bool = false
+        isAwaitingSignIn: Bool = false,
+        isRunning: Bool = false
     ) -> Bool {
-        if isBusy || needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented || isAwaitingSignIn {
+        if isRunning || isBusy || needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented || isAwaitingSignIn {
             return true
         }
         if lastSnapshotImage != nil && !isShowingHomeScreen {
@@ -145,7 +146,8 @@ public final class NotchModel: ObservableObject {
             needsUserSignIn: sandbox.needsUserSignIn,
             isSignInHandoffPending: sandbox.isSignInHandoffPending,
             isInteractiveWindowPresented: sandbox.isInteractiveWindowPresented,
-            isAwaitingSignIn: agentRunner.isAwaitingSignIn
+            isAwaitingSignIn: agentRunner.isAwaitingSignIn,
+            isRunning: agentRunner.isRunning
         )
     }
 
