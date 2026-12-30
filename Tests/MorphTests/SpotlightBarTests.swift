@@ -10,10 +10,12 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertFalse(model.isCommandBarPresented)
         XCTAssertTrue(model.isAgentPopupIdle)
         XCTAssertTrue(model.isBrowserPreviewExpanded)
-        XCTAssertEqual(model.agentPopupHeight, 58)
-        XCTAssertEqual(NotchModel.compactPopupHeight, 58)
-        XCTAssertEqual(MorphController.agentPopupCompactHeight, 58)
-        XCTAssertEqual(NotchPanel.commandBarMaxHeight, 58)
+        XCTAssertEqual(model.agentPopupHeight, 44)
+        XCTAssertEqual(NotchModel.compactPopupHeight, 44)
+        XCTAssertEqual(NotchModel.agentPopupIdleHeight, 44)
+        XCTAssertEqual(MorphController.agentPopupCompactHeight, 44)
+        XCTAssertEqual(MorphController.agentPopupCollapsedHeight, 44)
+        XCTAssertEqual(NotchPanel.commandBarMaxHeight, 44)
     }
 
     func testMorphControllerTogglePresentAndDismiss() {
@@ -443,13 +445,13 @@ final class SpotlightBarTests: XCTestCase {
 
     func testDefaultSpotlightFrameIsCenteredNearTop() {
         let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
-        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: 480, height: 58)
-        XCTAssertEqual(frame.width, 480, accuracy: 1)
-        XCTAssertEqual(frame.height, 58, accuracy: 1)
-        // Horizontally centered: (1920 - 480) / 2 = 720.
-        XCTAssertEqual(frame.minX, 720, accuracy: 2)
-        // Dynamic Notch Island: anchored 6pt below visible.maxY (1080 - 58 - 6 = 1016).
-        XCTAssertEqual(frame.minY, 1016, accuracy: 2)
+        let frame = NotchPanel.defaultSpotlightFrame(visible: visible, width: 460, height: 44)
+        XCTAssertEqual(frame.width, 460, accuracy: 1)
+        XCTAssertEqual(frame.height, 44, accuracy: 1)
+        // Horizontally centered: (1920 - 460) / 2 = 730.
+        XCTAssertEqual(frame.minX, 730, accuracy: 2)
+        // Dynamic Notch Island: anchored 6pt below visible.maxY (1080 - 44 - 6 = 1030).
+        XCTAssertEqual(frame.minY, 1030, accuracy: 2)
         XCTAssertEqual(frame.maxY, 1074, accuracy: 2)
     }
 
@@ -460,13 +462,13 @@ final class SpotlightBarTests: XCTestCase {
         let frame = NotchPanel.defaultSpotlightFrame(
             visible: visible,
             screenFrame: screenFrame,
-            width: 480,
-            height: 58
+            width: 460,
+            height: 44
         )
-        // Centered on screenFrame.midX (756 - 240 = 516), not shifted right by the left Dock.
-        XCTAssertEqual(frame.minX, 516, accuracy: 1)
-        // Anchored 6pt below visible.maxY (944 - 58 - 6 = 880).
-        XCTAssertEqual(frame.minY, 880, accuracy: 1)
+        // Centered on screenFrame.midX (756 - 230 = 526), not shifted right by the left Dock.
+        XCTAssertEqual(frame.minX, 526, accuracy: 1)
+        // Anchored 6pt below visible.maxY (944 - 44 - 6 = 894).
+        XCTAssertEqual(frame.minY, 894, accuracy: 1)
         XCTAssertEqual(frame.maxY, 938, accuracy: 1)
     }
 
@@ -474,27 +476,27 @@ final class SpotlightBarTests: XCTestCase {
         let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
         // Anchor far off the right edge and above the top edge.
         let offscreen = SpotlightAnchor(x: 9999, top: 9999)
-        let frame = NotchPanel.frame(forAnchor: offscreen, visible: visible, width: 480, height: 58)
-        // x clamped to visible.maxX - width = 1440.
-        XCTAssertEqual(frame.minX, 1440, accuracy: 1)
-        // top clamped to visible.maxY = 1080, so y = 1080 - 58 = 1022.
+        let frame = NotchPanel.frame(forAnchor: offscreen, visible: visible, width: 460, height: 44)
+        // x clamped to visible.maxX - width = 1460.
+        XCTAssertEqual(frame.minX, 1460, accuracy: 1)
+        // top clamped to visible.maxY = 1080, so y = 1080 - 44 = 1036.
         XCTAssertEqual(frame.maxY, 1080, accuracy: 1)
-        XCTAssertEqual(frame.minY, 1022, accuracy: 1)
+        XCTAssertEqual(frame.minY, 1036, accuracy: 1)
     }
 
     func testAnchorFrameClampsToBottomWhenTooLow() {
         let visible = NSRect(x: 0, y: 0, width: 1920, height: 1080)
         // Anchor with a top edge below the minimum (visible.minY + height).
         let low = SpotlightAnchor(x: 0, top: 10)
-        let frame = NotchPanel.frame(forAnchor: low, visible: visible, width: 480, height: 58)
+        let frame = NotchPanel.frame(forAnchor: low, visible: visible, width: 460, height: 44)
         XCTAssertEqual(frame.minY, 0, accuracy: 1)
     }
 
     func testAnchorFromFrameRoundTripsTopLeft() {
-        let frame = NSRect(x: 100, y: 500, width: 480, height: 58)
+        let frame = NSRect(x: 100, y: 500, width: 460, height: 44)
         let anchor = NotchPanel.anchor(from: frame)
         XCTAssertEqual(anchor.x, 100, accuracy: 1)
-        XCTAssertEqual(anchor.top, 558, accuracy: 1)
+        XCTAssertEqual(anchor.top, 544, accuracy: 1)
     }
 
     func testSpotlightAnchorUpdatesInMemoryAndResets() {
@@ -558,19 +560,19 @@ final class SpotlightBarTests: XCTestCase {
     }
 
     func testDragZoneCoversChromeButNotTextFieldMiddle() {
-        // Idle bar: 480x58 at (720, 882). Text field occupies the middle band.
-        let frame = NSRect(x: 720, y: 882, width: 480, height: 58)
+        // Idle bar: 460x44 at (730, 896). Text field occupies the middle band.
+        let frame = NSRect(x: 730, y: 896, width: 460, height: 44)
         XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 936), frame: frame)) // top strip
-        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 886), frame: frame)) // bottom strip
-        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 725, y: 911), frame: frame)) // left padding
-        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 1195, y: 911), frame: frame)) // right padding
-        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 911), frame: frame)) // middle = text field
-        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 870), frame: frame)) // outside frame
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 900), frame: frame)) // bottom strip
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 735, y: 918), frame: frame)) // left padding
+        XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 1185, y: 918), frame: frame)) // right padding
+        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 918), frame: frame)) // middle = text field
+        XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 880), frame: frame)) // outside frame
     }
 
     func testDragZoneBelowCommandBarIsNotDraggable() {
-        // Expanded bar: activeContent lives below the 58pt command bar.
-        let frame = NSRect(x: 720, y: 524, width: 480, height: 416)
+        // Expanded bar: activeContent lives below the 44pt command bar.
+        let frame = NSRect(x: 730, y: 524, width: 460, height: 416)
         XCTAssertTrue(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 935), frame: frame)) // top strip
         XCTAssertFalse(NotchPanel.isDragZone(press: NSPoint(x: 960, y: 700), frame: frame)) // step rows
     }
@@ -669,8 +671,8 @@ final class SpotlightBarTests: XCTestCase {
             controller.teardown()
         }
 
-        // Idle: 58pt
-        XCTAssertEqual(controller.currentAgentPopupHeight, 58)
+        // Idle: 44pt
+        XCTAssertEqual(controller.currentAgentPopupHeight, 44)
 
         // Running (even before first snapshot arrives): shows compact mini-computer height (no 416pt empty void)
         model.agentRunner.isRunning = true
@@ -705,11 +707,11 @@ final class SpotlightBarTests: XCTestCase {
             MorphController.agentPopupBrowserExpandedHeight + MorphController.agentPopupSignInBannerHeight
         )
 
-        // Back to idle: 58pt
+        // Back to idle: 44pt
         model.agentRunner.isAwaitingSignIn = false
         model.agentRunner.steps = []
         XCTAssertTrue(model.isAgentPopupIdle)
-        XCTAssertEqual(controller.currentAgentPopupHeight, 58)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 44)
     }
 
     func testHasVirtualComputerPreviewIncludesActiveRun() {

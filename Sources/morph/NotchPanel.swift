@@ -22,9 +22,9 @@ public final class NotchPanel: NSPanel {
     /// Movement (points) before a press in a drag zone becomes a drag.
     public static let dragThreshold: CGFloat = 4
 
-    /// Constant height of the command bar at the top of the panel (58pt);
+    /// Constant height of the command bar at the top of the panel (44pt);
     /// drag zones are measured from the top of the frame within this strip.
-    public static let commandBarMaxHeight: CGFloat = 58
+    public static let commandBarMaxHeight: CGFloat = 44
 
     private var dragPressPoint: NSPoint?
     private var dragStartOrigin: NSPoint?
@@ -38,11 +38,11 @@ public final class NotchPanel: NSPanel {
         let barHeight = min(frame.height, commandBarHeight)
         let barBottom = frame.maxY - barHeight
         guard point.y >= barBottom else { return false }
-        let edge: CGFloat = 16
+        let edge: CGFloat = 10
         if point.y >= frame.maxY - edge { return true }   // top strip
         if point.y <= barBottom + edge { return true }    // bottom strip (below the text field)
-        if point.x <= frame.minX + edge { return true }   // left padding
-        if point.x >= frame.maxX - edge { return true }   // right padding
+        if point.x <= frame.minX + 14 { return true }     // left padding
+        if point.x >= frame.maxX - 14 { return true }     // right padding
         return false
     }
 

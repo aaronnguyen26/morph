@@ -63,11 +63,10 @@ public struct AgentPopupView: View {
         .background(popupBackground)
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(theme.spotlightSpecularHighlight, lineWidth: 1)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                .strokeBorder(
+                    theme.isDark ? Color.white.opacity(0.11) : theme.hairlineBorder,
+                    lineWidth: 0.75
+                )
         )
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
@@ -120,12 +119,16 @@ public struct AgentPopupView: View {
 
     private var popupBackground: some View {
         ZStack {
-            VisualEffectBlur(
-                material: theme.isDark ? .hudWindow : .popover,
-                blendingMode: .behindWindow,
-                isDark: theme.isDark
-            )
-            theme.canvasBackground.opacity(theme.spotlightGlassOverlayOpacity)
+            if theme.isDark {
+                Color(red: 0.03, green: 0.03, blue: 0.04).opacity(0.95)
+            } else {
+                VisualEffectBlur(
+                    material: .popover,
+                    blendingMode: .behindWindow,
+                    isDark: false
+                )
+                theme.canvasBackground.opacity(theme.spotlightGlassOverlayOpacity)
+            }
         }
     }
 
@@ -133,104 +136,120 @@ public struct AgentPopupView: View {
 
     private var commandBar: some View {
         let hasPromptText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let primaryTextColor = theme.isDark
+            ? Color(red: 0.961, green: 0.961, blue: 0.969)
+            : theme.textPrimary
 
-        return HStack(spacing: 10) {
+        return HStack(spacing: 0) {
             statusLeadingIcon
+                .padding(.trailing, 10)
 
-            TextField("Ask Morph to do anything...", text: $promptText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 15.5, weight: .regular))
-                .foregroundColor(theme.textPrimary)
-                .focused($isPromptFocused)
-                .accessibilityIdentifier("spotlight-prompt-field")
-                .onSubmit {
-                    if !agentRunner.isRunning {
-                        submitPrompt()
-                    }
-                }
-
-            if agentRunner.isRunning || (isIdle && hasPromptText) {
-                backgroundPillButton
-            }
-
-            if agentRunner.isRunning {
-                Button {
-                    agentRunner.cancel()
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "stop.fill")
-                            .font(.system(size: 8.5, weight: .semibold))
-                        Text("Stop")
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(isHoveringStopButton
-                                  ? theme.semanticError.opacity(0.32)
-                                  : theme.semanticError.opacity(0.18))
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(theme.semanticError.opacity(0.40), lineWidth: 1)
-                    )
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isHoveringStopButton = hovering
-                    }
-                }
-                .help("Stop Morph (⌘.)")
-                .accessibilityIdentifier("spotlight-stop-button")
-            } else if !isIdle {
-                Button {
-                    clearSession()
-                } label: {
-                    Text("Clear")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(theme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(theme.inactivePillBackground)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("Clear results")
-                .accessibilityIdentifier("spotlight-clear-button")
-            } else if hasPromptText {
-                Button {
+            TextField(
+                "",
+                text: $promptText,
+                prompt: Text("Ask Morph to do anything...")
+                    .foregroundColor(theme.isDark ? Color.white.opacity(0.42) : theme.textTertiary)
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 14, weight: .regular))
+            .foregroundColor(primaryTextColor)
+            .focused($isPromptFocused)
+            .accessibilityIdentifier("spotlight-prompt-field")
+            .onSubmit {
+                if !agentRunner.isRunning {
                     submitPrompt()
-                } label: {
-                    Image(systemName: "arrow.up")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(theme.activePillText)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            Circle()
-                                .fill(isHoveringSubmitButton
-                                      ? theme.activePillBackground.opacity(0.88)
-                                      : theme.activePillBackground)
-                        )
                 }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isHoveringSubmitButton = hovering
-                    }
-                }
-                .help("Run Morph (Return)")
-                .accessibilityLabel("Submit")
-                .accessibilityIdentifier("spotlight-submit-button")
             }
 
-            settingsButton
+            HStack(spacing: 6) {
+                backgroundPillButton
+
+                if agentRunner.isRunning {
+                    Button {
+                        agentRunner.cancel()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(primaryTextColor)
+                            .frame(width: 28, height: 28)
+                            .background(
+                                Circle()
+                                    .fill(
+                                        theme.isDark
+                                        ? (isHoveringStopButton ? Color.white.opacity(0.24) : Color.white.opacity(0.16))
+                                        : (isHoveringStopButton ? theme.semanticError.opacity(0.28) : theme.semanticError.opacity(0.16))
+                                    )
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            isHoveringStopButton = hovering
+                        }
+                    }
+                    .help("Stop Morph (⌘.)")
+                    .accessibilityIdentifier("spotlight-stop-button")
+                } else if !isIdle && !hasPromptText {
+                    Button {
+                        clearSession()
+                    } label: {
+                        Text("Clear")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .padding(.horizontal, 10)
+                            .frame(height: 26)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.isDark ? Color.white.opacity(0.13) : theme.inactivePillBackground)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Clear results")
+                    .accessibilityIdentifier("spotlight-clear-button")
+                } else {
+                    Button {
+                        submitPrompt()
+                    } label: {
+                        let activeFill = theme.isDark
+                            ? Color.white.opacity(isHoveringSubmitButton ? 1.0 : 0.92)
+                            : (isHoveringSubmitButton ? theme.activePillBackground.opacity(0.88) : theme.activePillBackground)
+                        let emptyFill = theme.isDark
+                            ? Color.white.opacity(0.16)
+                            : theme.inactivePillBackground
+                        let activeArrow = theme.isDark
+                            ? Color(red: 0.03, green: 0.03, blue: 0.04)
+                            : theme.activePillText
+                        let emptyArrow = theme.isDark
+                            ? Color.black.opacity(0.75)
+                            : theme.textTertiary
+
+                        Image(systemName: "arrow.up")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(hasPromptText ? activeArrow : emptyArrow)
+                            .frame(width: 28, height: 28)
+                            .background(
+                                Circle()
+                                    .fill(hasPromptText ? activeFill : emptyFill)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasPromptText)
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            isHoveringSubmitButton = hovering
+                        }
+                    }
+                    .help("Run Morph (Return)")
+                    .accessibilityLabel("Submit")
+                    .accessibilityIdentifier("spotlight-submit-button")
+                }
+
+                settingsButton
+            }
+            .padding(.leading, 8)
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, 15)
+        .padding(.trailing, 12)
         // Drag the bar by its chrome: this sits behind the text field and
         // buttons, so only empty padding / the status icon start a drag.
         .background(SpotlightDragHandle())
@@ -241,17 +260,17 @@ public struct AgentPopupView: View {
             dismissPopup()
         } label: {
             Text("Background")
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(isHoveringBackgroundButton ? theme.textPrimary : theme.textSecondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.isDark ? Color(red: 0.961, green: 0.961, blue: 0.969) : theme.textPrimary)
+                .padding(.horizontal, 11)
+                .frame(height: 26)
                 .background(
                     Capsule(style: .continuous)
-                        .fill(isHoveringBackgroundButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        .fill(
+                            theme.isDark
+                            ? (isHoveringBackgroundButton ? Color.white.opacity(0.20) : Color.white.opacity(0.13))
+                            : (isHoveringBackgroundButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
+                        )
                 )
         }
         .buttonStyle(.plain)
@@ -354,10 +373,8 @@ public struct AgentPopupView: View {
                 .controlSize(.small)
                 .frame(width: 16, height: 16)
         } else {
-            Image(systemName: "sparkles")
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundColor(theme.textSecondary)
-                .frame(width: 16, height: 16)
+            MorphSparkleLogo()
+                .frame(width: 18, height: 18)
         }
     }
 
@@ -366,8 +383,12 @@ public struct AgentPopupView: View {
             MorphController.shared?.presentConnectorsSettings()
         } label: {
             Image(systemName: "gearshape")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(isHoveringSettingsButton ? theme.textPrimary : theme.textTertiary.opacity(0.72))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(
+                    theme.isDark
+                    ? (isHoveringSettingsButton ? Color.white.opacity(0.90) : Color.white.opacity(0.45))
+                    : (isHoveringSettingsButton ? theme.textPrimary : theme.textTertiary)
+                )
                 .frame(width: 24, height: 24)
                 .contentShape(Circle())
                 .background(
@@ -1273,6 +1294,65 @@ enum ToolPresentation {
                 return Metadata(label: "Virtual Computer", icon: "desktopcomputer")
             }
             return Metadata(label: toolName, icon: "wrench.and.screwdriver")
+        }
+    }
+}
+
+// MARK: - Apple-Blue 4-Point Sparkle Logo
+
+private struct FourPointSparkleShape: Shape {
+    func path(in rect: CGRect) -> Path {
+        let midX = rect.midX
+        let midY = rect.midY
+        let pullX = rect.width * 0.14
+        let pullY = rect.height * 0.14
+
+        var path = Path()
+        path.move(to: CGPoint(x: midX, y: rect.minY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX, y: midY),
+            control: CGPoint(x: midX + pullX, y: midY - pullY)
+        )
+        path.addQuadCurve(
+            to: CGPoint(x: midX, y: rect.maxY),
+            control: CGPoint(x: midX + pullX, y: midY + pullY)
+        )
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX, y: midY),
+            control: CGPoint(x: midX - pullX, y: midY + pullY)
+        )
+        path.addQuadCurve(
+            to: CGPoint(x: midX, y: rect.minY),
+            control: CGPoint(x: midX - pullX, y: midY - pullY)
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct MorphSparkleLogo: View {
+    private var skyBlueGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 0.42, green: 0.65, blue: 1.0),
+                Color(red: 0.25, green: 0.48, blue: 0.98)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    var body: some View {
+        ZStack {
+            FourPointSparkleShape()
+                .fill(skyBlueGradient)
+                .frame(width: 14, height: 14)
+                .offset(x: -1.5, y: 1.5)
+
+            FourPointSparkleShape()
+                .fill(skyBlueGradient)
+                .frame(width: 6.5, height: 6.5)
+                .offset(x: 5.25, y: -5.25)
         }
     }
 }

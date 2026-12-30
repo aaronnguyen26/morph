@@ -7,17 +7,18 @@ import Combine
 public final class MorphController: NSObject, NSWindowDelegate {
     public private(set) static weak var shared: MorphController?
 
-    public static let agentPopupWidth: CGFloat = 480
-    public static let agentPopupCompactHeight: CGFloat = 58
+    public static let agentPopupWidth: CGFloat = 460
+    public static let agentPopupCompactHeight: CGFloat = 44
+    public static let agentPopupCollapsedHeight: CGFloat = 44
     public static let agentPopupOfflineBannerHeight: CGFloat = 40
-    public static let agentPopupErrorCompactHeight: CGFloat = 140
+    public static let agentPopupErrorCompactHeight: CGFloat = 126
     public static let agentPopupMiniComputerCardHeight: CGFloat = 260
     public static let agentPopupMiniComputerCollapsedHeight: CGFloat = 46
     public static let agentPopupSignInBannerHeight: CGFloat = 44
     public static let agentPopupExpandedHeight: CGFloat = 416
-    public static let agentPopupBrowserCollapsedHeight: CGFloat = 104
-    public static let agentPopupBrowserExpandedHeight: CGFloat = 318
-    public static let agentPopupMaxWithPreviewHeight: CGFloat = 636
+    public static let agentPopupBrowserCollapsedHeight: CGFloat = 90
+    public static let agentPopupBrowserExpandedHeight: CGFloat = 304
+    public static let agentPopupMaxWithPreviewHeight: CGFloat = 622
 
     public let model: NotchModel
     public private(set) var panel: NotchPanel!

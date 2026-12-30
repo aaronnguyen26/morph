@@ -132,8 +132,8 @@ fi
 
 # Presence gates: the virtual-computer (NOCA) viewer and narrow Spotlight bar.
 # The agent must work inside Morph's isolated mini-computer, watchable live
-# via the eye toggle; the bar stays 480pt wide.
-if grep -qF 'public static let agentPopupWidth: CGFloat = 480' "Sources/morph/MorphController.swift" \
+# via the eye toggle; the bar stays 460pt wide.
+if grep -qF 'public static let agentPopupWidth: CGFloat = 460' "Sources/morph/MorphController.swift" \
    && grep -qF 'func setVirtualComputerVisible(_ visible: Bool)' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'func setLivePreviewEnabled(_ enabled: Bool)' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'sandboxBrowser.setLivePreviewEnabled' "Sources/morph/AgentPopupView.swift" \
@@ -142,7 +142,7 @@ if grep -qF 'public static let agentPopupWidth: CGFloat = 480' "Sources/morph/Mo
    && grep -qF '"Morph Virtual Computer"' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'func beginSignInHandoff()' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'func completeSignInHandoff()' "Sources/morph/MorphSandboxBrowser.swift"; then
-    echo "✅ Virtual-computer viewer (eye + live preview) present, Spotlight bar 480pt, NOCA sandbox-first on by default"
+    echo "✅ Virtual-computer viewer (eye + live preview) present, Spotlight bar 460pt, NOCA sandbox-first on by default"
 else
     echo "❌ Structural lint failed: virtual-computer viewer / Spotlight width / NOCA default missing"
     LINT_FAILURES=$((LINT_FAILURES + 1))

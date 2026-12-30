@@ -21,7 +21,8 @@ public struct SpotlightAnchor: Codable, Equatable, Sendable {
 /// Minimal state model for Morph's Spotlight-style floating bar and Morph agent runner.
 @MainActor
 public final class NotchModel: ObservableObject {
-    public static let compactPopupHeight: CGFloat = 58
+    public static let compactPopupHeight: CGFloat = 44
+    public static let agentPopupIdleHeight: CGFloat = 44
     public static let expandedPopupHeight: CGFloat = 416
 
     @Published public var isCommandBarPresented: Bool = false

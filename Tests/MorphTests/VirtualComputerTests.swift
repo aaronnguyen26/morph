@@ -10,7 +10,7 @@ final class VirtualComputerTests: XCTestCase {
     }
 
     func testSpotlightBarIsNarrowerThanBefore() {
-        XCTAssertEqual(MorphController.agentPopupWidth, 480, accuracy: 0.001)
+        XCTAssertEqual(MorphController.agentPopupWidth, 460, accuracy: 0.001)
         XCTAssertLessThan(MorphController.agentPopupWidth, 640)
     }
 
