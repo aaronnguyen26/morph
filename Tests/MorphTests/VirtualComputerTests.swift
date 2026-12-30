@@ -474,4 +474,40 @@ final class VirtualComputerTests: XCTestCase {
         XCTAssertEqual(window2.frame.size.width, window1.frame.size.width, accuracy: 0.5)
         XCTAssertEqual(window2.frame.size.height, window1.frame.size.height, accuracy: 0.5)
     }
+
+    func testResolvePathStripsRedundantWorkspacePrefixWhilePreservingJail() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("morph-workspace-prefix-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let nodePaths = MorphMiniComputer.provisionNode(at: tempRoot)
+        let canonicalWorkspace = nodePaths.workspaceURL.resolvingSymlinksInPath().standardizedFileURL
+
+        let resolvedFile = try MorphVirtualComputer.resolvePath("workspace/noca_check.txt", nodeHome: tempRoot)
+        XCTAssertEqual(
+            resolvedFile.path,
+            canonicalWorkspace.appendingPathComponent("noca_check.txt").path
+        )
+
+        let resolvedDotFile = try MorphVirtualComputer.resolvePath("./workspace/nested/check.txt", nodeHome: tempRoot)
+        XCTAssertEqual(
+            resolvedDotFile.path,
+            canonicalWorkspace.appendingPathComponent("nested/check.txt").path
+        )
+
+        let resolvedRoot = try MorphVirtualComputer.resolvePath("workspace", nodeHome: tempRoot)
+        XCTAssertEqual(resolvedRoot.path, canonicalWorkspace.path)
+
+        let resolvedRootSlash = try MorphVirtualComputer.resolvePath("workspace/", nodeHome: tempRoot)
+        XCTAssertEqual(resolvedRootSlash.path, canonicalWorkspace.path)
+
+        // Traversal and host escapes must still be rejected even with a leading workspace/ prefix.
+        for badPath in ["workspace/../../etc/passwd", "workspace/../../../tmp/escape", "/etc/passwd"] {
+            XCTAssertThrowsError(try MorphVirtualComputer.resolvePath(badPath, nodeHome: tempRoot), "Must reject \(badPath)") { error in
+                guard case MorphVirtualComputerError.pathOutsideJail = error else {
+                    return XCTFail("Expected pathOutsideJail for \(badPath), got \(error)")
+                }
+            }
+        }
+    }
 }

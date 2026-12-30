@@ -10,7 +10,8 @@ import Foundation
 //   * Ollama (`POST /api/chat`) — strictly opt-in via `MORPH_ALLOW_OLLAMA=1`
 //     or `MORPH_OLLAMA_BASE_URL`.
 //
-// Morph NEVER auto-starts Muse, Magnitude, or Ollama.
+// Local backend startup for the primary runtime is handled transparently
+// behind the scenes by `MuseLauncher` (Ollama is never auto-started).
 
 public enum LocalModelBackendKind: String, Sendable, Equatable {
     case muse
@@ -23,11 +24,17 @@ public enum LocalModelBackendKind: String, Sendable, Equatable {
 public enum BackendConnectionState: Sendable, Equatable {
     case unknown
     case checking
+    case starting
     case ready(backendName: String, modelDisplayName: String, baseURL: String)
     case offline(backendName: String, baseURL: String, guidance: String)
 
     public var isReady: Bool {
         if case .ready = self { return true }
+        return false
+    }
+
+    public var isStarting: Bool {
+        if case .starting = self { return true }
         return false
     }
 
@@ -62,17 +69,17 @@ public enum MuseBackendError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidBaseURL(let url):
-            return "Invalid Muse base URL: \(url)"
+            return "Invalid Morph local AI base URL: \(url)"
         case .httpError(let code, let message):
-            return message.isEmpty ? "Muse returned HTTP \(code)." : "Muse returned HTTP \(code): \(message)"
+            return message.isEmpty ? "Morph local AI returned HTTP \(code)." : "Morph local AI returned HTTP \(code): \(message)"
         case .invalidResponse(let detail):
-            return "Invalid Muse response: \(detail)"
+            return "Invalid Morph local AI response: \(detail)"
         case .decodingError(let detail):
-            return "Failed to decode Muse response: \(detail)"
+            return "Failed to decode Morph local AI response: \(detail)"
         case .cancelled:
-            return "Muse request was cancelled."
-        case .unreachable(let detail):
-            return MuseBackend.offlineGuidance(endpoint: Self.formatEndpoint(detail))
+            return "Morph request was cancelled."
+        case .unreachable:
+            return "Morph's local AI engine is unavailable. Click Retry to start it."
         }
     }
 
@@ -275,14 +282,13 @@ public struct MuseBackend: LocalModelBackend {
     }
 
     public static func offlineGuidance(for baseURL: URL = MuseBackend.environmentBaseURL) -> String {
-        offlineGuidance(endpoint: displayEndpoint(for: baseURL))
+        _ = baseURL
+        return "Morph's local AI engine is not running. Click Retry to start it automatically."
     }
 
     public static func offlineGuidance(endpoint: String) -> String {
-        let cleanEndpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? defaultEndpointDisplay
-            : endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        return "Muse is not running at \(cleanEndpoint). Start Magnitude (e.g. muse-fast in Terminal or open Magnitude.app), then retry."
+        _ = endpoint
+        return "Morph's local AI engine is not running. Click Retry to start it automatically."
     }
 
     /// Formats a verbose raw model identifier (such as a Magnitude/HuggingFace GGUF path)
@@ -917,7 +923,7 @@ public struct MuseBackend: LocalModelBackend {
             case .cancelled:
                 return .cancelled
             case .timedOut:
-                return .httpError(408, "Muse request timed out.")
+                return .httpError(408, "Morph local AI request timed out.")
             case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
                 return .unreachable(Self.displayEndpoint(for: baseURL))
             default:
@@ -1001,7 +1007,7 @@ public enum LocalModelDiscovery {
 
     /// Probes Muse first — Morph's default local model runtime.
     /// Ollama is only probed when explicitly enabled via `MORPH_ALLOW_OLLAMA` / `MORPH_OLLAMA_BASE_URL`.
-    /// Morph NEVER auto-starts Muse, Magnitude, or Ollama.
+    /// Discovery itself is read-only; background startup is managed separately by `MuseLauncher`.
     public static func discover(
         museBackend: MuseBackend? = nil,
         ollamaBackend: OllamaBackend? = nil,

@@ -116,6 +116,7 @@ final class LocalModelBackendTests: XCTestCase {
     func testBackendConnectionStateEqualityAndHelpers() {
         let unknown: BackendConnectionState = .unknown
         let checking: BackendConnectionState = .checking
+        let starting: BackendConnectionState = .starting
         let ready: BackendConnectionState = .ready(
             backendName: "Muse",
             modelDisplayName: "Muse Glimmer 1.5 30B",
@@ -128,12 +129,19 @@ final class LocalModelBackendTests: XCTestCase {
         )
 
         XCTAssertFalse(unknown.isReady)
+        XCTAssertFalse(unknown.isStarting)
         XCTAssertFalse(unknown.isOffline)
         XCTAssertFalse(checking.isReady)
+        XCTAssertFalse(checking.isStarting)
         XCTAssertFalse(checking.isOffline)
+        XCTAssertFalse(starting.isReady)
+        XCTAssertTrue(starting.isStarting)
+        XCTAssertFalse(starting.isOffline)
         XCTAssertTrue(ready.isReady)
+        XCTAssertFalse(ready.isStarting)
         XCTAssertFalse(ready.isOffline)
         XCTAssertFalse(offline.isReady)
+        XCTAssertFalse(offline.isStarting)
         XCTAssertTrue(offline.isOffline)
         XCTAssertEqual(
             ready,
@@ -144,6 +152,7 @@ final class LocalModelBackendTests: XCTestCase {
             )
         )
         XCTAssertNotEqual(ready, offline)
+        XCTAssertNotEqual(starting, offline)
     }
 
     // MARK: - Config resolution order (read-only) & URL normalization
@@ -625,9 +634,15 @@ final class LocalModelBackendTests: XCTestCase {
             _ = try await backend.listModels()
             XCTFail("Expected unreachable error")
         } catch {
-            let expected = "Muse is not running at 127.0.0.1:10100. Start Magnitude (e.g. muse-fast in Terminal or open Magnitude.app), then retry."
-            XCTAssertEqual((error as? MuseBackendError)?.errorDescription, expected)
-            XCTAssertEqual(MuseBackend.offlineGuidance(for: MuseBackend.defaultBaseURL), expected)
+            let expectedUnreachable = "Morph's local AI engine is unavailable. Click Retry to start it."
+            let expectedGuidance = "Morph's local AI engine is not running. Click Retry to start it automatically."
+            let desc = (error as? MuseBackendError)?.errorDescription ?? ""
+            XCTAssertEqual(desc, expectedUnreachable)
+            XCTAssertEqual(MuseBackend.offlineGuidance(for: MuseBackend.defaultBaseURL), expectedGuidance)
+            for forbidden in ["Muse", "Magnitude", "muse-fast", "127.0.0.1:10100"] {
+                XCTAssertFalse(desc.contains(forbidden), "Unreachable description must not expose '\(forbidden)'")
+                XCTAssertFalse(expectedGuidance.contains(forbidden), "Offline guidance must not expose '\(forbidden)'")
+            }
         }
     }
 
@@ -802,5 +817,132 @@ final class LocalModelBackendTests: XCTestCase {
         await runner.refreshModels()
         XCTAssertTrue(runner.isOllamaReachable)
         XCTAssertEqual(runner.availableModels.first, "local-model")
+    }
+
+    // MARK: - MuseLauncher single-flight, test-safety & discovery tests
+
+    func testMuseLauncherAutoStartIsDisabledInTestEnvironment() async {
+        XCTAssertTrue(MorphEnvironment.isTestingEnvironment)
+        XCTAssertFalse(MuseLauncher.defaultAutoStartEnabled)
+        XCTAssertFalse(MuseLauncher.shared.autoStartEnabled)
+
+        let spawnCount = LockedBox(0)
+        let launcher = MuseLauncher(
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in
+                spawnCount.value += 1
+            },
+            readinessProbe: { nil },
+            pollIntervalNanoseconds: 5_000_000,
+            timeoutSeconds: 0.05
+        )
+        XCTAssertFalse(launcher.autoStartEnabled)
+        let result = await launcher.ensureRunning()
+        XCTAssertNil(result)
+        XCTAssertEqual(spawnCount.value, 0, "Default launcher in test environment must never spawn a process")
+    }
+
+    func testMuseLauncherReturnsImmediatelyWhenProbeAlreadyReadyWithoutSpawning() async {
+        let spawnCount = LockedBox(0)
+        let probeCount = LockedBox(0)
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in
+                spawnCount.value += 1
+            },
+            readinessProbe: {
+                probeCount.value += 1
+                return ["local-muse-ready"]
+            },
+            pollIntervalNanoseconds: 5_000_000,
+            timeoutSeconds: 1.0
+        )
+
+        let models = await launcher.ensureRunning()
+        XCTAssertEqual(models, ["local-muse-ready"])
+        XCTAssertEqual(spawnCount.value, 0, "Must not spawn when backend is already ready")
+        XCTAssertEqual(probeCount.value, 1)
+    }
+
+    func testMuseLauncherCoalescesConcurrentCallersSingleFlight() async {
+        let spawnCount = LockedBox(0)
+        let spawnedArgs = LockedBox<[String]>([])
+        let probeCount = LockedBox(0)
+
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, args in
+                spawnCount.value += 1
+                spawnedArgs.value = args
+            },
+            readinessProbe: {
+                let count = probeCount.value + 1
+                probeCount.value = count
+                // Initial probe (1) and first poll (2) return nil; second poll (3+) returns ready.
+                if count >= 3 {
+                    return ["coalesced-model"]
+                }
+                return nil
+            },
+            pollIntervalNanoseconds: 15_000_000,
+            timeoutSeconds: 2.0
+        )
+
+        let results = await withTaskGroup(of: [String]?.self) { group in
+            for _ in 0..<5 {
+                group.addTask {
+                    await launcher.ensureRunning()
+                }
+            }
+            var collected: [[String]?] = []
+            for await r in group {
+                collected.append(r)
+            }
+            return collected
+        }
+
+        XCTAssertEqual(spawnCount.value, 1, "Concurrent callers must coalesce into a single spawn")
+        XCTAssertEqual(spawnedArgs.value, ["serve"])
+        XCTAssertEqual(results.count, 5)
+        for result in results {
+            XCTAssertEqual(result, ["coalesced-model"])
+        }
+    }
+
+    func testMuseLauncherTimeoutReturnsNilWithoutSpawningRealDaemon() async {
+        let spawnCount = LockedBox(0)
+        let launcher = MuseLauncher(
+            autoStartEnabled: true,
+            binaryLocator: { URL(fileURLWithPath: "/fake/magnitude") },
+            processSpawner: { _, _ in
+                spawnCount.value += 1
+            },
+            readinessProbe: { nil },
+            pollIntervalNanoseconds: 10_000_000,
+            timeoutSeconds: 0.06
+        )
+
+        let result = await launcher.ensureRunning()
+        XCTAssertNil(result)
+        XCTAssertEqual(spawnCount.value, 1)
+    }
+
+    func testMuseLauncherBinaryDiscoveryRespectsEnvOverride() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-bin-discovery-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let fakeBin = tmpDir.appendingPathComponent("magnitude")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: fakeBin)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fakeBin.path)
+
+        let found = MuseLauncher.findBinary(
+            environment: ["MORPH_MAGNITUDE_BIN": fakeBin.path],
+            homeDirectory: tmpDir
+        )
+        XCTAssertEqual(found?.path, fakeBin.path)
     }
 }

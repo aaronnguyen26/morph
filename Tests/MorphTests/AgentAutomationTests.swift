@@ -2025,14 +2025,19 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertEqual(offlineRunner.selectedModel, "")
         if case .offline(let name, _, let guidance) = offlineRunner.backendState {
             XCTAssertEqual(name, "Muse")
-            XCTAssertTrue(guidance.contains("muse-fast") || guidance.contains("Magnitude"), guidance)
+            XCTAssertEqual(guidance, "Morph's local AI engine is not running. Click Retry to start it automatically.")
+            XCTAssertFalse(guidance.contains("muse-fast"), guidance)
+            XCTAssertFalse(guidance.contains("Magnitude"), guidance)
         } else {
             XCTFail("Expected .offline state, got \(offlineRunner.backendState)")
         }
 
         await offlineRunner.submit(goal: "hello").value
         XCTAssertFalse(offlineRunner.isRunning)
-        XCTAssertTrue(offlineRunner.errorMessage?.contains("Muse is not running") == true, "Got: \(offlineRunner.errorMessage ?? "nil")")
+        XCTAssertEqual(
+            offlineRunner.errorMessage,
+            "Morph's local AI engine is not running. Click Retry to start it automatically."
+        )
 
         // 2. Mid-run recovery: first chat fails with unreachable, refreshModels discovers new model ID,
         //    and the loop reads the refreshed activeBackend + selectedModel on retry.
@@ -2219,8 +2224,12 @@ final class AgentAutomationTests: XCTestCase {
         )
 
         let prompt = AgentRunner.systemPrompt(allowUserDesktop: false)
-        XCTAssertTrue(prompt.contains("running locally via Muse"))
+        XCTAssertTrue(prompt.contains("running locally on your Mac"))
         XCTAssertFalse(prompt.contains("running via Ollama"))
+        XCTAssertFalse(prompt.contains("Muse"))
+        XCTAssertFalse(prompt.contains("Magnitude"))
+        XCTAssertFalse(prompt.contains("Google OAuth"))
+        XCTAssertFalse(prompt.contains("find_files"))
         XCTAssertTrue(prompt.contains("noca_open"))
         XCTAssertTrue(prompt.contains("noca_observe"))
         XCTAssertTrue(prompt.contains("noca_terminal"))

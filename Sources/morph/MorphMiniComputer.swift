@@ -260,7 +260,19 @@ public enum MorphVirtualComputer {
         } else if trimmed.hasPrefix("/") {
             candidate = URL(fileURLWithPath: trimmed)
         } else {
-            candidate = baseDir.appendingPathComponent(trimmed)
+            var relative = trimmed
+            if defaultSubdirectory == "workspace" {
+                if relative == "workspace" || relative == "./workspace" || relative == "workspace/" || relative == "./workspace/" {
+                    relative = "."
+                } else if relative.hasPrefix("./workspace/") {
+                    relative = String(relative.dropFirst("./workspace/".count))
+                } else if relative.hasPrefix("workspace/") {
+                    relative = String(relative.dropFirst("workspace/".count))
+                }
+            }
+            candidate = (relative.isEmpty || relative == ".")
+                ? baseDir
+                : baseDir.appendingPathComponent(relative)
         }
 
         let canonicalTarget = canonicalizeURL(candidate, fileManager: fileManager)

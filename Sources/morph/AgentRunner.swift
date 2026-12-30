@@ -172,6 +172,7 @@ public final class AgentRunner: ObservableObject {
     private let toolDefinitionsProvider: ToolDefinitionsProvider
     private let irreversibleChecker: IrreversibleChecker
     private let toolExecutor: ToolExecutor
+    private let launcher: MuseLauncher
 
     private var runTask: Task<Void, Never>?
     private var runTaskID: UUID?
@@ -189,10 +190,12 @@ public final class AgentRunner: ObservableObject {
             AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
         },
         toolExecutor: ToolExecutor? = nil,
-        backend: (any LocalModelBackend)? = nil
+        backend: (any LocalModelBackend)? = nil,
+        launcher: MuseLauncher = .shared
     ) {
         self.injectedClient = client
         self.injectedBackend = backend
+        self.launcher = launcher
         self.maxSteps = maxSteps.map { max(1, $0) }
         self.brainStore = brainStore
         self.allowUserDesktop = allowUserDesktop
@@ -217,8 +220,8 @@ public final class AgentRunner: ObservableObject {
 
     // MARK: - Model Discovery
 
-    public func refreshModels() async {
-        if !backendState.isReady {
+    public func refreshModels(autoStartIfNeeded: Bool = false) async {
+        if !backendState.isReady && !backendState.isStarting {
             backendState = .checking
         }
 
@@ -263,14 +266,17 @@ public final class AgentRunner: ObservableObject {
             return
         }
 
-        // Morph NEVER auto-starts Muse, Magnitude, or Ollama.
-        let museBaseURL = MuseBackend.environmentBaseURL
-        let guidance: String
-        if LocalModelDiscovery.ollamaExplicitlyEnabled {
-            guidance = "\(MuseBackend.offlineGuidance(for: museBaseURL)) (Opt-in Ollama at \(LocalModelDiscovery.ollamaBaseURL.absoluteString) was also unreachable.)"
-        } else {
-            guidance = MuseBackend.offlineGuidance(for: museBaseURL)
+        if autoStartIfNeeded && launcher.autoStartEnabled {
+            backendState = .starting
+            if let models = await launcher.ensureRunning(), !models.isEmpty {
+                let muse = LocalModelDiscovery.museBackend()
+                applyBackendReady(muse, models: models)
+                return
+            }
         }
+
+        let museBaseURL = MuseBackend.environmentBaseURL
+        let guidance = MuseBackend.offlineGuidance(for: museBaseURL)
         activeBackend = nil
         availableModels = []
         selectedModel = ""
@@ -469,8 +475,19 @@ public final class AgentRunner: ObservableObject {
             }
         }
 
-        if selectedModel.isEmpty && availableModels.isEmpty {
-            await refreshModels()
+        // Lazily adopt an injected client/backend without a discovery round
+        // trip (tests preset `selectedModel` and skip `refreshModels`).
+        if activeBackend == nil, let injectedBackend {
+            activeBackend = injectedBackend
+            activeBackendName = injectedBackend.displayName
+        } else if activeBackend == nil, let injectedClient {
+            let ollama = OllamaBackend(client: injectedClient)
+            activeBackend = ollama
+            activeBackendName = ollama.displayName
+        }
+
+        if activeBackend == nil || (selectedModel.isEmpty && availableModels.isEmpty) {
+            await refreshModels(autoStartIfNeeded: true)
         }
 
         guard !Task.isCancelled else {
@@ -497,7 +514,7 @@ public final class AgentRunner: ObservableObject {
             if let discoveryError = lastDiscoveryError, !discoveryError.isEmpty {
                 msg = discoveryError
             } else if backendState.isReady {
-                msg = "Muse returned no available models. Verify Magnitude has a model loaded, then retry."
+                msg = "Morph's local AI engine returned no available models. Click Retry to reconnect."
             } else {
                 msg = MuseBackend.offlineGuidance(for: MuseBackend.environmentBaseURL)
             }
@@ -505,16 +522,6 @@ public final class AgentRunner: ObservableObject {
             return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)
         }
 
-        // Lazily adopt an injected client/backend without a discovery round
-        // trip (tests preset `selectedModel` and skip `refreshModels`).
-        if activeBackend == nil, let injectedBackend {
-            activeBackend = injectedBackend
-            activeBackendName = injectedBackend.displayName
-        } else if activeBackend == nil, let injectedClient {
-            let ollama = OllamaBackend(client: injectedClient)
-            activeBackend = ollama
-            activeBackendName = ollama.displayName
-        }
         guard activeBackend != nil else {
             let msg = lastDiscoveryError ?? MuseBackend.offlineGuidance(for: MuseBackend.environmentBaseURL)
             if isCurrentRootRun() { errorMessage = msg }
@@ -1426,17 +1433,15 @@ public final class AgentRunner: ObservableObject {
         let nocaEnabled = NOCAStore.shared.snapshotConfig().enabled
         if allowUserDesktop {
             let desktopNOCALine = nocaEnabled
-                ? "\n- NOCA computer-use (enabled): use `noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write` inside Morph's Virtual Computer first. Use `target=\"desktop\"` only when the goal genuinely requires the user's visible desktop, and expect approval."
+                ? "\n- Virtual Computer tools (enabled): use `noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write` inside Morph's Virtual Computer first. Use `target=\"desktop\"` only when the goal genuinely requires the user's visible desktop, and expect approval."
                 : ""
             return """
-            You are Morph, an autonomous local macOS automation agent running locally via Muse.
+            You are Morph, an autonomous local macOS automation agent running locally on your Mac.
 
             Choose the right tools autonomously for each step—no mode-switching is needed:
-            - Primary NVIDIA NOCA Virtual Computer (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`): run web, shell, file, and clipboard tasks inside Morph's isolated Virtual Computer (`~/.morph/node`).
-            - Zero-Key Mac Connectors (no API keys required): use `calendar_list` / `calendar_create` for Calendar, `reminders_list` / `reminders_create` for Reminders, `notes_search` / `notes_create` for Apple Notes, `contacts_search` for Apple Contacts, and `browser_history` / `browser_bookmarks` for browser history/bookmarks.
-            - Optional Google OAuth Connectors: if enabled and signed in, `gmail_search` / `gmail_read` and `drive_search` query Gmail and Drive directly.
-            - User desktop & logged-in browser tools (`ext_*`, `open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`, `read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use only when explicitly needed on the user's visible desktop.
-            - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `find_files`: recall or store durable user preferences, context, and project notes.
+            - Primary Virtual Computer (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`): run web, shell, file, and clipboard tasks inside Morph's isolated Virtual Computer (`~/.morph/node`).
+            - User desktop & logged-in browser tools (`open_url`, `read_browser_page`, `main_browser_click`, `main_browser_type`, `read_screen_vision`, `inspect_ui_elements`, `get_screen_context`): use only when explicitly needed on the user's visible desktop.
+            - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`: recall or store durable user preferences, context, and project notes.
 
             Rules:
             1. Always observe (`noca_observe`) before clicking or typing by index, pass `observation_id` when available, and do not repeat identical calls without changing approach.
@@ -1447,9 +1452,9 @@ public final class AgentRunner: ObservableObject {
 
         let virtualWorkflow = nocaEnabled
             ? """
-            - Primary NVIDIA NOCA Virtual Browser: use `noca_open`, `noca_observe`, `noca_click`, `noca_type` (with `submit` and `observation_id`), `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` inside Morph's isolated Virtual Computer browser.
-            - Primary NVIDIA NOCA Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
-            - Primary NVIDIA NOCA Virtual Clipboard: use `noca_clipboard_read` and `noca_clipboard_write` (backed by `~/.morph/node/clipboard.txt`, never the host macOS clipboard).
+            - Primary Virtual Browser: use `noca_open`, `noca_observe`, `noca_click`, `noca_type` (with `submit` and `observation_id`), `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` inside Morph's isolated Virtual Computer browser.
+            - Primary Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
+            - Primary Virtual Clipboard: use `noca_clipboard_read` and `noca_clipboard_write` (backed by `~/.morph/node/clipboard.txt`, never the host macOS clipboard).
             """
             : """
             - Virtual Browser: use `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, and `browser_snapshot` inside Morph's isolated Virtual Computer browser.
@@ -1457,15 +1462,13 @@ public final class AgentRunner: ObservableObject {
             """
 
         return """
-        You are Morph, an autonomous local macOS agent running locally via Muse and operating strictly inside your isolated Virtual Computer (`MorphSandboxBrowser` + `~/.morph/node`).
+        You are Morph, an autonomous local macOS agent running locally on your Mac and operating strictly inside your isolated Virtual Computer (`MorphSandboxBrowser` + `~/.morph/node`).
         NEVER interact with the user's real screen, windows, host clipboard, Mail.app, or main browser.
 
         Tool routing:
         \(virtualWorkflow)
         - Sign-in required: if `noca_open` or `noca_observe` reports `NEEDS_SIGN_IN`, stop and ask the user to click **Sign In** on Morph's Virtual Computer preview so they can sign in directly inside Morph's isolated Virtual Computer window without touching their real browser.
-        - Zero-Key Mac Connectors (no API keys required, never steal focus): use `calendar_list` / `calendar_create` for Calendar, `reminders_list` / `reminders_create` for Reminders, `notes_search` / `notes_create` for Apple Notes, `contacts_search` for Apple Contacts, and `browser_history` / `browser_bookmarks` for read-only browser history/bookmarks.
-        - Optional Google OAuth Connectors: if enabled and signed in, `gmail_search` / `gmail_read` and `drive_search` query Gmail and Drive directly.
-        - Memory, file lookup & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), `find_files`, and `delegate_subtask`.
+        - Memory & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`.
 
         Rules:
         1. Always observe (`noca_observe`) before clicking or typing by index, pass `observation_id` when available, and do not repeat identical calls without changing approach.

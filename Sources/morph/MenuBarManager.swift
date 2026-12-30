@@ -70,6 +70,8 @@ public final class MenuBarManager: NSObject {
                 statusText = "\(name) • Ready"
             case .checking:
                 statusText = "\(backendName) • Checking..."
+            case .starting:
+                statusText = "\(backendName) • Starting..."
             case .offline(let offlineBackend, _, _):
                 let name = offlineBackend.isEmpty ? backendName : offlineBackend
                 statusText = "\(name) • Offline"

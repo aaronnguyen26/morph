@@ -142,6 +142,8 @@ public struct ConnectorsSettingsView: View {
             return "Ready"
         case .checking:
             return "Checking"
+        case .starting:
+            return "Starting..."
         case .offline:
             return "Offline"
         case .unknown:
@@ -153,7 +155,7 @@ public struct ConnectorsSettingsView: View {
         switch agentRunner.backendState {
         case .ready:
             return "checkmark.circle"
-        case .checking:
+        case .checking, .starting:
             return "clock"
         case .offline, .unknown:
             return agentRunner.isOllamaReachable ? "checkmark.circle" : "bolt.horizontal.circle"
@@ -169,7 +171,7 @@ public struct ConnectorsSettingsView: View {
             if !baseURL.isEmpty {
                 return baseURL
             }
-        case .unknown, .checking:
+        case .unknown, .checking, .starting:
             break
         }
         return MuseBackend.displayEndpoint(for: MuseBackend.environmentBaseURL)
