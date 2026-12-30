@@ -32,16 +32,6 @@ public final class MorphController: NSObject, NSWindowDelegate {
         setupPanel()
         setupObservers()
         setupClickOutsideMonitor()
-        syncExtensionBridgeState()
-    }
-
-    private func syncExtensionBridgeState() {
-        guard !MorphEnvironment.isTestingEnvironment else { return }
-        if ConnectorsStore.shared.isEnabled(.browserExtension) {
-            MorphExtensionBridge.shared.start()
-        } else {
-            MorphExtensionBridge.shared.stop()
-        }
     }
 
     public var isAgentPopupOpen: Bool {
@@ -172,15 +162,6 @@ public final class MorphController: NSObject, NSWindowDelegate {
             self?.syncPanelLayout()
         }
         .store(in: &cancellables)
-
-        if !MorphEnvironment.isTestingEnvironment {
-            ConnectorsStore.shared.$enabledStates
-                .receive(on: RunLoop.main)
-                .sink { [weak self] _ in
-                    self?.syncExtensionBridgeState()
-                }
-                .store(in: &cancellables)
-        }
     }
 
     private func setupClickOutsideMonitor() {
@@ -292,14 +273,14 @@ public final class MorphController: NSObject, NSWindowDelegate {
         } else {
             let contentView = ConnectorsSettingsView(agentRunner: model.agentRunner)
             let hosting = NSHostingView(rootView: contentView)
-            let rect = NSRect(x: 0, y: 0, width: 540, height: 600)
+            let rect = NSRect(x: 0, y: 0, width: 460, height: 380)
             let newWindow = NSWindow(
                 contentRect: rect,
                 styleMask: [.titled, .closable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
-            newWindow.title = "Morph — Settings"
+            newWindow.title = "Morph Settings"
             newWindow.isReleasedWhenClosed = false
             newWindow.contentView = hosting
             newWindow.center()
@@ -350,7 +331,6 @@ public final class MorphController: NSObject, NSWindowDelegate {
             clickOutsideMonitor = nil
         }
         cancellables.removeAll()
-        MorphExtensionBridge.shared.stop()
         settingsWindow?.close()
         settingsWindow = nil
         panel?.dismissToBackground()

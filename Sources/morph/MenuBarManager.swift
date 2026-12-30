@@ -38,10 +38,8 @@ public final class MenuBarManager: NSObject {
         Publishers.MergeMany([
             model.$isCommandBarPresented.map { _ in () }.eraseToAnyPublisher(),
             model.theme.$mode.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$selectedModel.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$selectedModelDisplayName.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$activeBackendName.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$backendState.map { _ in () }.eraseToAnyPublisher(),
+            model.agentRunner.$isOllamaReachable.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isVirtualComputerVisible.map { _ in () }.eraseToAnyPublisher()
         ])
@@ -59,37 +57,28 @@ public final class MenuBarManager: NSObject {
         titleItem.isEnabled = false
         menu.addItem(titleItem)
 
-        let backendName = model.agentRunner.activeBackendName.isEmpty ? "Muse" : model.agentRunner.activeBackendName
         let statusText: String
         if model.agentRunner.isRunning {
-            statusText = "\(backendName) • Running"
+            statusText = "Morph • Working"
         } else {
             switch model.agentRunner.backendState {
-            case .ready(let readyBackend, _, _):
-                let name = readyBackend.isEmpty ? backendName : readyBackend
-                statusText = "\(name) • Ready"
-            case .checking:
-                statusText = "\(backendName) • Checking..."
-            case .starting:
-                statusText = "\(backendName) • Starting..."
-            case .offline(let offlineBackend, _, _):
-                let name = offlineBackend.isEmpty ? backendName : offlineBackend
-                statusText = "\(name) • Offline"
+            case .ready:
+                statusText = "Morph • Ready"
+            case .checking, .starting:
+                statusText = "Morph • Starting..."
+            case .offline:
+                statusText = "Morph • Offline"
             case .unknown:
-                statusText = model.agentRunner.isOllamaReachable ? "\(backendName) • Ready" : "\(backendName) • Offline"
+                statusText = model.agentRunner.isOllamaReachable ? "Morph • Ready" : "Morph • Offline"
             }
         }
-        let shortModel = model.agentRunner.selectedModelDisplayName.isEmpty
-            ? MuseBackend.formatDisplayName(model.agentRunner.selectedModel)
-            : model.agentRunner.selectedModelDisplayName
-        let modelStatusTitle = shortModel.isEmpty ? statusText : "\(statusText) · \(shortModel)"
-        let modelStatusItem = NSMenuItem(
-            title: modelStatusTitle,
+        let statusItem = NSMenuItem(
+            title: statusText,
             action: nil,
             keyEquivalent: ""
         )
-        modelStatusItem.isEnabled = false
-        menu.addItem(modelStatusItem)
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
 
         menu.addItem(NSMenuItem.separator())
 

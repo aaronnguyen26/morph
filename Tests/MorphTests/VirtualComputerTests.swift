@@ -47,7 +47,6 @@ final class VirtualComputerTests: XCTestCase {
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
         for gated in [
-            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
             "read_browser_page", "read_screen_vision", "get_screen_context", "compose_email",
             "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url"
         ] {
@@ -61,14 +60,42 @@ final class VirtualComputerTests: XCTestCase {
             XCTAssertFalse(defaultNames.contains(legacyDuplicate), "\(legacyDuplicate) must be excluded from default NOCA toolset")
         }
         let desktopNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
-        XCTAssertTrue(desktopNames.contains("ext_click"))
         XCTAssertTrue(desktopNames.contains("read_browser_page"))
         let result = await AgentToolRegistry.execute(
-            toolName: "ext_click",
-            arguments: ["tab_id": .int(1), "target": .string("#go")],
+            toolName: "read_browser_page",
+            arguments: [:],
             allowUserDesktop: false
         )
         XCTAssertFalse(result.success)
+    }
+
+    func testDefaultToolsetContainsOnly21VirtualComputerSecondBrainAndSubtaskTools() async {
+        let defaultTools = AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: true)
+        let defaultNames = Set(defaultTools.map(\.function.name))
+        let expected: Set<String> = AgentToolRegistry.nocaVirtualComputerToolNames
+            .union(["brain_remember", "brain_recall", "brain_list", "brain_forget", "delegate_subtask"])
+
+        XCTAssertEqual(defaultTools.count, 21)
+        XCTAssertEqual(defaultNames, expected)
+
+        let allToolsWithDesktop = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))
+        let removedConnectorTools = [
+            "browser_history", "browser_bookmarks",
+            "calendar_list", "calendar_create",
+            "reminders_list", "reminders_create",
+            "gmail_search", "gmail_read", "drive_search",
+            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
+            "notes_search", "notes_create", "contacts_search",
+            "find_files"
+        ]
+        for removed in removedConnectorTools {
+            XCTAssertFalse(defaultNames.contains(removed), "Removed tool \(removed) must not be in default toolset")
+            XCTAssertFalse(allToolsWithDesktop.contains(removed), "Removed tool \(removed) must not be in desktop toolset")
+        }
+
+        let removedExec = await AgentToolRegistry.execute(toolName: "gmail_search", arguments: [:], allowUserDesktop: true)
+        XCTAssertFalse(removedExec.success)
+        XCTAssertTrue(removedExec.output.contains("Unknown tool"))
     }
 
     func testVirtualComputerHomeScreenSupportsLightAndDarkAndIsNotDebugPage() {

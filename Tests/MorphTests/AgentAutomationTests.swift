@@ -169,29 +169,17 @@ final class AgentAutomationTests: XCTestCase {
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
 
-        let expectedSafeConnectorsAndMemory: Set<String> = [
-            "browser_history",
-            "browser_bookmarks",
-            "calendar_list",
-            "calendar_create",
-            "reminders_list",
-            "reminders_create",
-            "gmail_search",
-            "gmail_read",
-            "drive_search",
-            "notes_search",
-            "notes_create",
-            "contacts_search",
+        let expectedMemoryAndSubtask: Set<String> = [
             "brain_remember",
             "brain_recall",
             "brain_list",
             "brain_forget",
-            "find_files",
             "delegate_subtask"
         ]
-        let expectedDefault = AgentToolRegistry.nocaVirtualComputerToolNames.union(expectedSafeConnectorsAndMemory)
+        let expectedDefault = AgentToolRegistry.nocaVirtualComputerToolNames.union(expectedMemoryAndSubtask)
 
         XCTAssertEqual(defaultNames, expectedDefault)
+        XCTAssertEqual(defaultNames.count, 21)
         XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedDefault.count)
         XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
         XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.legacySandboxBrowserToolNames))
@@ -200,7 +188,7 @@ final class AgentAutomationTests: XCTestCase {
 
         // Legacy non-NOCA sandbox mode keeps legacy browser_* + run_shell while still blocking userDesktopToolNames.
         let legacyNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: false).map(\.function.name))
-        let expectedLegacy = expectedSafeConnectorsAndMemory
+        let expectedLegacy = expectedMemoryAndSubtask
             .union(AgentToolRegistry.legacySandboxBrowserToolNames)
             .union(["run_shell"])
         XCTAssertEqual(legacyNames, expectedLegacy)
@@ -226,7 +214,6 @@ final class AgentAutomationTests: XCTestCase {
         for blockedTool in [
             "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements",
             "open_url", "main_browser_click", "main_browser_type", "read_browser_page",
-            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
             "read_screen_vision", "get_screen_context", "compose_email", "clipboard_read", "clipboard_write", "noca_drag"
         ] {
             let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue])
@@ -322,8 +309,8 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(capturedToolNames.all.contains("noca_open"))
         XCTAssertTrue(capturedToolNames.all.contains("noca_observe"))
         XCTAssertTrue(capturedToolNames.all.contains("noca_terminal"))
-        XCTAssertTrue(capturedToolNames.all.contains("browser_history"))
-        XCTAssertTrue(capturedToolNames.all.contains("browser_bookmarks"))
+        XCTAssertFalse(capturedToolNames.all.contains("browser_history"))
+        XCTAssertFalse(capturedToolNames.all.contains("browser_bookmarks"))
         XCTAssertFalse(capturedToolNames.all.contains("browser_open"))
         XCTAssertFalse(capturedToolNames.all.contains("run_shell"))
         XCTAssertFalse(capturedToolNames.all.contains("read_browser_page"))
@@ -348,10 +335,9 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "noca_terminal", arguments: ["command": .string("rm -rf /tmp/morph_test")]))
         XCTAssertNotNil(AgentToolRegistry.isIrreversible(toolName: "noca_terminal", arguments: ["command": .string("sudo ls")]))
 
-        // UserDesktop tools (including all 5 closed isolation leaks + noca_drag + extension/main browser) must always require approval
+        // UserDesktop tools (including all 5 closed isolation leaks + noca_drag + main browser) must always require approval
         for gatedTool in [
             "mouse_click", "open_app", "open_url", "main_browser_click", "main_browser_type",
-            "ext_list_tabs", "ext_open_tab", "ext_read_tab", "ext_click", "ext_type", "ext_close_tab",
             "read_browser_page", "read_screen_vision", "get_screen_context",
             "compose_email", "clipboard_read", "clipboard_write", "noca_drag"
         ] {
@@ -375,18 +361,6 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "run_shell", arguments: ["command": .string("ls -la")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_open", arguments: ["url": .string("https://example.com")]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_read", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_history", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "browser_bookmarks", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "calendar_list", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "calendar_create", arguments: ["title": .string("Sync"), "start_iso": .string("2026-12-16T10:00:00Z"), "end_iso": .string("2026-12-16T11:00:00Z")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "reminders_list", arguments: [:]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "reminders_create", arguments: ["title": .string("Buy milk")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_search", arguments: ["query": .string("invoice")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "gmail_read", arguments: ["id": .string("msg-1")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "drive_search", arguments: ["query": .string("roadmap")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "notes_search", arguments: ["query": .string("meeting")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "notes_create", arguments: ["title": .string("Todo"), "body": .string("Buy milk")]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "contacts_search", arguments: ["query": .string("Alice")]))
     }
 
     func testAgentToolRegistryExecuteUnknownToolReturnsFailure() async {
@@ -1238,15 +1212,7 @@ final class AgentAutomationTests: XCTestCase {
         )
         XCTAssertFalse(blockedInspectRes.success, blockedInspectRes.output)
 
-        // Explicit allowUserDesktop + connector enabled allows test-mode execution.
-        let previousScreenVision = ConnectorsStore.shared.isEnabled(.screenVision)
-        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: true)
-        defer {
-            Task { @MainActor in
-                await ConnectorsStore.shared.setEnabled(.screenVision, enabled: previousScreenVision)
-            }
-        }
-
+        // Explicit allowUserDesktop allows test-mode execution.
         let contextRes = await AgentToolRegistry.execute(
             toolName: "get_screen_context",
             arguments: [:],
@@ -1512,8 +1478,8 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(defaultTools["noca_open"]?.contains("Virtual Computer") == true)
         XCTAssertTrue(defaultTools["noca_observe"]?.contains("Virtual Computer") == true)
         XCTAssertTrue(defaultTools["noca_terminal"]?.contains("~/.morph/node") == true)
-        XCTAssertTrue(defaultTools["browser_history"]?.contains("browser history") == true)
-        XCTAssertTrue(defaultTools["browser_bookmarks"]?.contains("browser bookmarks") == true)
+        XCTAssertNil(defaultTools["browser_history"])
+        XCTAssertNil(defaultTools["browser_bookmarks"])
 
         let allTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0.function.description) })
         XCTAssertTrue(allTools["open_url"]?.contains("default main browser") == true)
@@ -1675,177 +1641,6 @@ final class AgentAutomationTests: XCTestCase {
         let testNodePaths = MorphMiniComputer.provisionNode()
         XCTAssertTrue(shellResult.output.contains(testNodePaths.workspaceURL.path), shellResult.output)
         XCTAssertTrue(shellResult.output.contains("\(testNodePaths.homeURL.path)|\(testNodePaths.tmpURL.path)"), shellResult.output)
-    }
-
-    func testMorphBrowserDataBridgeReadsHistoryAndBookmarksSafely() throws {
-        let fm = FileManager.default
-        let tempRoot = fm.temporaryDirectory.appendingPathComponent("morph-browser-bridge-test-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempRoot) }
-
-        let polarRoot = tempRoot.appendingPathComponent("com.polar.browser.host", isDirectory: true)
-        let defaultDir = polarRoot.appendingPathComponent("Default", isDirectory: true)
-        let workDir = polarRoot.appendingPathComponent("Profile 4", isDirectory: true)
-        try fm.createDirectory(at: defaultDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
-
-        let localState: [String: Any] = [
-            "profile": [
-                "last_active_profiles": ["Default", "Profile 4"],
-                "info_cache": [
-                    "Default": ["name": "Personal"],
-                    "Profile 4": ["name": "Work"]
-                ]
-            ]
-        ]
-        let localStateData = try JSONSerialization.data(withJSONObject: localState)
-        try localStateData.write(to: polarRoot.appendingPathComponent("Local State"))
-
-        // Create SQLite History DB in Default profile
-        let historyURL = defaultDir.appendingPathComponent("History")
-        var db: OpaquePointer?
-        XCTAssertEqual(sqlite3_open(historyURL.path, &db), SQLITE_OK)
-        defer { if let db { sqlite3_close(db) } }
-
-        let createSQL = "CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_time INTEGER);"
-        XCTAssertEqual(sqlite3_exec(db, createSQL, nil, nil, nil), SQLITE_OK)
-        let insertSQL = """
-        INSERT INTO urls (url, title, visit_count, last_visit_time) VALUES
-        ('https://mail.google.com/mail/u/0/#inbox', 'Inbox - Gmail', 12, 13380000000000000),
-        ('https://github.com/aaron/morph', 'Morph Repo', 5, 13379000000000000);
-        """
-        XCTAssertEqual(sqlite3_exec(db, insertSQL, nil, nil, nil), SQLITE_OK)
-
-        // Create Bookmarks JSON in Default and AccountBookmarks in Profile 4
-        let defaultBookmarks: [String: Any] = [
-            "roots": [
-                "bookmark_bar": [
-                    "type": "folder",
-                    "name": "Bookmarks Bar",
-                    "children": [
-                        ["type": "url", "name": "Gmail", "url": "https://mail.google.com"],
-                        [
-                            "type": "folder",
-                            "name": "Dev",
-                            "children": [
-                                ["type": "url", "name": "Swift Docs", "url": "https://swift.org/documentation"]
-                            ]
-                        ]
-                    ]
-                ]
-            ]
-        ]
-        try JSONSerialization.data(withJSONObject: defaultBookmarks)
-            .write(to: defaultDir.appendingPathComponent("Bookmarks"))
-
-        let workBookmarks: [String: Any] = [
-            "roots": [
-                "bookmark_bar": [
-                    "type": "folder",
-                    "name": "Bookmarks Bar",
-                    "children": [
-                        ["type": "url", "name": "Linear", "url": "https://linear.app"]
-                    ]
-                ]
-            ]
-        ]
-        try JSONSerialization.data(withJSONObject: workBookmarks)
-            .write(to: workDir.appendingPathComponent("AccountBookmarks"))
-
-        let roots = [MorphBrowserDataBridge.BrowserDataRoot(browserName: "Polar", directoryURL: polarRoot)]
-        let profiles = MorphBrowserDataBridge.discoverProfiles(roots: roots)
-        XCTAssertEqual(profiles.map(\.displayName), ["Personal", "Work"])
-
-        let allHistory = MorphBrowserDataBridge.readHistory(roots: roots)
-        XCTAssertEqual(allHistory.count, 2)
-        XCTAssertEqual(allHistory.first?.url, "https://mail.google.com/mail/u/0/#inbox")
-        XCTAssertEqual(allHistory.first?.profileName, "Personal")
-        XCTAssertNotNil(allHistory.first?.lastVisitDate)
-
-        let gmailHistory = MorphBrowserDataBridge.readHistory(query: "gmail", roots: roots)
-        XCTAssertEqual(gmailHistory.count, 1)
-        XCTAssertEqual(gmailHistory.first?.title, "Inbox - Gmail")
-
-        let allBookmarks = MorphBrowserDataBridge.readBookmarks(roots: roots)
-        XCTAssertEqual(allBookmarks.count, 3)
-
-        let devBookmarks = MorphBrowserDataBridge.readBookmarks(query: "swift", profile: "Personal", roots: roots)
-        XCTAssertEqual(devBookmarks.count, 1)
-        XCTAssertTrue(devBookmarks.first?.folderPath.hasSuffix("Bookmarks Bar/Dev") == true, "Got: \(devBookmarks.first?.folderPath ?? "nil")")
-
-        let historyToolOut = MorphBrowserDataBridge.formatHistoryToolResult(query: "morph", roots: roots)
-        XCTAssertTrue(historyToolOut.success)
-        XCTAssertTrue(historyToolOut.output.contains("https://github.com/aaron/morph"))
-
-        let bookmarksToolOut = MorphBrowserDataBridge.formatBookmarksToolResult(profile: "Work", roots: roots)
-        XCTAssertTrue(bookmarksToolOut.success)
-        XCTAssertTrue(bookmarksToolOut.output.contains("https://linear.app"))
-    }
-
-    func testConnectorBackedToolsRespectConnectorsStoreToggles() async {
-        // Ensure calendar, reminders, gmail, googleDrive are disabled
-        for id in [ConnectorID.calendar, .reminders, .gmail, .googleDrive] {
-            await ConnectorsStore.shared.setEnabled(id, enabled: false)
-        }
-
-        let gatedTools: [(String, [String: JSONValue])] = [
-            ("calendar_list", [:]),
-            ("calendar_create", ["title": .string("Sync"), "start_iso": .string("2026-12-16T10:00:00Z"), "end_iso": .string("2026-12-16T11:00:00Z")]),
-            ("reminders_list", [:]),
-            ("reminders_create", ["title": .string("Buy milk")]),
-            ("gmail_search", ["query": .string("test")]),
-            ("gmail_read", ["id": .string("123")]),
-            ("drive_search", ["query": .string("notes")])
-        ]
-
-        for (toolName, args) in gatedTools {
-            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args)
-            XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
-            XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
-        }
-
-        // Verify browserData, screenVision, browserExtension, and localMacData tools also respect ConnectorsStore toggles
-        await ConnectorsStore.shared.setEnabled(.browserData, enabled: false)
-        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: false)
-        await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: false)
-        await ConnectorsStore.shared.setEnabled(.localMacData, enabled: false)
-
-        let nonDesktopZeroKeyTools: [(String, [String: JSONValue])] = [
-            ("browser_history", [:]),
-            ("browser_bookmarks", [:]),
-            ("notes_search", ["query": .string("meeting")]),
-            ("notes_create", ["title": .string("Test"), "body": .string("Body")]),
-            ("contacts_search", ["query": .string("Alice")])
-        ]
-
-        for (toolName, args) in nonDesktopZeroKeyTools {
-            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args)
-            XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
-            XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
-        }
-
-        // User-desktop connectors also respect ConnectorsStore toggles when allowUserDesktop == true.
-        let desktopConnectorTools: [(String, [String: JSONValue])] = [
-            ("read_screen_vision", [:]),
-            ("ext_list_tabs", [:]),
-            ("ext_open_tab", ["url": .string("https://example.com")]),
-            ("ext_read_tab", [:]),
-            ("ext_click", ["tab_id": .int(1), "target": .string("button")]),
-            ("ext_type", ["tab_id": .int(1), "selector": .string("input"), "text": .string("hi")]),
-            ("ext_close_tab", ["tab_id": .int(1)])
-        ]
-
-        for (toolName, args) in desktopConnectorTools {
-            let result = await AgentToolRegistry.execute(toolName: toolName, arguments: args, allowUserDesktop: true)
-            XCTAssertFalse(result.success, "\(toolName) should fail when its connector is disabled")
-            XCTAssertTrue(result.output.contains("Connectors & Settings (⌘,)"), "\(toolName) output: \(result.output)")
-        }
-
-        // Restore safe default enabled states.
-        await ConnectorsStore.shared.setEnabled(.browserData, enabled: true)
-        await ConnectorsStore.shared.setEnabled(.localMacData, enabled: true)
-        await ConnectorsStore.shared.setEnabled(.screenVision, enabled: false)
-        await ConnectorsStore.shared.setEnabled(.browserExtension, enabled: false)
     }
 
     // MARK: - 15. Wave 2 NOCA-Primary, Strict Isolation, Muse & Assessor Tests
@@ -2181,27 +1976,6 @@ final class AgentAutomationTests: XCTestCase {
         runner.clear()
         XCTAssertEqual(MorphSandboxBrowser.shared.liveStatusText, "")
         XCTAssertNil(MorphSandboxBrowser.shared.lastSnapshotImage)
-    }
-
-    func testConnectorsStoreSafeDefaultsDisableBrowserExtensionAndScreenVision() {
-        XCTAssertFalse(ConnectorID.browserExtension.defaultEnabled)
-        XCTAssertFalse(ConnectorID.screenVision.defaultEnabled)
-        XCTAssertTrue(ConnectorID.browserData.defaultEnabled)
-        XCTAssertTrue(ConnectorID.localMacData.defaultEnabled)
-        XCTAssertFalse(ConnectorID.calendar.defaultEnabled)
-        XCTAssertFalse(ConnectorID.reminders.defaultEnabled)
-        XCTAssertFalse(ConnectorID.gmail.defaultEnabled)
-        XCTAssertFalse(ConnectorID.googleDrive.defaultEnabled)
-
-        let tempStorage = FileManager.default.temporaryDirectory
-            .appendingPathComponent("morph-connectors-defaults-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: tempStorage) }
-
-        let store = ConnectorsStore(storageURL: tempStorage)
-        XCTAssertFalse(store.isEnabled(.browserExtension))
-        XCTAssertFalse(store.isEnabled(.screenVision))
-        XCTAssertTrue(store.isEnabled(.browserData))
-        XCTAssertTrue(store.isEnabled(.localMacData))
     }
 
     func testModelRouterAndSystemPromptPrioritizeMuseAndNOCAVirtualComputer() {

@@ -100,9 +100,6 @@ if [ -d "$DIR/Resources" ]; then
             fi
         done
     fi
-    if [ -d "$DIR/Resources/MorphBrowserExtension" ]; then
-        cp -R "$DIR/Resources/MorphBrowserExtension" "$RESOURCES_DIR/MorphBrowserExtension"
-    fi
 fi
 
 # Write Info.plist

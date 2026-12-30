@@ -180,18 +180,18 @@ final class SecondBrainTests: XCTestCase {
     func testRecordTaskOutcomeStoresEpisodicMemory() {
         let store = SecondBrainStore(directoryURL: tempDir)
         let entry = store.recordTaskOutcome(
-            goal: "Find Swift files and summarize project structure",
+            goal: "Inspect workspace files and summarize project structure",
             outcome: "Located Package.swift and Sources/morph/",
             success: true,
             stepCount: 3,
-            toolsUsed: ["find_files", "run_shell"]
+            toolsUsed: ["noca_file_list", "noca_terminal"]
         )
 
         XCTAssertEqual(entry.kind, .episodic)
         XCTAssertEqual(entry.source, "agent_task")
         XCTAssertTrue(entry.tags.contains("task"))
         XCTAssertTrue(entry.tags.contains("succeeded"))
-        XCTAssertTrue(entry.tags.contains("find_files"))
+        XCTAssertTrue(entry.tags.contains("noca_file_list"))
         XCTAssertTrue(entry.content.contains("Located Package.swift"))
     }
 
@@ -215,22 +215,21 @@ final class SecondBrainTests: XCTestCase {
 
     // MARK: - 2. AgentToolRegistry Wiring
 
-    func testRegistryIncludesSecondBrainAndFindFilesTools() {
+    func testRegistryIncludesSecondBrainToolsAndExcludesFindFiles() {
         let names = Set(AgentToolRegistry.ollamaTools().map(\.function.name))
         XCTAssertTrue(names.contains("brain_remember"))
         XCTAssertTrue(names.contains("brain_recall"))
         XCTAssertTrue(names.contains("brain_list"))
         XCTAssertTrue(names.contains("brain_forget"))
-        XCTAssertTrue(names.contains("find_files"))
+        XCTAssertFalse(names.contains("find_files"))
 
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "brain_remember", arguments: ["topic": "a", "content": "b"]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "brain_recall", arguments: ["query": "a"]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "brain_list", arguments: [:]))
         XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "brain_forget", arguments: ["id": UUID().uuidString]))
-        XCTAssertNil(AgentToolRegistry.isIrreversible(toolName: "find_files", arguments: ["query": "Package.swift"]))
     }
 
-    func testRegistryExecutesSecondBrainAndFindFilesTools() async throws {
+    func testRegistryExecutesSecondBrainTools() async throws {
         let store = SecondBrainStore(directoryURL: tempDir)
 
         let saveResult = await AgentToolRegistry.execute(
@@ -271,16 +270,14 @@ final class SecondBrainTests: XCTestCase {
         XCTAssertTrue(forgetResult.success)
         XCTAssertTrue(store.listMemories().isEmpty)
 
-        // Test find_files with a direct file in tempDir
-        let probeFile = tempDir.appendingPathComponent("second_brain_probe.txt")
-        try "hello".write(to: probeFile, atomically: true, encoding: .utf8)
+        // Removed find_files connector tool returns unknown tool failure
         let findResult = await AgentToolRegistry.execute(
             toolName: "find_files",
-            arguments: ["query": .string(probeFile.path), "limit": .int(5)],
+            arguments: ["query": .string("Package.swift"), "limit": .int(5)],
             brainStore: store
         )
-        XCTAssertTrue(findResult.success)
-        XCTAssertTrue(findResult.output.contains("second_brain_probe.txt"))
+        XCTAssertFalse(findResult.success)
+        XCTAssertTrue(findResult.output.contains("Unknown tool"))
     }
 
     // MARK: - 3. AgentRunner Memory Injection & Episodic Recording
@@ -351,7 +348,7 @@ final class SecondBrainTests: XCTestCase {
         XCTAssertTrue(episodics.first?.content.contains("Saved the swift testing note to Second Brain.") == true)
     }
 
-    func testStepSummaryFormattingForSecondBrainAndFindFiles() {
+    func testStepSummaryFormattingForSecondBrainTools() {
         XCTAssertEqual(
             AgentRunner.formatStepSummary(toolName: "brain_remember", arguments: ["topic": .string("editor")]),
             "Remember \"editor\""
@@ -363,10 +360,6 @@ final class SecondBrainTests: XCTestCase {
         XCTAssertEqual(
             AgentRunner.formatStepSummary(toolName: "brain_list", arguments: [:]),
             "List Second Brain memories"
-        )
-        XCTAssertEqual(
-            AgentRunner.formatStepSummary(toolName: "find_files", arguments: ["query": .string("Package.swift")]),
-            "Find files matching \"Package.swift\""
         )
     }
 }

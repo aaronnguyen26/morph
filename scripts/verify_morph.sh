@@ -77,6 +77,20 @@ check_absent "NSWorkspace.shared.open" "Sources/morph/MorphSandboxBrowser.swift"
 check_absent_in_dir "startOllamaServerIfNeeded" "Sources/morph" "never auto-start Ollama or any local AI daemon"
 check_absent_in_dir "findOllamaBinary" "Sources/morph" "never probe or spawn Ollama binaries"
 
+# Connector subtraction gates: removed connector/extension/SmartFinder tools must stay absent.
+for removed_tool in "gmail_search" "calendar_list" "ext_click" "find_files" "notes_create"; do
+    check_absent "\"$removed_tool\"" "Sources/morph/AgentToolRegistry.swift" "connector/extension tool '$removed_tool' removed"
+done
+
+# Consumer UI abstraction gates: zero backend/endpoint/OAuth/connector jargon in user-facing UI files.
+for ui_file in "Sources/morph/AgentPopupView.swift" "Sources/morph/ConnectorsSettingsView.swift" "Sources/morph/MenuBarManager.swift"; do
+    check_absent "muse-fast" "$ui_file" "no muse-fast jargon in user-facing UI"
+    check_absent "Magnitude" "$ui_file" "no Magnitude jargon in user-facing UI"
+    check_absent "127.0.0.1:10100" "$ui_file" "no raw localhost endpoint in user-facing UI"
+    check_absent "Google OAuth" "$ui_file" "no Google OAuth in user-facing UI"
+    check_absent "\"Connectors\"" "$ui_file" "no Connectors section in user-facing UI"
+done
+
 # Isolation gate: all 5 closed host-desktop leaks + noca_drag must stay in userDesktopToolNames.
 USER_DESKTOP_BLOCK="$(awk '/public static let userDesktopToolNames/,/^[[:space:]]*\]/' "Sources/morph/AgentToolRegistry.swift")"
 MISSING_ISOLATION_TOOLS=()
@@ -127,8 +141,7 @@ if grep -qF 'public static let agentPopupWidth: CGFloat = 560' "Sources/morph/Mo
    && grep -qF 'public var enabled: Bool = true' "Sources/morph/NOCA.swift" \
    && grep -qF '"Morph Virtual Computer"' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'func beginSignInHandoff()' "Sources/morph/MorphSandboxBrowser.swift" \
-   && grep -qF 'func completeSignInHandoff()' "Sources/morph/MorphSandboxBrowser.swift" \
-   && grep -qF '"ext_click", "ext_type", "ext_close_tab"' "Sources/morph/AgentToolRegistry.swift"; then
+   && grep -qF 'func completeSignInHandoff()' "Sources/morph/MorphSandboxBrowser.swift"; then
     echo "✅ Virtual-computer viewer (eye + live preview) present, Spotlight bar 560pt, NOCA sandbox-first on by default"
 else
     echo "❌ Structural lint failed: virtual-computer viewer / Spotlight width / NOCA default missing"

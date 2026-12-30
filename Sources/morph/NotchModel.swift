@@ -88,10 +88,16 @@ public final class NotchModel: ObservableObject {
             && !agentRunner.isRunning
     }
 
-    /// True when the slim Muse offline notice strip should render under the command bar.
+    /// True when the slim status notice strip should render under the command bar
+    /// (while Morph's local engine is starting up or offline).
     public var shouldShowOfflineBanner: Bool {
-        agentRunner.backendState.isOffline
+        (agentRunner.backendState.isOffline || agentRunner.backendState == .starting)
             && (agentRunner.errorMessage?.isEmpty ?? true)
+    }
+
+    /// Alias for `shouldShowOfflineBanner` reflecting both starting and offline states.
+    public var shouldShowStatusBanner: Bool {
+        shouldShowOfflineBanner
     }
 
     /// Canonical predicate shared between `MorphController` and `AgentPopupView`

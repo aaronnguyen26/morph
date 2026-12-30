@@ -45,7 +45,7 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertFalse(controller.isAgentPopupOpen)
     }
 
-    func testMenuBarManagerBuildsSpotlightMenuWithMuseBrandingAndVirtualComputerToggle() {
+    func testMenuBarManagerBuildsSpotlightMenuWithMorphStatusAndVirtualComputerToggle() {
         let model = NotchModel()
         let controller = MorphController(model: model)
         let menuBar = MenuBarManager(model: model, controller: controller)
@@ -61,7 +61,8 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(titles.contains("Show Virtual Computer"))
         XCTAssertTrue(titles.contains("Quit Morph"))
         XCTAssertFalse(titles.contains { $0.contains("Ollama Offline") })
-        XCTAssertTrue(titles.contains { $0.contains("Muse • Offline") })
+        XCTAssertFalse(titles.contains { $0.contains("Muse") })
+        XCTAssertTrue(titles.contains("Morph • Offline"))
 
         // Virtual Computer toggle sits directly below Open Morph
         if let openIndex = titles.firstIndex(of: "Open Morph (⌘⇧M)"),
@@ -71,7 +72,13 @@ final class SpotlightBarTests: XCTestCase {
             XCTFail("Expected Show Virtual Computer right below Open Morph (⌘⇧M)")
         }
 
-        // Ready state displays Muse • Ready with formatted model name
+        // Starting state displays Morph • Starting...
+        model.agentRunner.backendState = .starting
+        menuBar.rebuildMenu()
+        let startingTitles = menuBar.currentMenu?.items.map(\.title) ?? []
+        XCTAssertTrue(startingTitles.contains("Morph • Starting..."))
+
+        // Ready state displays Morph • Ready with zero backend/model jargon
         model.agentRunner.selectedModel = "anthropic-local/hf:meta-models/Muse-Glimmer-1.5-30B-GGUF/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf"
         model.agentRunner.backendState = .ready(
             backendName: "Muse",
@@ -80,7 +87,15 @@ final class SpotlightBarTests: XCTestCase {
         )
         menuBar.rebuildMenu()
         let readyTitles = menuBar.currentMenu?.items.map(\.title) ?? []
-        XCTAssertTrue(readyTitles.contains { $0.contains("Muse • Ready") && $0.contains("Muse Glimmer 1.5 30B") })
+        XCTAssertTrue(readyTitles.contains("Morph • Ready"))
+        XCTAssertFalse(readyTitles.contains { $0.contains("Muse") || $0.contains("Glimmer") })
+
+        // Running state displays Morph • Working
+        model.agentRunner.isRunning = true
+        menuBar.rebuildMenu()
+        let workingTitles = menuBar.currentMenu?.items.map(\.title) ?? []
+        XCTAssertTrue(workingTitles.contains("Morph • Working"))
+        model.agentRunner.isRunning = false
 
         controller.presentAgentPopup()
         menuBar.rebuildMenu()
@@ -146,6 +161,7 @@ final class SpotlightBarTests: XCTestCase {
         let handled = ShortcutManager.shared.handleLocalKeyDown(event, keyWindow: controller.panel)
         XCTAssertTrue(handled)
         XCTAssertNotNil(controller.settingsWindow)
+        XCTAssertEqual(controller.settingsWindow?.title, "Morph Settings")
     }
 
     func testShortcutRoutingCommandWRoutesToFocusedWindow() {
@@ -251,15 +267,24 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertEqual(unknownNOCA.icon, "desktopcomputer")
     }
 
-    // MARK: - Muse Offline Height & State Handling
+    // MARK: - Status Banner Height & State Handling
 
-    func testMuseOfflineBannerAdjustsCompactHeightCleanly() {
+    func testStatusBannerAdjustsCompactHeightForStartingAndOfflineCleanly() {
         let model = NotchModel()
         let controller = MorphController(model: model)
         defer { controller.teardown() }
 
         XCTAssertFalse(model.shouldShowOfflineBanner)
+        XCTAssertFalse(model.shouldShowStatusBanner)
         XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        model.agentRunner.backendState = .starting
+        XCTAssertTrue(model.shouldShowOfflineBanner)
+        XCTAssertTrue(model.shouldShowStatusBanner)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupCompactHeight + MorphController.agentPopupOfflineBannerHeight
+        )
 
         model.agentRunner.backendState = .offline(
             backendName: "Muse",
@@ -267,6 +292,7 @@ final class SpotlightBarTests: XCTestCase {
             guidance: MuseBackend.offlineGuidance()
         )
         XCTAssertTrue(model.shouldShowOfflineBanner)
+        XCTAssertTrue(model.shouldShowStatusBanner)
         XCTAssertEqual(
             controller.currentAgentPopupHeight,
             MorphController.agentPopupCompactHeight + MorphController.agentPopupOfflineBannerHeight
@@ -278,6 +304,7 @@ final class SpotlightBarTests: XCTestCase {
             baseURL: MuseBackend.defaultBaseURL.absoluteString
         )
         XCTAssertFalse(model.shouldShowOfflineBanner)
+        XCTAssertFalse(model.shouldShowStatusBanner)
         XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
     }
 

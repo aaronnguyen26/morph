@@ -72,34 +72,4 @@ public enum MorphSecrets {
         }
         return nil
     }
-
-    /// Resolves optional Google OAuth2 client credentials from env/secrets or local oauth_client.json files.
-    /// Returns nil when unconfigured so Morph can cleanly use WebKit session sync without failing.
-    public static func googleOAuthClientCredentials() -> (clientId: String, clientSecret: String)? {
-        if let cid = value(env: "MORPH_GOOGLE_CLIENT_ID", plistKey: "MORPH_GOOGLE_CLIENT_ID"),
-           let csec = value(env: "MORPH_GOOGLE_CLIENT_SECRET", plistKey: "MORPH_GOOGLE_CLIENT_SECRET") {
-            return (cid, csec)
-        }
-
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let candidates = [
-            home.appendingPathComponent(".config/morph/oauth_client.json"),
-            home.appendingPathComponent(".config/google-mcp/oauth_client.json")
-        ]
-        for url in candidates {
-            guard let data = try? Data(contentsOf: url),
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                continue
-            }
-            let payload = (json["installed"] as? [String: Any])
-                ?? (json["web"] as? [String: Any])
-                ?? json
-            if let cid = (payload["client_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let csec = (payload["client_secret"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !cid.isEmpty, !csec.isEmpty {
-                return (cid, csec)
-            }
-        }
-        return nil
-    }
 }

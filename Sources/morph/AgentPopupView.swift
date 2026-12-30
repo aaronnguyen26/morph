@@ -44,7 +44,7 @@ public struct AgentPopupView: View {
                 Divider()
                     .overlay(theme.hairlineSubtle)
 
-                museOfflineStrip
+                backendStatusStrip
                     .frame(height: MorphController.agentPopupOfflineBannerHeight)
             }
 
@@ -87,7 +87,7 @@ public struct AgentPopupView: View {
             if agentRunner.backendState.isOffline
                 || agentRunner.backendState == .unknown
                 || agentRunner.availableModels.isEmpty {
-                Task { await agentRunner.refreshModels() }
+                Task { await agentRunner.refreshModels(autoStartIfNeeded: true) }
             }
             sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning)
             focusTask?.cancel()
@@ -194,59 +194,72 @@ public struct AgentPopupView: View {
         .background(SpotlightDragHandle())
     }
 
-    // MARK: - Muse Offline Strip
+    // MARK: - Backend Status Strip
 
-    private var museOfflineStrip: some View {
+    private var backendStatusStrip: some View {
         HStack(spacing: 8) {
-            Image(systemName: "bolt.horizontal.circle")
-                .font(.system(size: 11.5, weight: .medium))
+            if agentRunner.backendState == .starting {
+                ProgressView()
+                    .controlSize(.mini)
+                    .frame(width: 12, height: 12)
+
+                Text("Starting Morph...")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+            } else {
+                Image(systemName: "bolt.horizontal.circle")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+
+                Text("Morph is offline")
+                    .font(.system(size: 11.5, weight: .regular))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                Button("Retry") {
+                    Task { await agentRunner.refreshModels(autoStartIfNeeded: true) }
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.inactivePillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .help("Retry connection")
+                .accessibilityIdentifier("spotlight-offline-retry")
+
+                Button("Settings") {
+                    MorphController.shared?.presentConnectorsSettings()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11, weight: .medium))
                 .foregroundColor(theme.textSecondary)
-
-            Text("Muse is offline — run muse-fast or open Magnitude")
-                .font(.system(size: 11.5, weight: .regular))
-                .foregroundColor(theme.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 6)
-
-            Button("Retry") {
-                Task { await agentRunner.refreshModels() }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.inactivePillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+                .help("Open Settings (⌘,)")
+                .accessibilityIdentifier("spotlight-offline-settings")
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundColor(theme.textPrimary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(theme.inactivePillBackground)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-            )
-            .help("Check Muse connection")
-            .accessibilityIdentifier("spotlight-offline-retry")
-
-            Button("Settings") {
-                MorphController.shared?.presentConnectorsSettings()
-            }
-            .buttonStyle(.plain)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundColor(theme.textSecondary)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(
-                Capsule(style: .continuous)
-                    .fill(theme.inactivePillBackground)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-            )
-            .help("Open Settings (⌘,)")
-            .accessibilityIdentifier("spotlight-offline-settings")
         }
         .padding(.horizontal, 16)
         .background(theme.cardBackgroundSubtle)
@@ -326,7 +339,7 @@ public struct AgentPopupView: View {
     private func retryFromError() {
         Task { @MainActor in
             if agentRunner.backendState.isOffline || agentRunner.availableModels.isEmpty {
-                await agentRunner.refreshModels()
+                await agentRunner.refreshModels(autoStartIfNeeded: true)
             }
             guard agentRunner.backendState.isReady else { return }
             let goalToRun = lastSubmittedGoal.isEmpty
@@ -471,6 +484,8 @@ public struct AgentPopupView: View {
                     Capsule(style: .continuous)
                         .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                 )
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
 
                 Text(titleText)
                     .font(.system(size: 12, weight: .medium))
@@ -506,6 +521,8 @@ public struct AgentPopupView: View {
                             Capsule(style: .continuous)
                                 .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                         )
+                        .fixedSize(horizontal: true, vertical: false)
+                        .layoutPriority(1)
                 }
 
                 Button {
@@ -948,7 +965,7 @@ public struct AgentPopupView: View {
             }
 
             HStack(alignment: .top, spacing: 10) {
-                Text(answer)
+                formattedAnswerText(answer)
                     .font(.system(size: 13.5, weight: .regular))
                     .lineSpacing(3.5)
                     .foregroundColor(theme.textPrimary)
@@ -987,6 +1004,16 @@ public struct AgentPopupView: View {
         .padding(.bottom, 10)
     }
 
+    private func formattedAnswerText(_ answer: String) -> Text {
+        if let attributed = try? AttributedString(
+            markdown: answer,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) {
+            return Text(attributed)
+        }
+        return Text(answer)
+    }
+
     private func formatDuration(_ ms: Int) -> String {
         if ms < 1000 {
             return "\(ms)ms"
@@ -1005,7 +1032,7 @@ enum ToolPresentation {
 
     static func metadata(for toolName: String) -> Metadata {
         switch toolName {
-        // Primary NVIDIA NOCA Virtual Computer tools
+        // Primary Virtual Computer tools
         case "noca_open":
             return Metadata(label: "Open Page", icon: "globe")
         case "noca_observe":
@@ -1041,7 +1068,19 @@ enum ToolPresentation {
         case "noca_drag":
             return Metadata(label: "Drag", icon: "hand.draw")
 
-        // Legacy / connector / host tools
+        // Second Brain & subtask tools
+        case "brain_remember":
+            return Metadata(label: "Save Memory", icon: "brain.head.profile")
+        case "brain_recall":
+            return Metadata(label: "Recall Memory", icon: "magnifyingglass")
+        case "brain_forget":
+            return Metadata(label: "Forget Memory", icon: "trash")
+        case "brain_list":
+            return Metadata(label: "List Memories", icon: "list.bullet.rectangle")
+        case "delegate_subtask":
+            return Metadata(label: "Subtask", icon: "arrow.triangle.branch")
+
+        // Legacy browser & isolation-gated host tools
         case "read_screen_vision":
             return Metadata(label: "Screen Vision", icon: "eye")
         case "get_screen_context":
@@ -1072,16 +1111,6 @@ enum ToolPresentation {
             return Metadata(label: "Browser Wait", icon: "clock")
         case "browser_snapshot":
             return Metadata(label: "Browser Snapshot", icon: "camera.viewfinder")
-        case "brain_remember":
-            return Metadata(label: "Save Memory", icon: "brain.head.profile")
-        case "brain_recall":
-            return Metadata(label: "Recall Memory", icon: "magnifyingglass")
-        case "brain_forget":
-            return Metadata(label: "Forget Memory", icon: "trash")
-        case "brain_list":
-            return Metadata(label: "List Memories", icon: "list.bullet.rectangle")
-        case "find_files":
-            return Metadata(label: "Find Files", icon: "folder")
         case "run_shell":
             return Metadata(label: "Run Shell", icon: "terminal")
         case "clipboard_read":
@@ -1102,64 +1131,9 @@ enum ToolPresentation {
             return Metadata(label: "Type Text", icon: "keyboard")
         case "press_key":
             return Metadata(label: "Press Key", icon: "command")
-        case "delegate_subtask":
-            return Metadata(label: "Subtask", icon: "arrow.triangle.branch")
-        case "calendar_list":
-            return Metadata(label: "List Calendar", icon: "calendar")
-        case "calendar_create":
-            return Metadata(label: "Create Event", icon: "calendar.badge.plus")
-        case "reminders_list":
-            return Metadata(label: "List Reminders", icon: "checklist")
-        case "reminders_create":
-            return Metadata(label: "Create Reminder", icon: "bell.badge")
-        case "gmail_search":
-            return Metadata(label: "Search Gmail", icon: "envelope")
-        case "gmail_read":
-            return Metadata(label: "Read Email", icon: "envelope.open")
-        case "drive_search":
-            return Metadata(label: "Search Drive", icon: "externaldrive")
-        case "ext_list_tabs":
-            return Metadata(label: "List Browser Tabs", icon: "puzzlepiece.extension")
-        case "ext_open_tab":
-            return Metadata(label: "Open Background Tab", icon: "plus.square.on.square")
-        case "ext_read_tab":
-            return Metadata(label: "Read Extension Tab", icon: "doc.text.magnifyingglass")
-        case "ext_click":
-            return Metadata(label: "Extension Click", icon: "cursorarrow.click")
-        case "ext_type":
-            return Metadata(label: "Extension Type", icon: "keyboard")
-        case "ext_close_tab":
-            return Metadata(label: "Close Browser Tab", icon: "xmark.square")
-        case "notes_search":
-            return Metadata(label: "Search Notes", icon: "note.text")
-        case "notes_create":
-            return Metadata(label: "Create Note", icon: "square.and.pencil")
-        case "contacts_search":
-            return Metadata(label: "Search Contacts", icon: "person.crop.circle")
         default:
             if toolName.hasPrefix("noca_") {
                 return Metadata(label: "Virtual Computer", icon: "desktopcomputer")
-            }
-            if toolName.hasPrefix("ext_") {
-                return Metadata(label: "Browser Bridge", icon: "puzzlepiece.extension")
-            }
-            if toolName.hasPrefix("notes_") {
-                return Metadata(label: "Apple Notes", icon: "note.text")
-            }
-            if toolName.hasPrefix("contacts_") {
-                return Metadata(label: "Apple Contacts", icon: "person.crop.circle")
-            }
-            if toolName.hasPrefix("calendar_") {
-                return Metadata(label: "Calendar", icon: "calendar")
-            }
-            if toolName.hasPrefix("reminders_") {
-                return Metadata(label: "Reminders", icon: "checklist")
-            }
-            if toolName.hasPrefix("gmail_") {
-                return Metadata(label: "Gmail", icon: "envelope")
-            }
-            if toolName.hasPrefix("drive_") {
-                return Metadata(label: "Google Drive", icon: "externaldrive")
             }
             return Metadata(label: toolName, icon: "wrench.and.screwdriver")
         }
