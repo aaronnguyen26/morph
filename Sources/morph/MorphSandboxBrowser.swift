@@ -236,20 +236,20 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     <style>
     :root {
       color-scheme: light dark;
-      --bg: #f6f6f8;
-      --card: rgba(0, 0, 0, 0.035);
+      --bg: #f5f5f7;
+      --card: rgba(255, 255, 255, 0.72);
       --border: rgba(0, 0, 0, 0.08);
-      --fg: #141418;
-      --muted: #5e5e68;
-      --pill-bg: rgba(0, 0, 0, 0.06);
+      --fg: #1d1d1f;
+      --muted: #6e6e73;
+      --pill-bg: rgba(0, 0, 0, 0.05);
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --bg: #0f1012;
-        --card: rgba(255, 255, 255, 0.04);
+        --bg: #0c0c0e;
+        --card: rgba(255, 255, 255, 0.045);
         --border: rgba(255, 255, 255, 0.09);
-        --fg: #ededf0;
-        --muted: #9898a2;
+        --fg: #f5f5f7;
+        --muted: #98989d;
         --pill-bg: rgba(255, 255, 255, 0.08);
       }
     }
@@ -266,11 +266,12 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
       -webkit-font-smoothing: antialiased;
     }
     .box {
-      max-width: 520px;
-      padding: 32px 36px;
-      border-radius: 16px;
+      max-width: 460px;
+      padding: 40px 44px;
+      border-radius: 20px;
       background: var(--card);
       border: 1px solid var(--border);
+      box-shadow: 0 12px 36px rgba(0, 0, 0, 0.08);
     }
     .pill {
       display: inline-block;
@@ -278,37 +279,42 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
       font-weight: 600;
       letter-spacing: 0.04em;
       text-transform: uppercase;
-      padding: 4px 10px;
+      padding: 4px 11px;
       border-radius: 999px;
       background: var(--pill-bg);
       color: var(--muted);
-      margin-bottom: 14px;
+      margin-bottom: 18px;
     }
     h1 {
-      font-size: 22px;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", Helvetica, Arial, sans-serif;
+      font-size: 24px;
       font-weight: 600;
-      letter-spacing: -0.01em;
-      margin: 0 0 10px;
+      letter-spacing: -0.02em;
+      margin: 0 0 12px;
     }
     p {
       color: var(--muted);
       font-size: 13.5px;
-      line-height: 1.6;
+      line-height: 1.65;
       margin: 10px 0;
+    }
+    .meta {
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+      font-size: 12px;
     }
     code {
       color: var(--fg);
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
+      font-size: 11.5px;
     }
     </style></head>
     <body><div class="box">
-    <div class="pill">Virtual Computer &middot; Isolated</div>
+    <div class="pill">Isolated Session</div>
     <h1>Morph Virtual Computer</h1>
-    <p>This is Morph's isolated computer. The agent works here — in its own
-    browser, terminal, files, and session — never on your screen or in your browser.</p>
-    <p>Viewport <code>1280 &times; 800</code> &middot; isolated data store &middot; <code>~/.morph/node</code></p>
-    <p>Press the eye again to hide. Morph will show pages here as it works.</p>
+    <p>Morph works here in its own private browser, terminal, and file system — keeping your Mac screen uninterrupted.</p>
+    <p class="meta"><code>1280 &times; 800</code> &middot; isolated data store &middot; <code>~/.morph/node</code></p>
     </div></body></html>
     """
 
@@ -2440,61 +2446,79 @@ private struct VirtualComputerHeaderView: View {
     let onCompleteSignIn: () -> Void
 
     @State private var urlDraft: String = ""
+    @State private var isHoveringDone: Bool = false
     @FocusState private var isURLFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    navButton(icon: "chevron.left", help: "Back", disabled: !browser.canGoBackState, action: onBack)
-                    navButton(icon: "chevron.right", help: "Forward", disabled: !browser.canGoForwardState, action: onForward)
-                    navButton(icon: "arrow.clockwise", help: "Reload", disabled: browser.isShowingHomeScreen, action: onReload)
-                    navButton(icon: "house", help: "Virtual Computer Home", disabled: false, action: onHome)
+            HStack(spacing: 10) {
+                HStack(spacing: 2) {
+                    SafariToolbarButton(icon: "chevron.left", help: "Back", disabled: !browser.canGoBackState, theme: theme, action: onBack)
+                    SafariToolbarButton(icon: "chevron.right", help: "Forward", disabled: !browser.canGoForwardState, theme: theme, action: onForward)
+                    SafariToolbarButton(icon: "house", help: "Virtual Computer Home", disabled: false, theme: theme, action: onHome)
                 }
 
-                TextField("Virtual computer address (e.g. https://example.com)", text: $urlDraft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundColor(theme.textPrimary)
-                    .focused($isURLFocused)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(theme.surfaceInset)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(isURLFocused ? theme.focusRingBorder : theme.hairlineBorder, lineWidth: 1)
-                    )
-                    .onSubmit {
-                        let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                        guard !trimmed.isEmpty else { return }
-                        isURLFocused = false
-                        onNavigate(trimmed)
+                Spacer(minLength: 8)
+
+                // Unified centered Safari-style address pill
+                HStack(spacing: 6) {
+                    Image(systemName: browser.isShowingHomeScreen ? "desktopcomputer" : "lock.shield")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(theme.textTertiary)
+
+                    TextField("Search or enter website name", text: $urlDraft)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.textPrimary)
+                        .multilineTextAlignment(isURLFocused ? .leading : .center)
+                        .focused($isURLFocused)
+                        .onSubmit {
+                            let trimmed = urlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !trimmed.isEmpty else { return }
+                            isURLFocused = false
+                            onNavigate(trimmed)
+                        }
+
+                    if !browser.isShowingHomeScreen {
+                        SafariToolbarButton(icon: "arrow.clockwise", help: "Reload", disabled: false, theme: theme, action: onReload)
                     }
-
-                HStack(spacing: 5) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 10.5, weight: .semibold))
-                    Text("Virtual Computer · Isolated")
-                        .font(.system(size: 11, weight: .medium))
                 }
-                .foregroundColor(theme.badgeText)
-                .padding(.horizontal, 9)
+                .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Capsule().fill(theme.badgeBackground))
-                .overlay(Capsule().strokeBorder(theme.hairlineBorder, lineWidth: 1))
-                .fixedSize()
+                .frame(maxWidth: 460)
+                .background(theme.surfaceInset)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(isURLFocused ? theme.focusRingBorder : theme.hairlineSubtle, lineWidth: 1)
+                )
 
-                Button("Done", action: onDone)
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(theme.inactivePillBackground))
-                    .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(theme.hairlineBorder, lineWidth: 1))
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Text("Isolated")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textTertiary)
+
+                    Button("Done", action: onDone)
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(isHoveringDone ? theme.elevatedHoverBackground : theme.inactivePillBackground)
+                        )
+                        .onHover { hovering in
+                            withAnimation(.easeInOut(duration: 0.12)) {
+                                isHoveringDone = hovering
+                            }
+                        }
+                }
+                .fixedSize()
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
             if !browser.liveStatusText.isEmpty {
@@ -2503,9 +2527,9 @@ private struct VirtualComputerHeaderView: View {
                         ProgressView()
                             .controlSize(.mini)
                     } else {
-                        Image(systemName: "bolt.horizontal")
-                            .font(.system(size: 10))
-                            .foregroundColor(theme.textSecondary)
+                        Circle()
+                            .fill(theme.textTertiary)
+                            .frame(width: 5, height: 5)
                     }
                     Text(browser.liveStatusText)
                         .font(.system(size: 11))
@@ -2514,7 +2538,7 @@ private struct VirtualComputerHeaderView: View {
                         .truncationMode(.tail)
                     Spacer()
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.bottom, 6)
             }
 
@@ -2523,7 +2547,7 @@ private struct VirtualComputerHeaderView: View {
                     Image(systemName: "lock.shield")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(theme.semanticWarning)
-                    Text("Sign in inside Morph's isolated Virtual Computer — your session stays private to Morph.")
+                    Text("Sign in inside Morph's isolated Virtual Computer — your session stays private.")
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
@@ -2536,7 +2560,7 @@ private struct VirtualComputerHeaderView: View {
                         .padding(.vertical, 4)
                         .background(Capsule().fill(theme.activePillBackground))
                 }
-                .padding(.horizontal, 14)
+                .padding(.horizontal, 16)
                 .padding(.vertical, 7)
                 .background(theme.cardBackground)
                 .overlay(alignment: .top) {
@@ -2546,7 +2570,7 @@ private struct VirtualComputerHeaderView: View {
 
             ZStack(alignment: .leading) {
                 Rectangle()
-                    .fill(theme.hairlineBorder)
+                    .fill(theme.hairlineSubtle)
                     .frame(height: 1)
                 if browser.isBusy {
                     GeometryReader { geo in
@@ -2575,18 +2599,35 @@ private struct VirtualComputerHeaderView: View {
             }
         }
     }
+}
 
-    private func navButton(icon: String, help: String, disabled: Bool, action: @escaping () -> Void) -> some View {
+private struct SafariToolbarButton: View {
+    let icon: String
+    let help: String
+    let disabled: Bool
+    @ObservedObject var theme: MorphTheme
+    let action: () -> Void
+
+    @State private var isHovering: Bool = false
+
+    var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(disabled ? theme.textTertiary : theme.textPrimary)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(disabled ? theme.textTertiary.opacity(0.6) : theme.textPrimary)
                 .frame(width: 26, height: 24)
-                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(theme.cardBackgroundSubtle))
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(theme.hairlineSubtle, lineWidth: 1))
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(isHovering && !disabled ? theme.elevatedHoverBackground : Color.clear)
+                )
         }
         .buttonStyle(.plain)
         .disabled(disabled)
         .help(help)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.12)) {
+                isHovering = hovering
+            }
+        }
     }
 }

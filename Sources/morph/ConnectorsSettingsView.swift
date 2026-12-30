@@ -2,11 +2,12 @@ import SwiftUI
 import AppKit
 import ApplicationServices
 
-/// Minimal, monochrome macOS Settings view for Morph.
+/// Minimal, monochrome Apple System Settings-style preferences view for Morph.
 public struct ConnectorsSettingsView: View {
     @ObservedObject private var theme = MorphTheme.shared
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
     @ObservedObject private var agentRunner: AgentRunner
+    @AppStorage("morph.autoHideOnSubmit") private var autoHideOnSubmit: Bool = false
 
     public init(agentRunner: AgentRunner? = nil) {
         let resolvedRunner = agentRunner ?? MorphController.shared?.model.agentRunner ?? AgentRunner()
@@ -14,22 +15,46 @@ public struct ConnectorsSettingsView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 12) {
-            morphStatusCard
-            virtualComputerCard
-            appearanceCard
+        VStack(alignment: .leading, spacing: 16) {
+            morphStatusSection
+            virtualComputerSection
+            appearanceSection
 
             Spacer(minLength: 0)
 
             shortcutsFooter
         }
-        .padding(18)
-        .frame(minWidth: 440, idealWidth: 460, minHeight: 360, idealHeight: 380)
+        .padding(20)
+        .frame(minWidth: 460, idealWidth: 480, minHeight: 410, idealHeight: 430)
         .background(theme.canvasBackground)
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
     }
 
-    // MARK: - 1. Morph Status Card
+    // MARK: - Section Container
+
+    private func settingsSection<Content: View>(
+        title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(theme.textSecondary)
+                .padding(.horizontal, 4)
+
+            VStack(spacing: 0) {
+                content()
+            }
+            .background(theme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+            )
+        }
+    }
+
+    // MARK: - 1. Morph Status Section
 
     private var isBusyConnecting: Bool {
         agentRunner.backendState == .checking || agentRunner.backendState == .starting
@@ -63,16 +88,24 @@ public struct ConnectorsSettingsView: View {
         agentRunner.backendState.isReady ? "Reconnect" : "Retry"
     }
 
-    private var morphStatusCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
+    private var morphStatusSection: some View {
+        settingsSection(title: "General") {
+            HStack(spacing: 10) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
+                    .frame(width: 20)
 
-                Text("Morph Status")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(theme.textPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Morph")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Text("Runs privately on your Mac")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                }
+
+                Spacer(minLength: 8)
 
                 HStack(spacing: 4) {
                     if isBusyConnecting {
@@ -83,26 +116,20 @@ public struct ConnectorsSettingsView: View {
                             .font(.system(size: 10, weight: .medium))
                     }
                     Text(statusLabel)
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .medium))
                 }
                 .foregroundColor(agentRunner.backendState.isReady ? theme.badgeText : theme.textSecondary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
+                .padding(.vertical, 3)
                 .background(
                     Capsule(style: .continuous)
                         .fill(agentRunner.backendState.isReady ? theme.badgeBackground : theme.inactivePillBackground)
                 )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                )
-
-                Spacer()
 
                 Button {
                     Task { await agentRunner.refreshModels(autoStartIfNeeded: true) }
                 } label: {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         if isBusyConnecting {
                             ProgressView()
                                 .controlSize(.mini)
@@ -114,79 +141,84 @@ public struct ConnectorsSettingsView: View {
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 4.5)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(theme.inactivePillBackground)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
                 .disabled(isBusyConnecting)
                 .accessibilityIdentifier("settings-reconnect-button")
             }
-
-            Text("Morph runs privately on your Mac.")
-                .font(.system(size: 12))
-                .foregroundColor(theme.textSecondary)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
 
             if !hasFullMacPermissions {
-                HStack(spacing: 6) {
+                Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+
+                HStack(spacing: 10) {
                     Image(systemName: "hand.raised")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 12.5, weight: .medium))
                         .foregroundColor(theme.textSecondary)
-                    Text("Grant Accessibility & Screen Recording in System Settings for full Mac control")
-                        .font(.system(size: 11))
+                        .frame(width: 20)
+
+                    Text("Grant Accessibility & Screen Recording for full Mac control")
+                        .font(.system(size: 11.5))
                         .foregroundColor(theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
+
+                    Spacer(minLength: 6)
+
                     Button("Open Settings") {
                         openPrivacySettings()
                     }
                     .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(theme.inactivePillBackground)
                     )
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                            .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
                     )
                 }
-                .padding(.top, 2)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
         }
-        .padding(14)
-        .background(theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-        )
     }
 
-    // MARK: - 2. Virtual Computer Card
+    // MARK: - 2. Virtual Computer Section
 
-    private var virtualComputerCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+    private var virtualComputerSection: some View {
+        settingsSection(title: "Virtual Computer") {
+            HStack(spacing: 10) {
                 Image(systemName: "desktopcomputer")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
+                    .frame(width: 20)
 
-                Text("Virtual Computer")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(theme.textPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Isolated Workspace")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Text("Browser & UI tasks run privately here so your screen stays uninterrupted")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-                Spacer()
+                Spacer(minLength: 8)
 
                 Button {
                     sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
@@ -194,70 +226,70 @@ public struct ConnectorsSettingsView: View {
                     HStack(spacing: 5) {
                         Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.slash" : "eye")
                             .font(.system(size: 10.5, weight: .medium))
-                        Text(sandboxBrowser.isVirtualComputerVisible ? "Hide Virtual Computer" : "Open Virtual Computer")
+                        Text(sandboxBrowser.isVirtualComputerVisible ? "Hide" : "Open")
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .foregroundColor(theme.textPrimary)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4.5)
                     .background(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(theme.inactivePillBackground)
                     )
                     .overlay(
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("settings-open-virtual-computer")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
 
-            HStack(spacing: 6) {
-                Image(systemName: "lock.shield")
-                    .font(.system(size: 11, weight: .medium))
+            Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+
+            HStack(spacing: 10) {
+                Image(systemName: "rectangle.and.hand.point.up.left")
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
-                Text("Isolated Virtual Computer")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
+                    .frame(width: 20)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-hide Spotlight when running")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Text("Dismiss Spotlight on submit and continue tasks in the background")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle("Auto-hide Spotlight when running", isOn: $autoHideOnSubmit)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings-autohide-toggle")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(theme.cardBackgroundSubtle)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
-            )
-
-            Text("Morph runs all browser and UI tasks inside its private Virtual Computer so your screen stays uninterrupted. Signing into an account once inside the Virtual Computer keeps it ready for future tasks.")
-                .font(.system(size: 12))
-                .foregroundColor(theme.textSecondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
         }
-        .padding(14)
-        .background(theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-        )
     }
 
-    // MARK: - 3. Appearance Card
+    // MARK: - 3. Appearance Section
 
-    private var appearanceCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+    private var appearanceSection: some View {
+        settingsSection(title: "Appearance") {
+            HStack(spacing: 10) {
                 Image(systemName: "circle.lefthalf.filled")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
+                    .frame(width: 20)
 
-                Text("Appearance")
-                    .font(.system(size: 13.5, weight: .semibold))
+                Text("Theme")
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
 
                 Spacer()
@@ -275,17 +307,12 @@ public struct ConnectorsSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 210)
+                .frame(width: 200)
                 .accessibilityLabel("Appearance")
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
-        .padding(14)
-        .background(theme.cardBackground)
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-        )
     }
 
     private var hasFullMacPermissions: Bool {

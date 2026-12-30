@@ -246,6 +246,24 @@ public final class MorphTheme: ObservableObject {
                : Color.black.opacity(0.04)
     }
 
+    /// Spotlight glass tint opacity over NSVisualEffectView vibrancy
+    public var spotlightGlassOverlayOpacity: Double {
+        isDark ? 0.58 : 0.66
+    }
+
+    /// Subtle 1pt top-edge specular inner highlight for Apple-style glass panels
+    public var spotlightSpecularHighlight: LinearGradient {
+        LinearGradient(
+            colors: [
+                isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.70),
+                Color.clear,
+                Color.clear
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
     /// Muted semantic warning tint (permissions / sign-in prompts only)
     public var semanticWarning: Color {
         isDark ? Color(red: 0.90, green: 0.63, blue: 0.05)

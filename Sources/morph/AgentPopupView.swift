@@ -12,6 +12,10 @@ public struct AgentPopupView: View {
     @State private var promptText: String = ""
     @State private var lastSubmittedGoal: String = ""
     @State private var isHoveringMiniComputer: Bool = false
+    @State private var isHoveringEyeButton: Bool = false
+    @State private var isHoveringSettingsButton: Bool = false
+    @State private var isHoveringBackgroundButton: Bool = false
+    @State private var isHoveringStopButton: Bool = false
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
     @State private var copiedAnswer: Bool = false
@@ -58,10 +62,14 @@ public struct AgentPopupView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(popupBackground)
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(theme.spotlightSpecularHighlight, lineWidth: 1)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
                 .strokeBorder(theme.hairlineBorder, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             handlePresentationChange(isPresented: model.isCommandBarPresented)
@@ -117,7 +125,7 @@ public struct AgentPopupView: View {
                 blendingMode: .behindWindow,
                 isDark: theme.isDark
             )
-            theme.canvasBackground.opacity(theme.isDark ? 0.84 : 0.90)
+            theme.canvasBackground.opacity(theme.spotlightGlassOverlayOpacity)
         }
     }
 
@@ -140,9 +148,27 @@ public struct AgentPopupView: View {
                 }
 
             if agentRunner.isRunning {
-                Text("Esc to hide")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundColor(theme.textTertiary)
+                Button {
+                    dismissPopup()
+                } label: {
+                    Text("Background")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(isHoveringBackgroundButton ? theme.textPrimary : theme.textSecondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(isHoveringBackgroundButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
+                        )
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isHoveringBackgroundButton = hovering
+                    }
+                }
+                .help("Continue in background (Esc)")
+                .accessibilityIdentifier("spotlight-background-button")
 
                 Button {
                     agentRunner.cancel()
@@ -158,7 +184,7 @@ public struct AgentPopupView: View {
                     .padding(.vertical, 4)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(theme.inactivePillBackground)
+                            .fill(isHoveringStopButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
                     )
                     .overlay(
                         Capsule(style: .continuous)
@@ -166,6 +192,11 @@ public struct AgentPopupView: View {
                     )
                 }
                 .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isHoveringStopButton = hovering
+                    }
+                }
                 .help("Stop Morph (⌘.)")
                 .accessibilityIdentifier("spotlight-stop-button")
             } else if !isIdle {
@@ -304,15 +335,24 @@ public struct AgentPopupView: View {
         } label: {
             Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.textPrimary : theme.textTertiary)
+                .foregroundColor(sandboxBrowser.isVirtualComputerVisible || isHoveringEyeButton ? theme.textPrimary : theme.textTertiary)
                 .frame(width: 26, height: 26)
                 .contentShape(Circle())
                 .background(
                     Circle()
-                        .fill(sandboxBrowser.isVirtualComputerVisible ? theme.cardBackgroundElevated : Color.clear)
+                        .fill(
+                            sandboxBrowser.isVirtualComputerVisible
+                                ? theme.cardBackgroundElevated
+                                : (isHoveringEyeButton ? theme.elevatedHoverBackground : Color.clear)
+                        )
                 )
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHoveringEyeButton = hovering
+            }
+        }
         .help(sandboxBrowser.isVirtualComputerVisible
               ? "Minimize Virtual Computer"
               : "Open larger Virtual Computer")
@@ -326,11 +366,20 @@ public struct AgentPopupView: View {
         } label: {
             Image(systemName: "gearshape")
                 .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(theme.textTertiary)
+                .foregroundColor(isHoveringSettingsButton ? theme.textPrimary : theme.textTertiary)
                 .frame(width: 26, height: 26)
                 .contentShape(Circle())
+                .background(
+                    Circle()
+                        .fill(isHoveringSettingsButton ? theme.elevatedHoverBackground : Color.clear)
+                )
         }
         .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHoveringSettingsButton = hovering
+            }
+        }
         .help("Settings (⌘,)")
         .accessibilityLabel("Settings")
         .accessibilityIdentifier("spotlight-settings-button")
@@ -343,6 +392,9 @@ public struct AgentPopupView: View {
         guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
         lastSubmittedGoal = trimmed
         _ = agentRunner.submit(goal: trimmed)
+        if UserDefaults.standard.bool(forKey: "morph.autoHideOnSubmit") {
+            dismissPopup()
+        }
     }
 
     private func retryFromError() {
@@ -510,31 +562,22 @@ public struct AgentPopupView: View {
                 Button {
                     sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
-                            .font(.system(size: 10.5, weight: .semibold))
-                        Text(sandboxBrowser.isVirtualComputerVisible ? "Minimize" : "Open")
-                            .font(.system(size: 11, weight: .semibold))
-                    }
-                    .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.activePillText : theme.textPrimary)
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 3.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(sandboxBrowser.isVirtualComputerVisible ? theme.activePillBackground : theme.cardBackgroundElevated)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                    )
+                    Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.activePillText : theme.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(sandboxBrowser.isVirtualComputerVisible ? theme.activePillBackground : theme.inactivePillBackground)
+                        )
                 }
                 .buttonStyle(.plain)
                 .help(sandboxBrowser.isVirtualComputerVisible
                       ? "Minimize Virtual Computer"
-                      : "Open larger Virtual Computer")
+                      : "Expand Virtual Computer")
                 .accessibilityLabel(sandboxBrowser.isVirtualComputerVisible
                                     ? "Minimize Virtual Computer"
-                                    : "Open larger Virtual Computer")
+                                    : "Expand Virtual Computer")
                 .accessibilityIdentifier("miniComputerEyeButton")
 
                 if hasPreviewFrame {
@@ -600,28 +643,25 @@ public struct AgentPopupView: View {
                                     if isPausedForSignIn {
                                         Image(systemName: "lock.circle")
                                             .font(.system(size: 10, weight: .semibold))
-                                            .foregroundColor(Color.white.opacity(0.92))
+                                            .foregroundColor(theme.textPrimary)
                                     } else {
                                         Circle()
-                                            .fill(Color.white.opacity(0.9))
+                                            .fill(theme.textPrimary)
                                             .frame(width: 5, height: 5)
                                     }
 
                                     Text(liveTickerText)
                                         .font(.system(size: 10.5, weight: .medium))
-                                        .foregroundColor(Color.white.opacity(0.94))
+                                        .foregroundColor(theme.textPrimary)
                                         .lineLimit(1)
                                         .truncationMode(.tail)
                                 }
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(Color.black.opacity(0.68))
-                                )
+                                .background(.ultraThinMaterial, in: Capsule(style: .continuous))
                                 .overlay(
                                     Capsule(style: .continuous)
-                                        .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                                 )
                                 .padding(8)
                                 Spacer()
@@ -636,7 +676,7 @@ public struct AgentPopupView: View {
                             HStack(spacing: 6) {
                                 Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
                                     .font(.system(size: 12, weight: .semibold))
-                                Text(sandboxBrowser.isVirtualComputerVisible ? "Hide" : "View")
+                                Text(sandboxBrowser.isVirtualComputerVisible ? "Minimize" : "Expand")
                                     .font(.system(size: 11.5, weight: .semibold))
                             }
                             .foregroundColor(theme.activePillText)
@@ -650,12 +690,12 @@ public struct AgentPopupView: View {
                                 Capsule(style: .continuous)
                                     .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                             )
-                            .shadow(color: Color.black.opacity(0.22), radius: 8, y: 3)
+                            .shadow(color: theme.windowShadow.opacity(0.35), radius: 8, y: 3)
                         }
                         .buttonStyle(.plain)
                         .help(sandboxBrowser.isVirtualComputerVisible
-                              ? "Hide larger Virtual Computer"
-                              : "View larger Virtual Computer")
+                              ? "Minimize Virtual Computer"
+                              : "Expand Virtual Computer")
                         .accessibilityIdentifier("miniComputerHoverEyeButton")
                         .transition(.opacity.combined(with: .scale(scale: 0.94)))
                     }
@@ -911,16 +951,13 @@ public struct AgentPopupView: View {
     // MARK: - Final Answer
 
     private func finalAnswerView(_ answer: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: 10) {
-                formattedAnswerText(answer)
-                    .font(.system(size: 13.5, weight: .regular))
-                    .lineSpacing(3.5)
-                    .foregroundColor(theme.textPrimary)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Answer")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textTertiary)
 
-                Spacer(minLength: 8)
+                Spacer()
 
                 Button {
                     NSPasteboard.general.clearContents()
@@ -933,32 +970,191 @@ public struct AgentPopupView: View {
                         copiedAnswer = false
                     }
                 } label: {
-                    Text(copiedAnswer ? "Copied" : "Copy")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(theme.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(theme.inactivePillBackground)
-                        )
+                    HStack(spacing: 4) {
+                        Image(systemName: copiedAnswer ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(copiedAnswer ? "Copied" : "Copy")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(copiedAnswer ? theme.textPrimary : theme.textSecondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                    )
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("spotlight-copy-answer")
             }
+
+            MarkdownAnswerView(markdown: answer, theme: theme)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
+    }
+}
+
+// MARK: - Block Markdown Renderer
+
+private struct MarkdownAnswerView: View {
+    let markdown: String
+    @ObservedObject var theme: MorphTheme
+
+    private enum Block {
+        case heading(level: Int, text: String)
+        case bullet(text: String)
+        case numbered(prefix: String, text: String)
+        case code(String)
+        case paragraph(String)
     }
 
-    private func formattedAnswerText(_ answer: String) -> Text {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(Array(parseBlocks(markdown).enumerated()), id: \.offset) { _, block in
+                blockView(block)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func blockView(_ block: Block) -> some View {
+        switch block {
+        case let .heading(level, text):
+            inlineText(text)
+                .font(.system(size: level <= 1 ? 15 : (level == 2 ? 14 : 13.5), weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+                .padding(.top, 2)
+        case let .bullet(text):
+            HStack(alignment: .top, spacing: 8) {
+                Text("•")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                inlineText(text)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .lineSpacing(3.5)
+                    .foregroundColor(theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case let .numbered(prefix, text):
+            HStack(alignment: .top, spacing: 6) {
+                Text(prefix)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                    .monospacedDigit()
+                inlineText(text)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .lineSpacing(3.5)
+                    .foregroundColor(theme.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        case let .code(code):
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(code)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .background(theme.surfaceInset)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+        case let .paragraph(text):
+            inlineText(text)
+                .font(.system(size: 13.5, weight: .regular))
+                .lineSpacing(4)
+                .foregroundColor(theme.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func inlineText(_ raw: String) -> Text {
         if let attributed = try? AttributedString(
-            markdown: answer,
+            markdown: raw,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         ) {
             return Text(attributed)
         }
-        return Text(answer)
+        return Text(raw)
+    }
+
+    private func parseBlocks(_ input: String) -> [Block] {
+        let lines = input.components(separatedBy: .newlines)
+        var blocks: [Block] = []
+        var paragraphBuffer: [String] = []
+        var codeBuffer: [String] = []
+        var inCodeBlock = false
+
+        func flushParagraph() {
+            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                blocks.append(.paragraph(joined))
+            }
+            paragraphBuffer.removeAll()
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inCodeBlock {
+                    blocks.append(.code(codeBuffer.joined(separator: "\n")))
+                    codeBuffer.removeAll()
+                    inCodeBlock = false
+                } else {
+                    flushParagraph()
+                    inCodeBlock = true
+                }
+                continue
+            }
+
+            if inCodeBlock {
+                codeBuffer.append(line)
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                blocks.append(.bullet(text: String(trimmed.dropFirst(2))))
+            } else if let dotRange = trimmed.range(of: ". "),
+                      dotRange.lowerBound > trimmed.startIndex,
+                      trimmed[..<dotRange.lowerBound].allSatisfy(\.isNumber) {
+                flushParagraph()
+                let prefix = String(trimmed[..<dotRange.upperBound]).trimmingCharacters(in: .whitespaces)
+                let body = String(trimmed[dotRange.upperBound...])
+                blocks.append(.numbered(prefix: prefix, text: body))
+            } else {
+                paragraphBuffer.append(line)
+            }
+        }
+
+        if inCodeBlock && !codeBuffer.isEmpty {
+            blocks.append(.code(codeBuffer.joined(separator: "\n")))
+        }
+        flushParagraph()
+        return blocks
     }
 }
 
