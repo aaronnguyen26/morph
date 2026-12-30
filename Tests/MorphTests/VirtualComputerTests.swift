@@ -44,23 +44,31 @@ final class VirtualComputerTests: XCTestCase {
     }
 
     func testUserBrowserToolsAreGatedBehindUserDesktopOptIn() async {
+        // Default toolset exposes both full Mac host control and NOCA Virtual Computer tools.
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
-        for gated in [
+        for hostTool in [
             "read_browser_page", "read_screen_vision", "get_screen_context", "compose_email",
-            "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url"
+            "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url", "open_app", "run_shell"
         ] {
-            XCTAssertFalse(defaultNames.contains(gated), "\(gated) must be gated by default")
-            XCTAssertTrue(AgentToolRegistry.userDesktopToolNames.contains(gated))
+            XCTAssertTrue(defaultNames.contains(hostTool), "\(hostTool) must be enabled by default")
         }
         for nocaTool in ["noca_open", "noca_observe", "noca_click", "noca_type", "noca_snapshot", "noca_terminal", "noca_file_read", "noca_clipboard_read"] {
             XCTAssertTrue(defaultNames.contains(nocaTool), "\(nocaTool) must be available by default")
         }
-        for legacyDuplicate in ["browser_open", "browser_read", "browser_click", "browser_type", "browser_snapshot", "run_shell"] {
-            XCTAssertFalse(defaultNames.contains(legacyDuplicate), "\(legacyDuplicate) must be excluded from default NOCA toolset")
+
+        // Explicit includeUserDesktop: false isolates to Virtual Computer only.
+        let isolatedNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false).map(\.function.name))
+        for gated in [
+            "read_browser_page", "read_screen_vision", "get_screen_context", "compose_email",
+            "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url", "open_app"
+        ] {
+            XCTAssertFalse(isolatedNames.contains(gated), "\(gated) must be gated when includeUserDesktop == false")
+            XCTAssertTrue(AgentToolRegistry.userDesktopToolNames.contains(gated))
         }
-        let desktopNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
-        XCTAssertTrue(desktopNames.contains("read_browser_page"))
+        for legacyDuplicate in ["browser_open", "browser_read", "browser_click", "browser_type", "browser_snapshot", "run_shell"] {
+            XCTAssertFalse(isolatedNames.contains(legacyDuplicate), "\(legacyDuplicate) must be excluded when includeUserDesktop == false")
+        }
         let result = await AgentToolRegistry.execute(
             toolName: "read_browser_page",
             arguments: [:],

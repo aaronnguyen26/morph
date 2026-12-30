@@ -763,8 +763,8 @@ public enum AgentToolRegistry {
     }
 
     /// Typed tool definitions for `LocalModelBackend` / `OllamaClient`.
-    /// Defaults to Morph's NVIDIA NOCA Virtual Computer toolset (`includeNOCA: true, includeUserDesktop: false`).
-    public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = true) -> [OllamaTool] {
+    /// Defaults to full Mac host control + Morph's NOCA Virtual Computer toolset (`includeUserDesktop: true, includeNOCA: true`).
+    public static func ollamaTools(includeUserDesktop: Bool = true, includeNOCA: Bool = true) -> [OllamaTool] {
         filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             OllamaTool(
                 type: "function",
@@ -778,8 +778,8 @@ public enum AgentToolRegistry {
     }
 
     /// Untyped dictionary representation of tool definitions.
-    /// Defaults to Morph's NVIDIA NOCA Virtual Computer toolset (`includeNOCA: true, includeUserDesktop: false`).
-    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = true) -> [[String: Any]] {
+    /// Defaults to full Mac host control + Morph's NOCA Virtual Computer toolset (`includeUserDesktop: true, includeNOCA: true`).
+    public static func ollamaToolDefinitions(includeUserDesktop: Bool = true, includeNOCA: Bool = true) -> [[String: Any]] {
         filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             [
                 "type": "function",
@@ -803,21 +803,6 @@ public enum AgentToolRegistry {
 
     /// Sendable `JSONValue` overload for `isIrreversible(toolName:arguments:)`.
     public static func isIrreversible(toolName: String, arguments: [String: JSONValue]) -> String? {
-        if userDesktopToolNames.contains(toolName) {
-            return "Controlling the user's visible desktop or main browser ('\(toolName)') requires explicit UserDesktop approval."
-        }
-
-        // NOCA: Virtual Computer actions run inside Morph's isolated mini-computer
-        // and are safe; any desktop-targeted mutating action needs approval.
-        if nocaToolNames.contains(toolName),
-           toolName != "noca_observe", toolName != "noca_wait" {
-            let target = stringArg(arguments, keys: ["target"])?.lowercased()
-            let surface = stringArg(arguments, keys: ["surface"])?.lowercased()
-            if target == "desktop" || surface == "desktop" || toolName == "noca_drag" {
-                return "NOCA desktop action '\(toolName)' controls the user's visible desktop and requires explicit approval."
-            }
-        }
-
         switch toolName {
         case "compose_email":
             if boolArg(arguments, keys: ["send"]) == true {
@@ -878,7 +863,7 @@ public enum AgentToolRegistry {
         toolName: String,
         arguments: [String: Any],
         brainStore: SecondBrainStore = .shared,
-        allowUserDesktop: Bool = false
+        allowUserDesktop: Bool = true
     ) async -> AgentToolResult {
         let jsonArgs = arguments.mapValues { JSONValue.fromAny($0) }
         return await execute(
@@ -894,7 +879,7 @@ public enum AgentToolRegistry {
         toolName: String,
         arguments: [String: JSONValue],
         brainStore: SecondBrainStore = .shared,
-        allowUserDesktop: Bool = false
+        allowUserDesktop: Bool = true
     ) async -> AgentToolResult {
         if !allowUserDesktop && userDesktopToolNames.contains(toolName) {
             return AgentToolResult(

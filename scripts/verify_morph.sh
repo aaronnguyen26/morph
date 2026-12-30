@@ -107,10 +107,10 @@ else
     LINT_FAILURES=$((LINT_FAILURES + 1))
 fi
 
-# NOCA-primary gate: ollamaTools / ollamaToolDefinitions must default to includeNOCA: true, includeUserDesktop: false.
-if grep -qF 'public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift" \
-   && grep -qF 'public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift"; then
-    echo "✅ AgentToolRegistry.ollamaTools defaults to NOCA Virtual Computer mode (includeNOCA: true, includeUserDesktop: false)"
+# NOCA-primary gate: ollamaTools / ollamaToolDefinitions must default to includeUserDesktop: true, includeNOCA: true.
+if grep -qF 'public static func ollamaTools(includeUserDesktop: Bool = true, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift" \
+   && grep -qF 'public static func ollamaToolDefinitions(includeUserDesktop: Bool = true, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift"; then
+    echo "✅ AgentToolRegistry.ollamaTools defaults to full Mac + NOCA mode (includeUserDesktop: true, includeNOCA: true)"
 else
     echo "❌ Structural lint failed: AgentToolRegistry.ollamaTools defaults must be (includeUserDesktop: Bool = false, includeNOCA: Bool = true)"
     LINT_FAILURES=$((LINT_FAILURES + 1))

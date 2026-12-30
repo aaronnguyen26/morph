@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import ApplicationServices
 
 /// Minimal, monochrome macOS Settings view for Morph.
 public struct ConnectorsSettingsView: View {
@@ -132,6 +133,36 @@ public struct ConnectorsSettingsView: View {
             Text("Morph runs privately on your Mac.")
                 .font(.system(size: 12))
                 .foregroundColor(theme.textSecondary)
+
+            if !hasFullMacPermissions {
+                HStack(spacing: 6) {
+                    Image(systemName: "hand.raised")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    Text("Grant Accessibility & Screen Recording in System Settings for full Mac control")
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button("Open Settings") {
+                        openPrivacySettings()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(14)
         .background(theme.cardBackground)
@@ -183,10 +214,10 @@ public struct ConnectorsSettingsView: View {
             }
 
             HStack(spacing: 6) {
-                Image(systemName: "lock.shield")
+                Image(systemName: "macwindow.on.rectangle")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(theme.textPrimary)
-                Text("Isolated Virtual Computer · Never touches your real screen")
+                Text("Full Mac control + private Virtual Computer")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
             }
@@ -202,7 +233,7 @@ public struct ConnectorsSettingsView: View {
                     .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
             )
 
-            Text("Morph works inside its own private virtual computer so your screen stays untouched.")
+            Text("Morph can run tasks directly on your Mac or inside its private Virtual Computer.")
                 .font(.system(size: 12))
                 .foregroundColor(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -255,6 +286,19 @@ public struct ConnectorsSettingsView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(theme.hairlineBorder, lineWidth: 1)
         )
+    }
+
+    private var hasFullMacPermissions: Bool {
+        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
+    }
+
+    private func openPrivacySettings() {
+        let targetString = !AXIsProcessTrusted()
+            ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        if let url = URL(string: targetString) {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     // MARK: - Footer

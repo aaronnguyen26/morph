@@ -251,16 +251,20 @@ final class NOCATests: XCTestCase {
 
     func testRegistryGatesNOCAToolsAndDesktopApproval() async {
         let defaultNames = Set(AgentToolRegistry.ollamaTools().map(\.function.name))
-        XCTAssertTrue(AgentToolRegistry.nocaVirtualComputerToolNames.isSubset(of: defaultNames))
-        XCTAssertFalse(defaultNames.contains("noca_drag"))
+        XCTAssertTrue(AgentToolRegistry.nocaToolNames.isSubset(of: defaultNames))
+        XCTAssertTrue(defaultNames.contains("open_app"))
+        XCTAssertTrue(defaultNames.contains("run_shell"))
+        XCTAssertTrue(defaultNames.contains("read_screen_vision"))
+
+        let sandboxOnlyNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false).map(\.function.name))
+        XCTAssertTrue(AgentToolRegistry.nocaVirtualComputerToolNames.isSubset(of: sandboxOnlyNames))
+        XCTAssertFalse(sandboxOnlyNames.contains("noca_drag"))
 
         let withoutNOCA = AgentToolRegistry.ollamaTools(includeNOCA: false)
         XCTAssertTrue(withoutNOCA.filter { AgentToolRegistry.nocaToolNames.contains($0.function.name) }.isEmpty)
 
-        let withDesktop = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))
-        XCTAssertTrue(AgentToolRegistry.nocaToolNames.isSubset(of: withDesktop))
-
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
+        // Autonomous execution: desktop-targeted NOCA actions and open_app are not blocked by isIrreversible
+        XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "noca_click",
             arguments: ["target": .string("desktop"), "x": .double(1), "y": .double(2)]
         ))
@@ -353,12 +357,12 @@ final class NOCATests: XCTestCase {
         XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_click", arguments: ["target": .string("virtual_browser"), "surface": .string("desktop")]))
         XCTAssertTrue(AgentRunner.isGUIInteractionTool("noca_drag", arguments: [:]))
 
-        // Irreversibility gate must check both "target" and "surface".
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
+        // Desktop-targeted NOCA actions run autonomously without approval prompts.
+        XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "noca_click",
             arguments: ["surface": .string("desktop"), "x": .double(10), "y": .double(20)]
         ))
-        XCTAssertNotNil(AgentToolRegistry.isIrreversible(
+        XCTAssertNil(AgentToolRegistry.isIrreversible(
             toolName: "noca_type",
             arguments: ["target": .string("virtual_browser"), "surface": .string("desktop"), "text": .string("hi")]
         ))
@@ -384,7 +388,7 @@ final class NOCATests: XCTestCase {
     func testNOCAStoreDefaultsSandboxFirstAndSnapshotConfigIsThreadSafe() {
         let store = NOCAStore(config: NOCAConfig())
         XCTAssertTrue(store.snapshotConfig().enabled)
-        XCTAssertFalse(store.snapshotConfig().allowUserDesktop)
+        XCTAssertTrue(store.snapshotConfig().allowUserDesktop)
         XCTAssertTrue(store.snapshotConfig().requireApprovalForDesktopActions)
         XCTAssertEqual(store.snapshotConfig().baseURLString, "")
         XCTAssertNil(store.snapshotConfig().baseURL)

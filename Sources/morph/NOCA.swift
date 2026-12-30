@@ -937,7 +937,7 @@ public struct NOCAEngine: Sendable {
     private var lastSignature: String?
     private var repeatCount: Int = 0
 
-    public init(planner: any NOCAPlanner, allowUserDesktop: Bool = false, repeatLimit: Int = 3) {
+    public init(planner: any NOCAPlanner, allowUserDesktop: Bool = true, repeatLimit: Int = 3) {
         self.planner = planner
         self.allowUserDesktop = allowUserDesktop
         self.repeatLimit = max(2, repeatLimit)
@@ -988,7 +988,7 @@ public struct NOCAEngine: Sendable {
 public enum NOCAExecutor {
     public static func execute(
         _ action: NOCAAction,
-        allowUserDesktop: Bool,
+        allowUserDesktop: Bool = true,
         brainStore: SecondBrainStore = .shared
     ) async -> AgentToolResult {
         // Strict Virtual Computer posture: refuse *every* desktop action
@@ -1152,7 +1152,7 @@ public struct NOCAConfig: Sendable, Equatable {
     public var baseURLString: String = ""
     public var plannerModel: String = ""
     public var executorModel: String = ""
-    public var allowUserDesktop: Bool = false
+    public var allowUserDesktop: Bool = true
     public var requireApprovalForDesktopActions: Bool = true
     /// Optional URL of a user-run NVIDIA NOCA service (Go CLI + Python agent)
     /// on a supported target. Empty = local planner only.

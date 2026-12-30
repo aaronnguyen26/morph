@@ -993,12 +993,12 @@ public enum OSAutomationTools {
     }
 
     /// Executes a shell command with a bounded timeout and returns exit code + stdout/stderr.
-    /// In Virtual Computer mode (`allowUserDesktop == false`, default), enforces `VirtualTerminalPolicy`
+    /// In Virtual Computer mode (`allowUserDesktop == false`), enforces `VirtualTerminalPolicy`
     /// command validation and host-secret environment sanitization as defense-in-depth.
     public static func runShell(
         _ command: String,
         timeout: TimeInterval = 15,
-        allowUserDesktop: Bool = false
+        allowUserDesktop: Bool = true
     ) -> AgentToolResult {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
