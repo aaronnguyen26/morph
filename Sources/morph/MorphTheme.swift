@@ -246,16 +246,19 @@ public final class MorphTheme: ObservableObject {
                : Color.black.opacity(0.04)
     }
 
-    /// Spotlight glass tint opacity over NSVisualEffectView vibrancy
+    /// Dynamic Notch Island continuous corner radius
+    public let spotlightCornerRadius: CGFloat = 22
+
+    /// Spotlight glass tint opacity over NSVisualEffectView vibrancy (deep notch-matched obsidian in dark mode)
     public var spotlightGlassOverlayOpacity: Double {
-        isDark ? 0.58 : 0.66
+        isDark ? 0.76 : 0.70
     }
 
     /// Subtle 1pt top-edge specular inner highlight for Apple-style glass panels
     public var spotlightSpecularHighlight: LinearGradient {
         LinearGradient(
             colors: [
-                isDark ? Color.white.opacity(0.22) : Color.white.opacity(0.70),
+                isDark ? Color.white.opacity(0.28) : Color.white.opacity(0.75),
                 Color.clear,
                 Color.clear
             ],

@@ -456,7 +456,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     public static func resolvedInitialViewerFrame(
         visibleFrame: NSRect?,
         spotlightFrame: NSRect?,
-        savedFrameString: String?
+        savedFrameString: String?,
+        screenFrame: NSRect? = nil
     ) -> NSRect {
         let defaultSize = NSSize(width: 1080, height: 700)
         if let saved = savedFrameString {
@@ -480,18 +481,20 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if let spotlight = spotlightFrame {
             maxHeightBelowSpotlight = max(420, spotlight.minY - 14.0 - (visible.minY + 16.0))
         } else {
-            maxHeightBelowSpotlight = max(420, visible.height - 140)
+            maxHeightBelowSpotlight = max(420, visible.height - 96.0)
         }
-        let height = min(defaultSize.height, min(max(420, visible.height - 140), maxHeightBelowSpotlight))
-        let x = visible.midX - (width / 2.0)
+        let height = min(defaultSize.height, min(max(420, visible.height - 96.0), maxHeightBelowSpotlight))
+        let targetMidX = screenFrame?.midX ?? visible.midX
+        let rawX = targetMidX - (width / 2.0)
+        let x = max(visible.minX + 16.0, min(rawX, visible.maxX - width - 16.0))
 
-        // Position outer frame cleanly below Spotlight when open so toggling the eye never overlaps Spotlight.
+        // Position outer frame cleanly below Spotlight or top notch bar without +28pt title-bar growth.
         let y: CGFloat
         if let spotlight = spotlightFrame {
             let belowSpotlight = spotlight.minY - 14.0 - height
             y = max(visible.minY + 16.0, min(belowSpotlight, visible.maxY - height - 16.0))
         } else {
-            y = max(visible.minY + 24.0, visible.maxY - height - 96.0)
+            y = max(visible.minY + 24.0, visible.maxY - height - 76.0)
         }
         return NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
     }
@@ -510,7 +513,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         return Self.resolvedInitialViewerFrame(
             visibleFrame: screen?.visibleFrame,
             spotlightFrame: spotlightFrame,
-            savedFrameString: UserDefaults.standard.string(forKey: Self.savedWindowFrameDefaultsKey)
+            savedFrameString: UserDefaults.standard.string(forKey: Self.savedWindowFrameDefaultsKey),
+            screenFrame: screen?.frame
         )
     }
 
@@ -2451,10 +2455,86 @@ private struct VirtualComputerHeaderView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            // Top bar: Morph icon + Virtual Computer + calm monochrome status pill + active Eye toggle
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+
+                    Text("Virtual Computer")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+
+                    HStack(spacing: 5) {
+                        if browser.isBusy {
+                            ProgressView()
+                                .controlSize(.mini)
+                        } else {
+                            Circle()
+                                .fill(theme.textSecondary)
+                                .frame(width: 5, height: 5)
+                        }
+                        Text(browser.isBusy ? "Working" : "Isolated")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(theme.badgeText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(theme.badgeBackground)
+                    )
+                }
+
+                Spacer(minLength: 8)
+
+                HStack(spacing: 6) {
+                    Button(action: onDone) {
+                        Image(systemName: "eye.fill")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(theme.activePillText)
+                            .frame(width: 28, height: 24)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.activePillBackground)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Minimize Virtual Computer")
+                    .accessibilityLabel("Minimize Virtual Computer")
+                    .accessibilityIdentifier("virtual-computer-eye-toggle")
+
+                    Button(action: onDone) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(isHoveringDone ? theme.textPrimary : theme.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(
+                                Circle()
+                                    .fill(isHoveringDone ? theme.elevatedHoverBackground : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Close Virtual Computer")
+                    .onHover { hovering in
+                        withAnimation(.easeInOut(duration: 0.12)) {
+                            isHoveringDone = hovering
+                        }
+                    }
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
+            // Safari-style navigation bar: borderless < > Reload Home + centered URL pill
             HStack(spacing: 10) {
                 HStack(spacing: 2) {
                     SafariToolbarButton(icon: "chevron.left", help: "Back", disabled: !browser.canGoBackState, theme: theme, action: onBack)
                     SafariToolbarButton(icon: "chevron.right", help: "Forward", disabled: !browser.canGoForwardState, theme: theme, action: onForward)
+                    SafariToolbarButton(icon: "arrow.clockwise", help: "Reload", disabled: browser.isShowingHomeScreen, theme: theme, action: onReload)
                     SafariToolbarButton(icon: "house", help: "Virtual Computer Home", disabled: false, theme: theme, action: onHome)
                 }
 
@@ -2478,14 +2558,10 @@ private struct VirtualComputerHeaderView: View {
                             isURLFocused = false
                             onNavigate(trimmed)
                         }
-
-                    if !browser.isShowingHomeScreen {
-                        SafariToolbarButton(icon: "arrow.clockwise", help: "Reload", disabled: false, theme: theme, action: onReload)
-                    }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .frame(maxWidth: 460)
+                .padding(.vertical, 4.5)
+                .frame(maxWidth: 480)
                 .background(theme.surfaceInset)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(
@@ -2495,31 +2571,12 @@ private struct VirtualComputerHeaderView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
-                    Text("Isolated")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(theme.textTertiary)
-
-                    Button("Done", action: onDone)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(theme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4.5)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(isHoveringDone ? theme.elevatedHoverBackground : theme.inactivePillBackground)
-                        )
-                        .onHover { hovering in
-                            withAnimation(.easeInOut(duration: 0.12)) {
-                                isHoveringDone = hovering
-                            }
-                        }
-                }
-                .fixedSize()
+                // Balance leading controls so URL pill stays centered
+                Color.clear
+                    .frame(width: 110, height: 1)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.bottom, 8)
 
             if !browser.liveStatusText.isEmpty {
                 HStack(spacing: 6) {

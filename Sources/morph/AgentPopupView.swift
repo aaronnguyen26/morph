@@ -62,14 +62,14 @@ public struct AgentPopupView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(popupBackground)
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(theme.spotlightSpecularHighlight, lineWidth: 1)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(theme.hairlineBorder, lineWidth: 1)
         )
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             handlePresentationChange(isPresented: model.isCommandBarPresented)
@@ -184,11 +184,13 @@ public struct AgentPopupView: View {
                     .padding(.vertical, 4)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(isHoveringStopButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
+                            .fill(isHoveringStopButton
+                                  ? theme.semanticError.opacity(0.32)
+                                  : theme.semanticError.opacity(0.18))
                     )
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                            .strokeBorder(theme.semanticError.opacity(0.40), lineWidth: 1)
                     )
                 }
                 .buttonStyle(.plain)
@@ -702,9 +704,9 @@ public struct AgentPopupView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .frame(height: 208)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                 )
                 .onHover { hovering in

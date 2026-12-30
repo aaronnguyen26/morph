@@ -8,6 +8,7 @@ public struct ConnectorsSettingsView: View {
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
     @ObservedObject private var agentRunner: AgentRunner
     @AppStorage("morph.autoHideOnSubmit") private var autoHideOnSubmit: Bool = false
+    @AppStorage("morph.completionNotificationsEnabled") private var completionNotificationsEnabled: Bool = true
 
     public init(agentRunner: AgentRunner? = nil) {
         let resolvedRunner = agentRunner ?? MorphController.shared?.model.agentRunner ?? AgentRunner()
@@ -25,7 +26,7 @@ public struct ConnectorsSettingsView: View {
             shortcutsFooter
         }
         .padding(20)
-        .frame(minWidth: 460, idealWidth: 480, minHeight: 410, idealHeight: 430)
+        .frame(minWidth: 460, idealWidth: 480, minHeight: 450, idealHeight: 470)
         .background(theme.canvasBackground)
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
     }
@@ -256,10 +257,10 @@ public struct ConnectorsSettingsView: View {
                     .frame(width: 20)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Auto-hide Spotlight when running")
+                    Text("Auto-hide into Notch when running")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.textPrimary)
-                    Text("Dismiss Spotlight on submit and continue tasks in the background")
+                    Text("Dismiss into the Notch on submit and continue tasks in the background")
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -267,11 +268,40 @@ public struct ConnectorsSettingsView: View {
 
                 Spacer(minLength: 8)
 
-                Toggle("Auto-hide Spotlight when running", isOn: $autoHideOnSubmit)
+                Toggle("Auto-hide into Notch when running", isOn: $autoHideOnSubmit)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
                     .accessibilityIdentifier("settings-autohide-toggle")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+
+            Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+
+            HStack(spacing: 10) {
+                Image(systemName: "bell.badge")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .frame(width: 20)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Completion Notifications")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Text("Notify when a background task finishes")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle("Completion Notifications", isOn: $completionNotificationsEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("settings-notifications-toggle")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
@@ -288,7 +318,7 @@ public struct ConnectorsSettingsView: View {
                     .foregroundColor(theme.textPrimary)
                     .frame(width: 20)
 
-                Text("Theme")
+                Text("Appearance")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundColor(theme.textPrimary)
 
@@ -333,7 +363,7 @@ public struct ConnectorsSettingsView: View {
     private var shortcutsFooter: some View {
         HStack(spacing: 0) {
             Spacer()
-            Text("⌘⇧M Open Morph  ·  ⌘, Settings  ·  ⌘W Close")
+            Text("⌘⇧M  ·  ⌘,  ·  ⌘W")
                 .font(.system(size: 11, weight: .regular))
                 .foregroundColor(theme.textTertiary)
             Spacer()
