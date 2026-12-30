@@ -747,4 +747,64 @@ final class VirtualComputerTests: XCTestCase {
         XCTAssertTrue(visible.intersects(resolved), "Offscreen saved frame must fall back to visible screen frame")
         XCTAssertLessThan(resolved.origin.x, visible.maxX)
     }
+
+    func testActionsReturnCompactObservationAndDOMSettleIsFastOnStaticDOM() async throws {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>Action Observation</title></head>
+          <body style="margin:0;height:2400px;">
+            <form onsubmit="event.preventDefault(); document.getElementById('status').innerText='Submitted:' + document.getElementById('q').value;">
+              <input id="q" type="text" placeholder="Search" />
+              <button id="go" type="button" onclick="document.getElementById('status').innerText='Clicked'; document.getElementById('next').style.display='inline-block';">Go</button>
+              <button id="next" type="button" style="display:none;">Next</button>
+            </form>
+            <div id="status">Idle</div>
+            <div style="margin-top:1400px;"><button id="bottomBtn">Bottom Action</button></div>
+          </body>
+        </html>
+        """
+        let jailedHTML = MorphMiniComputer.provisionNode().tmpURL
+            .appendingPathComponent("action_obs_\(UUID().uuidString).html")
+        try html.write(to: jailedHTML, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: jailedHTML) }
+
+        // 1. open() returns [observation_id: obs-N] and compact [idx] elements directly.
+        let openRes = await browser.open(urlString: jailedHTML.absoluteString)
+        XCTAssertTrue(openRes.ok, openRes.summary)
+        XCTAssertTrue(openRes.summary.contains("[observation_id: obs-"), openRes.summary)
+        XCTAssertTrue(openRes.summary.contains("[0]"), openRes.summary)
+        XCTAssertTrue(openRes.summary.contains("Interactive Elements:"), openRes.summary)
+
+        // 2. awaitDOMSettle completes quickly (< 400ms) on static/settled DOM.
+        let settleStart = ContinuousClock.now
+        await browser.awaitDOMSettle(idleMs: 120, maxMs: 600)
+        let settleElapsed = settleStart.duration(to: ContinuousClock.now)
+        let settleMs = Double(settleElapsed.components.seconds) * 1000.0
+            + Double(settleElapsed.components.attoseconds) / 1e15
+        XCTAssertLessThan(settleMs, 400.0, "awaitDOMSettle on static DOM took \(settleMs)ms")
+
+        // 3. click() using [idx] returned by open() succeeds without readPage(), and returns new [idx] elements.
+        let clickRes = await browser.click(target: "[1]", observationID: browser.currentObservationID)
+        XCTAssertTrue(clickRes.ok, clickRes.summary)
+        XCTAssertTrue(clickRes.summary.contains("[observation_id: obs-"), clickRes.summary)
+        XCTAssertTrue(clickRes.summary.contains("Clicked"), clickRes.summary)
+        XCTAssertTrue(clickRes.summary.contains("Next"), clickRes.summary)
+        XCTAssertTrue(clickRes.summary.contains("[2]"), clickRes.summary)
+
+        // 4. typeText(submit: true) returns [observation_id: obs-N] and compact [idx] elements directly.
+        let typeRes = await browser.typeText(selector: "[0]", text: "fast", submit: true, observationID: browser.currentObservationID)
+        XCTAssertTrue(typeRes.ok, typeRes.summary)
+        XCTAssertTrue(typeRes.summary.contains("[observation_id: obs-"), typeRes.summary)
+        XCTAssertTrue(typeRes.summary.contains("[0]"), typeRes.summary)
+        XCTAssertTrue(typeRes.summary.contains("Interactive Elements:"), typeRes.summary)
+
+        // 5. scroll() returns [observation_id: obs-N] and compact [idx] elements directly.
+        let scrollRes = await browser.scroll(deltaY: 1200)
+        XCTAssertTrue(scrollRes.ok, scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("[observation_id: obs-"), scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("[0]"), scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("Bottom Action"), scrollRes.summary)
+    }
 }
