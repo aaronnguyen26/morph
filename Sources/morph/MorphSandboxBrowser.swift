@@ -79,7 +79,11 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// How often the Spotlight preview re-captures the virtual computer
     /// while live preview is enabled. Fast enough to follow the agent,
     /// slow enough to keep `takeSnapshot` off the hot path.
-    public static let livePreviewInterval: TimeInterval = 1.0
+    public static let livePreviewInterval: TimeInterval = 0.5
+
+    /// Optional callback invoked when `completeSignInHandoff()` confirms the user
+    /// has signed in (`!needsUserSignIn`), used by `AgentRunner` to resume paused runs.
+    public var onSignInCompleted: (@MainActor () -> Void)?
 
     private static let savedWindowFrameDefaultsKey = "com.morph.virtualComputer.windowFrame"
 
@@ -452,7 +456,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         if let saved = savedFrameString {
             let parsed = NSRectFromString(saved)
             if parsed.width >= 640, parsed.height >= 420 {
-                return parsed
+                if let visible = visibleFrame {
+                    let overlap = visible.intersection(parsed)
+                    if !overlap.isNull, overlap.width >= 200, overlap.height >= 150 {
+                        return parsed
+                    }
+                } else {
+                    return parsed
+                }
             }
         }
         guard let visible = visibleFrame else {
@@ -542,6 +553,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         await refreshSignInStateFromDOM()
         if !needsUserSignIn {
             await captureAutomaticSnapshot()
+            onSignInCompleted?()
             return true
         }
         return false
@@ -776,6 +788,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 truncated: bodyText.length > \(maxTextLength),
                 textLength: bodyText.length,
                 hasPasswordInput,
+                hasEmailSignInInput,
                 hasSignInCues,
                 hasAuthenticatedCues
             });
@@ -796,12 +809,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             let truncated = (obj["truncated"] as? Bool) ?? false
             let textLength = (obj["textLength"] as? Int) ?? text.count
             let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+            let hasEmailSignInInput = (obj["hasEmailSignInInput"] as? Bool) ?? false
             let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
             let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
 
             needsUserSignIn = evaluateNeedsUserSignIn(
                 urlString: finalURL,
                 hasVisiblePasswordInput: hasPasswordInput,
+                hasVisibleEmailSignInInput: hasEmailSignInInput,
                 hasSignInCues: hasSignInCues,
                 hasAuthenticatedCues: hasAuthenticatedCues,
                 visibleTextLength: textLength
@@ -818,8 +833,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
     }
 
-    /// Extracts `[observation_id: obs-N]`, `location.href`, `document.title`, `document.body.innerText`,
-    /// and interactive elements with `data-morph-idx` selectors so the agent can click or type reliably.
+    /// Extracts `[observation_id: obs-N]`, `location.href`, `document.title`, scroll metrics,
+    /// `document.body.innerText`, and viewport-prioritized interactive elements with `data-morph-idx`
+    /// selectors so the agent can click or type reliably across modern SPAs.
     public func readPage() async -> (ok: Bool, summary: String) {
         let js = """
         (() => {
@@ -828,29 +844,81 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             const root = document.body || document.documentElement;
             const bodyText = root ? ((root.innerText || root.textContent || '').trim()) : '';
 
-            const candidates = Array.from(document.querySelectorAll(
-                'a, button, input, textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [role="tab"], [role="menuitem"], [contenteditable="true"], summary'
-            ));
-            const elements = [];
-            let idx = 0;
+            // Strip stale indices before re-indexing so old selectors never linger.
+            document.querySelectorAll('[data-morph-idx]').forEach((node) => {
+                node.removeAttribute('data-morph-idx');
+            });
 
-            for (const el of candidates) {
-                if (el.hasAttribute('hidden')) continue;
-                const style = window.getComputedStyle(el);
-                if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
-                    continue;
+            const isVisibleElement = (el) => {
+                if (!el) return false;
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                    if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') {
+                        return false;
+                    }
+                    const style = window.getComputedStyle(cur);
+                    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.01) {
+                        return false;
+                    }
+                    cur = cur.parentElement;
                 }
                 const rect = el.getBoundingClientRect();
-                if (rect.width === 0 && rect.height === 0) {
-                    continue;
-                }
+                return rect.width > 0 || rect.height > 0;
+            };
 
+            const viewportWidth = window.innerWidth || 1280;
+            const viewportHeight = window.innerHeight || 800;
+            const scrollY = Math.round(window.scrollY || 0);
+            const scrollHeight = Math.round(Math.max(
+                (document.documentElement && document.documentElement.scrollHeight) || 0,
+                (document.body && document.body.scrollHeight) || 0
+            ));
+            const canScrollDown = (scrollY + viewportHeight) < (scrollHeight - 4);
+            const canScrollUp = scrollY > 4;
+
+            const selectorQuery = [
+                'a', 'button', 'input', 'textarea', 'select',
+                '[role="button"]', '[role="link"]', '[role="textbox"]',
+                '[role="checkbox"]', '[role="radio"]', '[role="tab"]',
+                '[role="menuitem"]', '[role="combobox"]', '[role="option"]',
+                '[role="listbox"]', '[role="searchbox"]', '[role="switch"]',
+                '[contenteditable="true"]', '[contenteditable=""]', '[contenteditable="plaintext-only"]',
+                'summary'
+            ].join(', ');
+
+            const candidates = Array.from(document.querySelectorAll(selectorQuery));
+            const inViewport = [];
+            const offscreen = [];
+
+            for (const el of candidates) {
+                if (!isVisibleElement(el)) continue;
+                const rect = el.getBoundingClientRect();
+                const visibleInViewport = rect.bottom > 0 && rect.top < viewportHeight && rect.right > 0 && rect.left < viewportWidth;
+                if (visibleInViewport) {
+                    inViewport.push(el);
+                } else {
+                    offscreen.push(el);
+                }
+            }
+
+            const ordered = inViewport.concat(offscreen).slice(0, 80);
+            const elements = [];
+
+            for (let idx = 0; idx < ordered.length; idx++) {
+                const el = ordered[idx];
                 el.setAttribute('data-morph-idx', String(idx));
+
                 const tag = el.tagName.toLowerCase();
                 const type = (el.getAttribute('type') || '').toLowerCase();
+                const role = (el.getAttribute('role') || '').trim();
                 const text = (el.innerText || '').trim().replace(/\\s+/g, ' ').slice(0, 80);
                 const placeholder = (el.getAttribute('placeholder') || '').trim();
                 const ariaLabel = (el.getAttribute('aria-label') || '').trim();
+                const titleAttr = (el.getAttribute('title') || '').trim().slice(0, 60);
+                const tooltip = (el.getAttribute('data-tooltip') || '').trim().slice(0, 60);
+                const ariaExpanded = el.getAttribute('aria-expanded');
+                const ariaSelected = el.getAttribute('aria-selected');
+                const ariaChecked = el.getAttribute('aria-checked');
                 const name = (el.getAttribute('name') || '').trim();
                 const id = (el.id || '').trim();
 
@@ -865,11 +933,21 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 }
 
                 const selector = `[data-morph-idx="${idx}"]`;
-                const parts = [tag + (type ? `[${type}]` : '')];
-                if (text) parts.push(`text="${text}"`);
+                const tagLabel = tag + (type ? `[${type}]` : '') + (role && role !== tag ? `[role=${role}]` : '');
+                const parts = [tagLabel];
+                if (el.isContentEditable) {
+                    parts.push('contenteditable');
+                    const ceText = (el.innerText || el.textContent || '').trim().replace(/\\s+/g, ' ').slice(0, 60);
+                    if (ceText) parts.push(`value="${ceText}"`);
+                } else if (text) {
+                    parts.push(`text="${text}"`);
+                }
+
+                let emittedChecked = false;
                 if (tag === 'input' || tag === 'textarea' || tag === 'select') {
                     if (type === 'checkbox' || type === 'radio') {
                         parts.push(`checked=${Boolean(el.checked)}`);
+                        emittedChecked = true;
                     } else if (type === 'password') {
                         if (el.value) parts.push('value="***"');
                     } else if (el.value !== undefined && String(el.value).length > 0) {
@@ -885,14 +963,17 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 if (labelText && labelText !== text) parts.push(`label="${labelText}"`);
                 if (placeholder) parts.push(`placeholder="${placeholder}"`);
                 if (ariaLabel && ariaLabel !== text) parts.push(`aria="${ariaLabel}"`);
+                if (titleAttr && titleAttr !== text && titleAttr !== ariaLabel) parts.push(`title="${titleAttr}"`);
+                if (tooltip && tooltip !== text && tooltip !== ariaLabel && tooltip !== titleAttr) parts.push(`tooltip="${tooltip}"`);
+                if (ariaExpanded !== null && ariaExpanded !== '') parts.push(`expanded=${ariaExpanded}`);
+                if (ariaSelected !== null && ariaSelected !== '') parts.push(`selected=${ariaSelected}`);
+                if (!emittedChecked && ariaChecked !== null && ariaChecked !== '') parts.push(`checked=${ariaChecked}`);
                 if (name) parts.push(`name="${name}"`);
                 if (id) parts.push(`#${id}`);
-                if (el.disabled) parts.push('disabled');
+                if (el.disabled || el.getAttribute('aria-disabled') === 'true') parts.push('disabled');
                 parts.push(`selector=${selector}`);
 
                 elements.push(`[${idx}] ` + parts.join(' | '));
-                idx++;
-                if (elements.length >= 60) break;
             }
 
             return JSON.stringify({
@@ -901,10 +982,15 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 text: bodyText.slice(0, 3000),
                 truncated: bodyText.length > 3000,
                 textLength: bodyText.length,
+                scrollY,
+                viewportHeight: Math.round(viewportHeight),
+                scrollHeight,
+                canScrollDown,
+                canScrollUp,
                 elements,
                 ...( (() => {
                     \(Self.signInDetectionJS(textVar: "bodyText"))
-                    return { hasPasswordInput, hasSignInCues, hasAuthenticatedCues };
+                    return { hasPasswordInput, hasEmailSignInInput, hasSignInCues, hasAuthenticatedCues };
                 })() )
             });
         })()
@@ -924,14 +1010,21 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             let text = (obj["text"] as? String) ?? ""
             let truncated = (obj["truncated"] as? Bool) ?? false
             let textLength = (obj["textLength"] as? Int) ?? text.count
+            let scrollY = (obj["scrollY"] as? Int) ?? 0
+            let viewportHeight = (obj["viewportHeight"] as? Int) ?? 800
+            let scrollHeight = (obj["scrollHeight"] as? Int) ?? viewportHeight
+            let canScrollDown = (obj["canScrollDown"] as? Bool) ?? false
+            let canScrollUp = (obj["canScrollUp"] as? Bool) ?? false
             let elements = (obj["elements"] as? [String]) ?? []
             let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+            let hasEmailSignInInput = (obj["hasEmailSignInInput"] as? Bool) ?? false
             let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
             let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
 
             needsUserSignIn = evaluateNeedsUserSignIn(
                 urlString: url,
                 hasVisiblePasswordInput: hasPasswordInput,
+                hasVisibleEmailSignInInput: hasEmailSignInInput,
                 hasSignInCues: hasSignInCues,
                 hasAuthenticatedCues: hasAuthenticatedCues,
                 visibleTextLength: textLength
@@ -944,6 +1037,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             lines.append(contentsOf: [
                 "Title: \(title)",
                 "URL: \(url)",
+                "Scroll: Y=\(scrollY)px / total=\(scrollHeight)px (viewport=\(viewportHeight)px, canScrollDown=\(canScrollDown), canScrollUp=\(canScrollUp))",
                 "",
                 "Visible Text:",
                 text.isEmpty ? "(empty)" : (truncated ? "\(text)\n... [truncated]" : text)
@@ -969,6 +1063,65 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         }
     }
 
+    /// Captures concise post-action page feedback (URL, SPA route change detection, sign-in check,
+    /// and a short visible-text snippet) so Muse can act without burning redundant `noca_observe` turns.
+    private func collectPostActionFeedback(urlBefore: String, generationBefore: Int) async -> (url: String, title: String, snippet: String) {
+        let js = """
+        (() => {
+            const url = location.href || '';
+            const title = document.title || '';
+            const root = document.body || document.documentElement;
+            const bodyText = root ? ((root.innerText || root.textContent || '').trim()) : '';
+            const snippet = bodyText.replace(/\\s+/g, ' ').slice(0, 260);
+            \(Self.signInDetectionJS(textVar: "bodyText"))
+            return JSON.stringify({
+                url,
+                title,
+                snippet,
+                textLength: bodyText.length,
+                hasPasswordInput,
+                hasEmailSignInInput,
+                hasSignInCues,
+                hasAuthenticatedCues
+            });
+        })()
+        """
+
+        guard let raw = try? await webView.evaluateJavaScript(js) as? String,
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            let currentURL = webView.url?.absoluteString ?? urlBefore
+            if !urlBefore.isEmpty && currentURL != urlBefore && observationGeneration == generationBefore {
+                bumpObservationGeneration()
+            }
+            return (currentURL, webView.title ?? "", "")
+        }
+
+        let currentURL = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? urlBefore)
+        let title = (obj["title"] as? String) ?? (webView.title ?? "")
+        let snippet = (obj["snippet"] as? String) ?? ""
+        let textLength = (obj["textLength"] as? Int) ?? snippet.count
+        let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+        let hasEmailSignInInput = (obj["hasEmailSignInInput"] as? Bool) ?? false
+        let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
+        let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
+
+        if !urlBefore.isEmpty && currentURL != urlBefore && observationGeneration == generationBefore {
+            bumpObservationGeneration()
+        }
+
+        needsUserSignIn = evaluateNeedsUserSignIn(
+            urlString: currentURL,
+            hasVisiblePasswordInput: hasPasswordInput,
+            hasVisibleEmailSignInInput: hasEmailSignInInput,
+            hasSignInCues: hasSignInCues,
+            hasAuthenticatedCues: hasAuthenticatedCues,
+            visibleTextLength: textLength
+        )
+
+        return (currentURL, title, snippet)
+    }
+
     /// Clicks a matching CSS selector, `data-morph-idx`, or visible button/link text via JS and waits briefly for updates.
     /// Rejects stale `observationID` or stale `[idx]` targets after navigation without re-observation.
     public func click(target: String, observationID: String? = nil) async -> (ok: Bool, summary: String) {
@@ -980,6 +1133,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return (false, staleError)
         }
 
+        let urlBefore = webView.url?.absoluteString ?? ""
+        let generationBefore = observationGeneration
         let encodedTarget = jsStringLiteral(trimmed)
         let js = """
         (() => {
@@ -1000,15 +1155,20 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             if (!el) {
                 const lower = target.toLowerCase();
                 const isVisible = (node) => {
-                    if (node.hasAttribute('hidden')) return false;
-                    const style = window.getComputedStyle(node);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+                    let cur = node;
+                    while (cur && cur.nodeType === 1) {
+                        if (cur.hasAttribute('hidden') || cur.getAttribute('aria-hidden') === 'true') return false;
+                        const style = window.getComputedStyle(cur);
+                        if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.01) return false;
+                        cur = cur.parentElement;
+                    }
                     const rect = node.getBoundingClientRect();
                     return rect.width > 0 || rect.height > 0;
                 };
-                const candidates = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], input[type="checkbox"], input[type="radio"], [role="button"], [role="link"], [role="tab"], [role="menuitem"], summary'))
-                    .filter(isVisible);
-                const labelOf = (node) => ((node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('title') || '').trim());
+                const candidates = Array.from(document.querySelectorAll(
+                    'a, button, input[type="submit"], input[type="button"], input[type="checkbox"], input[type="radio"], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="combobox"], [role="switch"], [role="checkbox"], [role="radio"], summary'
+                )).filter(isVisible);
+                const labelOf = (node) => ((node.innerText || node.value || node.getAttribute('aria-label') || node.getAttribute('title') || node.getAttribute('data-tooltip') || '').trim());
 
                 el = candidates.find(node => labelOf(node).toLowerCase() === lower)
                   || candidates.find(node => labelOf(node).toLowerCase().includes(lower));
@@ -1018,16 +1178,37 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 return JSON.stringify({ ok: false, error: `No element matching "${target}" found.` });
             }
 
-            if (el.disabled) {
+            // Walk up to clickable ancestor when a nested <span>/<svg>/<path> is targeted.
+            const clickableAncestor = el.closest('button, a, [role="button"], [role="menuitem"], [role="option"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], summary');
+            if (clickableAncestor && el.tagName.toLowerCase() !== 'input' && el.tagName.toLowerCase() !== 'textarea' && el.tagName.toLowerCase() !== 'select') {
+                el = clickableAncestor;
+            }
+
+            if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
                 return JSON.stringify({ ok: false, error: `Element matching "${target}" is disabled.` });
             }
 
             el.scrollIntoView({ block: 'center', behavior: 'instant' });
-            const desc = `${el.tagName.toLowerCase()}: ${(el.innerText || el.value || el.getAttribute('aria-label') || target).trim().slice(0, 80)}`;
-            el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, cancelable: true }));
-            el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
-            el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+            const rect = el.getBoundingClientRect();
+            const cx = Math.round(rect.left + rect.width / 2);
+            const cy = Math.round(rect.top + rect.height / 2);
+            const desc = `${el.tagName.toLowerCase()}: ${(el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || target).trim().slice(0, 80)}`;
+
+            const pointerBase = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, pointerId: 1, pointerType: 'mouse', isPrimary: true };
+            const mouseBase = { bubbles: true, cancelable: true, clientX: cx, clientY: cy, button: 0 };
+
+            if (typeof PointerEvent === 'function') {
+                el.dispatchEvent(new PointerEvent('pointerover', pointerBase));
+                el.dispatchEvent(new PointerEvent('pointerdown', { ...pointerBase, buttons: 1 }));
+            }
+            el.dispatchEvent(new MouseEvent('mouseover', mouseBase));
+            el.dispatchEvent(new MouseEvent('mousedown', { ...mouseBase, buttons: 1 }));
+            if (typeof PointerEvent === 'function') {
+                el.dispatchEvent(new PointerEvent('pointerup', { ...pointerBase, buttons: 0 }));
+            }
+            el.dispatchEvent(new MouseEvent('mouseup', { ...mouseBase, buttons: 0 }));
             el.click();
+
             const checkedNote = (el.tagName.toLowerCase() === 'input' && (el.type === 'checkbox' || el.type === 'radio'))
                 ? ` (checked=${Boolean(el.checked)})`
                 : '';
@@ -1054,18 +1235,28 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
             }
 
+            let feedback = await collectPostActionFeedback(urlBefore: urlBefore, generationBefore: generationBefore)
             await captureAutomaticSnapshot()
+
             let clicked = (obj["clicked"] as? String) ?? trimmed
-            let currentURL = webView.url?.absoluteString ?? ""
-            let title = webView.title ?? ""
-            return (true, "Clicked \(clicked)\nCurrent URL: \(currentURL)\nTitle: \(title)")
+            var lines: [String] = ["[observation_id: \(currentObservationID)]"]
+            if needsUserSignIn {
+                lines.append(Self.signInGuidanceText)
+            }
+            lines.append("Clicked \(clicked)")
+            lines.append("Current URL: \(feedback.url)")
+            lines.append("Title: \(feedback.title)")
+            if !feedback.snippet.isEmpty {
+                lines.append("Visible Snippet: \(feedback.snippet)")
+            }
+            return (true, lines.joined(separator: "\n"))
         } catch {
             return (false, "Failed to click '\(trimmed)': \(error.localizedDescription)")
         }
     }
 
-    /// Focuses an input/textarea matching CSS selector/placeholder/label, sets its value + dispatches
-    /// `input`/`change` events, and optionally submits Enter/form.
+    /// Focuses an input/textarea/contenteditable matching CSS selector/placeholder/label,
+    /// inserts its value + dispatches `input`/`change` events, and optionally submits Enter/form.
     /// Rejects stale `observationID` or stale `[idx]` selectors after navigation without re-observation.
     public func typeText(selector: String, text: String, submit: Bool, observationID: String? = nil) async -> (ok: Bool, summary: String) {
         let trimmedSelector = selector.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1076,6 +1267,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return (false, staleError)
         }
 
+        let urlBefore = webView.url?.absoluteString ?? ""
+        let generationBefore = observationGeneration
         let encodedSelector = jsStringLiteral(trimmedSelector)
         let encodedText = jsStringLiteral(text)
         let submitLiteral = submit ? "true" : "false"
@@ -1100,11 +1293,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
             if (!el) {
                 const lower = sel.toLowerCase();
-                const inputs = Array.from(document.querySelectorAll('input, textarea, select, [contenteditable="true"], [role="textbox"]'));
+                const inputs = Array.from(document.querySelectorAll(
+                    'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"], [role="combobox"], [role="searchbox"]'
+                ));
                 const matchesAttr = (node, exact) => {
                     const attrs = [
                         node.getAttribute('placeholder') || '',
                         node.getAttribute('aria-label') || '',
+                        node.getAttribute('title') || '',
                         node.getAttribute('name') || '',
                         node.id || ''
                     ];
@@ -1139,8 +1335,32 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                     return JSON.stringify({ ok: false, error: `No option matching "${valueText}" in <select>.` });
                 }
                 el.value = matched.value;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
             } else if (el.isContentEditable) {
-                el.innerText = valueText;
+                // Select existing contents so execCommand('insertText') cleanly replaces text
+                // inside rich editors (Gmail compose, ProseMirror, Draft.js, Slate).
+                const selection = window.getSelection();
+                if (selection) {
+                    const range = document.createRange();
+                    range.selectNodeContents(el);
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                }
+                let inserted = false;
+                try {
+                    inserted = document.execCommand('insertText', false, valueText);
+                } catch (e) {}
+                const currentContent = (el.innerText || el.textContent || '');
+                if (!inserted || (valueText.length > 0 && currentContent.trim().length === 0)) {
+                    el.textContent = valueText;
+                }
+                try {
+                    el.dispatchEvent(new InputEvent('input', { bubbles: true, cancelable: true, inputType: 'insertText', data: valueText }));
+                } catch (e) {
+                    el.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                el.dispatchEvent(new Event('change', { bubbles: true }));
             } else {
                 const proto = el.tagName.toLowerCase() === 'textarea'
                     ? window.HTMLTextAreaElement.prototype
@@ -1151,10 +1371,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 } else {
                     el.value = valueText;
                 }
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
             }
-
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
 
             if (shouldSubmit) {
                 const enterInit = { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true };
@@ -1198,25 +1417,84 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 }
             }
 
+            let feedback = await collectPostActionFeedback(urlBefore: urlBefore, generationBefore: generationBefore)
             await captureAutomaticSnapshot()
-            let currentURL = webView.url?.absoluteString ?? ""
-            let title = webView.title ?? ""
+
             let submitNote = submit ? " and submitted" : ""
-            return (true, "Typed \(text.count) chars into '\(trimmedSelector)'\(submitNote).\nCurrent URL: \(currentURL)\nTitle: \(title)")
+            var lines: [String] = ["[observation_id: \(currentObservationID)]"]
+            if needsUserSignIn {
+                lines.append(Self.signInGuidanceText)
+            }
+            lines.append("Typed \(text.count) chars into '\(trimmedSelector)'\(submitNote).")
+            lines.append("Current URL: \(feedback.url)")
+            lines.append("Title: \(feedback.title)")
+            if submit && !feedback.snippet.isEmpty {
+                lines.append("Visible Snippet: \(feedback.snippet)")
+            }
+            return (true, lines.joined(separator: "\n"))
         } catch {
             return (false, "Failed to type into '\(trimmedSelector)': \(error.localizedDescription)")
         }
     }
 
     /// Scrolls the sandbox browser vertically by `deltaY` pixels.
+    /// Falls back to scrolling the largest visible inner scrollable container when `window.scrollY` does not change.
     public func scroll(deltaY: Int) async -> (ok: Bool, summary: String) {
         let js = """
         (() => {
-            window.scrollBy(0, \(deltaY));
+            const deltaY = \(deltaY);
+            const prevY = window.scrollY;
+            window.scrollBy(0, deltaY);
+            const afterY = window.scrollY;
+
+            if (deltaY !== 0 && Math.round(afterY) === Math.round(prevY)) {
+                const candidates = Array.from(document.querySelectorAll('main, [role="main"], section, article, div, ul, ol'));
+                let best = null;
+                let bestArea = 0;
+
+                for (const el of candidates) {
+                    const style = window.getComputedStyle(el);
+                    const oy = style.overflowY;
+                    if (oy !== 'auto' && oy !== 'scroll' && oy !== 'overlay') continue;
+                    if (el.scrollHeight <= el.clientHeight + 4) continue;
+                    const rect = el.getBoundingClientRect();
+                    if (rect.width < 100 || rect.height < 100) continue;
+                    const canMove = deltaY > 0
+                        ? (el.scrollTop + el.clientHeight < el.scrollHeight - 2)
+                        : (el.scrollTop > 2);
+                    const area = rect.width * rect.height + (canMove ? 1_000_000_000 : 0);
+                    if (area > bestArea) {
+                        bestArea = area;
+                        best = el;
+                    }
+                }
+
+                if (best) {
+                    best.scrollTop = best.scrollTop + deltaY;
+                    const sy = Math.round(best.scrollTop);
+                    const vh = Math.round(best.clientHeight);
+                    const sh = Math.round(best.scrollHeight);
+                    return JSON.stringify({
+                        target: 'container',
+                        scrollY: sy,
+                        innerHeight: vh,
+                        scrollHeight: sh,
+                        canScrollDown: (sy + vh) < (sh - 4),
+                        canScrollUp: sy > 4
+                    });
+                }
+            }
+
+            const sy = Math.round(window.scrollY);
+            const vh = Math.round(window.innerHeight);
+            const sh = Math.round(document.documentElement.scrollHeight);
             return JSON.stringify({
-                scrollY: Math.round(window.scrollY),
-                innerHeight: Math.round(window.innerHeight),
-                scrollHeight: Math.round(document.documentElement.scrollHeight)
+                target: 'window',
+                scrollY: sy,
+                innerHeight: vh,
+                scrollHeight: sh,
+                canScrollDown: (sy + vh) < (sh - 4),
+                canScrollUp: sy > 4
             });
         })()
         """
@@ -1226,34 +1504,50 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             await captureAutomaticSnapshot()
             guard let data = raw.data(using: .utf8),
                   let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return (true, "Scrolled by \(deltaY)px.")
+                return (true, "[observation_id: \(currentObservationID)]\nScrolled by \(deltaY)px.")
             }
             let scrollY = (obj["scrollY"] as? Int) ?? 0
             let innerHeight = (obj["innerHeight"] as? Int) ?? 0
             let scrollHeight = (obj["scrollHeight"] as? Int) ?? 0
-            return (true, "Scrolled by \(deltaY)px (scrollY=\(scrollY), viewportHeight=\(innerHeight), pageHeight=\(scrollHeight)).")
+            let canScrollDown = (obj["canScrollDown"] as? Bool) ?? false
+            let canScrollUp = (obj["canScrollUp"] as? Bool) ?? false
+            let target = (obj["target"] as? String) ?? "window"
+            let containerNote = target == "container" ? ", target=inner_container" : ""
+            return (true, "[observation_id: \(currentObservationID)]\nScrolled by \(deltaY)px (scrollY=\(scrollY), viewportHeight=\(innerHeight), pageHeight=\(scrollHeight), canScrollDown=\(canScrollDown), canScrollUp=\(canScrollUp)\(containerNote)).")
         } catch {
             return (false, "Failed to scroll: \(error.localizedDescription)")
         }
     }
 
-    /// Dispatches a keyboard event (`Enter`, `Escape`, `Tab`, `Shift+Tab`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Backspace`, `Delete`, `Space`, `Home`, `End`, `PageUp`, `PageDown`, or character keys) to the focused element in the offscreen browser.
+    /// Dispatches a keyboard event (`Enter`, `Escape`, `Tab`, `Cmd+Enter`, `Ctrl+K`, `Alt+ArrowLeft`, `Shift+Tab`, etc.) to the focused element in the offscreen browser.
     public func pressKey(key: String) async -> (ok: Bool, summary: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (false, "Key cannot be empty.")
         }
 
+        let urlBefore = webView.url?.absoluteString ?? ""
+        let generationBefore = observationGeneration
         let encodedKey = jsStringLiteral(trimmed)
         let js = """
         (() => {
             const rawKey = \(encodedKey);
-            const lower = rawKey.toLowerCase();
             let shiftKey = false;
+            let metaKey = false;
+            let ctrlKey = false;
+            let altKey = false;
+
+            const parts = rawKey.split('+').map(p => p.trim()).filter(Boolean);
             let keyToken = rawKey;
-            if (lower.startsWith('shift+')) {
-                shiftKey = true;
-                keyToken = rawKey.slice(6).trim();
+            if (parts.length > 1) {
+                keyToken = parts[parts.length - 1];
+                for (let i = 0; i < parts.length - 1; i++) {
+                    const mod = parts[i].toLowerCase();
+                    if (mod === 'shift') shiftKey = true;
+                    else if (mod === 'cmd' || mod === 'command' || mod === 'meta' || mod === 'super') metaKey = true;
+                    else if (mod === 'ctrl' || mod === 'control') ctrlKey = true;
+                    else if (mod === 'alt' || mod === 'opt' || mod === 'option') altKey = true;
+                }
             }
 
             const keyMap = {
@@ -1297,6 +1591,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 keyCode: mapped.keyCode,
                 which: mapped.keyCode,
                 shiftKey,
+                metaKey,
+                ctrlKey,
+                altKey,
                 bubbles: true,
                 cancelable: true
             };
@@ -1310,8 +1607,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             let actionNote = '';
             const tag = (target.tagName || '').toLowerCase();
             const isEditable = tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+            const hasCommandModifier = metaKey || ctrlKey || altKey;
 
-            if (downNotCanceled) {
+            if (downNotCanceled && !hasCommandModifier) {
                 if (mapped.key === 'Enter') {
                     if (tag === 'a' || tag === 'button' || tag === 'summary' || target.getAttribute('role') === 'button') {
                         target.click();
@@ -1357,7 +1655,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
             return JSON.stringify({
                 ok: true,
-                key: mapped.key,
+                key: rawKey,
                 targetTag: tag || 'document',
                 actionNote
             });
@@ -1381,14 +1679,23 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             if webView.isLoading {
                 _ = await waitForCurrentNavigation(timeoutSeconds: 8.0)
             }
+            let feedback = await collectPostActionFeedback(urlBefore: urlBefore, generationBefore: generationBefore)
             await captureAutomaticSnapshot()
 
             let keyName = (obj["key"] as? String) ?? trimmed
             let actionNote = (obj["actionNote"] as? String) ?? ""
             let suffix = actionNote.isEmpty ? "" : " (\(actionNote))"
-            let currentURL = webView.url?.absoluteString ?? ""
-            let title = webView.title ?? ""
-            return (true, "Pressed key '\(keyName)'\(suffix).\nCurrent URL: \(currentURL)\nTitle: \(title)")
+            var lines: [String] = ["[observation_id: \(currentObservationID)]"]
+            if needsUserSignIn {
+                lines.append(Self.signInGuidanceText)
+            }
+            lines.append("Pressed key '\(keyName)'\(suffix).")
+            lines.append("Current URL: \(feedback.url)")
+            lines.append("Title: \(feedback.title)")
+            if !feedback.snippet.isEmpty {
+                lines.append("Visible Snippet: \(feedback.snippet)")
+            }
+            return (true, lines.joined(separator: "\n"))
         } catch {
             return (false, "Failed to press key '\(trimmed)': \(error.localizedDescription)")
         }
@@ -1446,6 +1753,74 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         lastSnapshotImage = image
         snapshotVersion += 1
         syncPublishedState()
+    }
+
+    /// Captures a downscaled JPEG (or PNG fallback) base64 screenshot of the Virtual Computer
+    /// `WKWebView` for vision-grounded model turns. Encoding runs off `@MainActor`.
+    public func captureVisionBase64(maxWidth: Int = 1024) async -> String? {
+        guard !isShowingHomeScreen else { return nil }
+        let gen = sessionGeneration
+        let config = WKSnapshotConfiguration()
+        config.rect = webView.bounds
+        config.afterScreenUpdates = false
+        guard let image = try? await webView.takeSnapshot(configuration: config),
+              gen == sessionGeneration,
+              !isShowingHomeScreen else {
+            return nil
+        }
+
+        let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        let fallbackTiff = cgImage == nil ? image.tiffRepresentation : nil
+        let targetMaxWidth = max(128, maxWidth)
+
+        let encoded: String? = await Task.detached(priority: .utility) {
+            let sourceCG: CGImage?
+            if let cgImage {
+                sourceCG = cgImage
+            } else if let fallbackTiff, let rep = NSBitmapImageRep(data: fallbackTiff) {
+                sourceCG = rep.cgImage
+            } else {
+                sourceCG = nil
+            }
+            guard let sourceCG else { return nil }
+
+            let finalCG: CGImage
+            if sourceCG.width > targetMaxWidth, sourceCG.width > 0, sourceCG.height > 0 {
+                let scale = Double(targetMaxWidth) / Double(sourceCG.width)
+                let newWidth = targetMaxWidth
+                let newHeight = max(1, Int((Double(sourceCG.height) * scale).rounded()))
+                let colorSpace = CGColorSpaceCreateDeviceRGB()
+                if let ctx = CGContext(
+                    data: nil,
+                    width: newWidth,
+                    height: newHeight,
+                    bitsPerComponent: 8,
+                    bytesPerRow: 0,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) {
+                    ctx.interpolationQuality = .high
+                    ctx.draw(sourceCG, in: CGRect(x: 0, y: 0, width: newWidth, height: newHeight))
+                    finalCG = ctx.makeImage() ?? sourceCG
+                } else {
+                    finalCG = sourceCG
+                }
+            } else {
+                finalCG = sourceCG
+            }
+
+            let bitmap = NSBitmapImageRep(cgImage: finalCG)
+            if let jpegData = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.78]) {
+                return jpegData.base64EncodedString()
+            }
+            if let pngData = bitmap.representation(using: .png, properties: [:]) {
+                return pngData.base64EncodedString()
+            }
+            return nil
+        }.value
+
+        guard gen == sessionGeneration else { return nil }
+        return encoded
     }
 
     /// Captures an offscreen PNG snapshot of the virtual `1280x800` browser viewport without opening any window.
@@ -1775,14 +2150,19 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         };
         const visiblePasswordInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVisibleSignInInput);
         const hasPasswordInput = visiblePasswordInputs.length > 0;
-        const formText = visiblePasswordInputs
+        const visibleEmailInputs = Array.from(document.querySelectorAll(
+            'input[type="email"], input[name="identifier"], input[autocomplete="username"], input[autocomplete="email"]'
+        )).filter(isVisibleSignInInput);
+        const hasEmailSignInInput = visibleEmailInputs.length > 0;
+        const authInputs = visiblePasswordInputs.concat(visibleEmailInputs);
+        const formText = authInputs
             .map((el) => {
                 const container = el.closest('form, main, [role="main"], section, dialog') || el.parentElement;
                 return container ? (container.innerText || container.textContent || '') : '';
             })
             .join(' ');
         const lowerAuthText = ((document.title || '') + ' ' + formText).toLowerCase();
-        const hasSignInCues = /\\b(sign in|log in|signin|login|enter your password|continue with google|use your google account)\\b/.test(lowerAuthText);
+        const hasSignInCues = /\\b(sign in|log in|signin|login|enter your password|continue with google|use your google account|continue to gmail|email or phone)\\b/.test(lowerAuthText);
         const lowerBodyText = ((document.title || '') + ' ' + \(textVar)).toLowerCase();
         const hasAuthenticatedCues = /\\b(sign out|log out|logout)\\b/.test(lowerBodyText);
         """
@@ -1791,6 +2171,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     private func evaluateNeedsUserSignIn(
         urlString: String,
         hasVisiblePasswordInput: Bool,
+        hasVisibleEmailSignInInput: Bool = false,
         hasSignInCues: Bool,
         hasAuthenticatedCues: Bool,
         visibleTextLength: Int
@@ -1799,6 +2180,9 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             return true
         }
         if hasVisiblePasswordInput && hasSignInCues && !hasAuthenticatedCues && visibleTextLength < 2500 {
+            return true
+        }
+        if hasVisibleEmailSignInInput && hasSignInCues && !hasAuthenticatedCues && visibleTextLength < 1500 {
             return true
         }
         return false
@@ -1818,6 +2202,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 url: location.href || '',
                 textLength: bodyText.length,
                 hasPasswordInput,
+                hasEmailSignInInput,
                 hasSignInCues,
                 hasAuthenticatedCues
             });
@@ -1832,11 +2217,13 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         let urlString = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? "")
         let textLength = (obj["textLength"] as? Int) ?? 0
         let hasPasswordInput = (obj["hasPasswordInput"] as? Bool) ?? false
+        let hasEmailSignInInput = (obj["hasEmailSignInInput"] as? Bool) ?? false
         let hasSignInCues = (obj["hasSignInCues"] as? Bool) ?? false
         let hasAuthenticatedCues = (obj["hasAuthenticatedCues"] as? Bool) ?? false
         needsUserSignIn = evaluateNeedsUserSignIn(
             urlString: urlString,
             hasVisiblePasswordInput: hasPasswordInput,
+            hasVisibleEmailSignInInput: hasEmailSignInInput,
             hasSignInCues: hasSignInCues,
             hasAuthenticatedCues: hasAuthenticatedCues,
             visibleTextLength: textLength

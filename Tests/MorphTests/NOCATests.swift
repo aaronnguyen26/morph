@@ -393,6 +393,15 @@ final class NOCATests: XCTestCase {
         XCTAssertEqual(store.config.plannerModel, "custom-model")
         XCTAssertNil(store.config.externalBridgeURL)
     }
+
+    func testNOCAObserveParsesIncludeScreenshotFlag() throws {
+        let withScreenshot = try NOCAActionParser.parse(#"{"action":"observe","target":"virtual_browser","include_screenshot":true}"#)
+        XCTAssertEqual(withScreenshot.kind, .observe)
+        XCTAssertTrue(withScreenshot.includeScreenshot)
+
+        let defaultObserve = try NOCAActionParser.parse(#"{"action":"observe","target":"virtual_browser"}"#)
+        XCTAssertFalse(defaultObserve.includeScreenshot)
+    }
 }
 
 private struct StubPlanner: NOCAPlanner {

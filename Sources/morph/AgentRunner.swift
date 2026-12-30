@@ -151,6 +151,7 @@ public final class AgentRunner: ObservableObject {
     /// Synced with `backendState.isReady` for backward compatibility with Wave 3 UI consumers.
     @Published public var isOllamaReachable: Bool = false
     @Published public var isRunning: Bool = false
+    @Published public var isAwaitingSignIn: Bool = false
     @Published public var steps: [AgentStepReceipt] = []
     @Published public var pendingApproval: AgentApprovalRequest?
     @Published public var finalAnswer: String?
@@ -178,6 +179,7 @@ public final class AgentRunner: ObservableObject {
     private var runTaskID: UUID?
     private var lastDiscoveryError: String?
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
+    private var signInContinuation: CheckedContinuation<Bool, Never>?
     private var didYieldPanelForGUI: Bool = false
 
     public init(
@@ -397,6 +399,7 @@ public final class AgentRunner: ObservableObject {
         finalAnswer = nil
         errorMessage = nil
         pendingApproval = nil
+        isAwaitingSignIn = false
         guiInteractionYieldAttempts = 0
         MorphSandboxBrowser.shared.clearPreview()
     }
@@ -415,6 +418,23 @@ public final class AgentRunner: ObservableObject {
         continuation.resume(returning: false)
     }
 
+    /// Resumes an active agent run paused on a Virtual Computer sign-in wall.
+    public func resumeAfterSignIn() {
+        guard let continuation = signInContinuation else {
+            isAwaitingSignIn = false
+            return
+        }
+        signInContinuation = nil
+        isAwaitingSignIn = false
+        continuation.resume(returning: true)
+    }
+
+    private func waitForUserSignIn() async -> Bool {
+        await withCheckedContinuation { continuation in
+            self.signInContinuation = continuation
+        }
+    }
+
     public func cancel() {
         runTaskID = nil
         runTask?.cancel()
@@ -426,6 +446,14 @@ public final class AgentRunner: ObservableObject {
             continuation.resume(returning: false)
         } else {
             pendingApproval = nil
+        }
+
+        if let continuation = signInContinuation {
+            signInContinuation = nil
+            isAwaitingSignIn = false
+            continuation.resume(returning: false)
+        } else {
+            isAwaitingSignIn = false
         }
 
         MorphSandboxBrowser.shared.liveStatusText = ""
@@ -458,9 +486,17 @@ public final class AgentRunner: ObservableObject {
             isRoot && (expectedTaskID == nil || self.runTaskID == expectedTaskID)
         }
 
+        if isRoot {
+            MorphSandboxBrowser.shared.onSignInCompleted = { [weak self] in
+                self?.resumeAfterSignIn()
+            }
+        }
+
         defer {
             if isCurrentRootRun() {
+                MorphSandboxBrowser.shared.onSignInCompleted = nil
                 MorphSandboxBrowser.shared.liveStatusText = ""
+                isAwaitingSignIn = false
                 if !MorphEnvironment.isTestingEnvironment && didYieldPanelForGUI {
                     didYieldPanelForGUI = false
                     if let controller = MorphController.shared, controller.isAgentPopupOpen {
@@ -681,6 +717,7 @@ public final class AgentRunner: ObservableObject {
             }
 
             var pendingIdenticalCallNudge: String?
+            var triggeredSignInWall = false
             for toolCall in toolCalls {
                 guard !Task.isCancelled else {
                     if isCurrentRootRun() { errorMessage = "Cancelled." }
@@ -930,13 +967,53 @@ public final class AgentRunner: ObservableObject {
                     OllamaChatMessage(
                         role: "tool",
                         content: Self.boundedToolOutput(result.output),
+                        images: result.images,
                         toolName: toolName
                     )
                 )
 
+                if isRoot,
+                   (AgentToolRegistry.nocaToolNames.contains(toolName) || toolName.hasPrefix("browser_")),
+                   (result.output.contains("NEEDS_SIGN_IN") || MorphSandboxBrowser.shared.needsUserSignIn) {
+                    triggeredSignInWall = true
+                }
+
                 if consecutiveIdenticalCalls == Self.identicalCallNudgeThreshold {
                     pendingIdenticalCallNudge = "You have called `\(toolName)` with identical arguments \(consecutiveIdenticalCalls) times consecutively. Try a different tool or arguments, or summarize what you have observed and conclude."
                 }
+            }
+
+            if triggeredSignInWall && !Task.isCancelled {
+                if isCurrentRootRun() {
+                    isAwaitingSignIn = true
+                    MorphSandboxBrowser.shared.liveStatusText = "Sign in to continue"
+                }
+                let resumed = await waitForUserSignIn()
+                if isCurrentRootRun() {
+                    isAwaitingSignIn = false
+                }
+                guard resumed, !Task.isCancelled else {
+                    if isCurrentRootRun() { errorMessage = "Cancelled." }
+                    return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
+                }
+
+                if isCurrentRootRun() {
+                    MorphSandboxBrowser.shared.liveStatusText = "Resuming after sign-in…"
+                }
+                let freshRead = await MorphSandboxBrowser.shared.readPage()
+                evidenceLedger.recordObservation(
+                    toolName: "noca_observe",
+                    target: .virtualBrowser,
+                    summary: freshRead.summary,
+                    succeeded: freshRead.ok
+                )
+                messages.append(
+                    OllamaChatMessage(
+                        role: "user",
+                        content: "The user completed sign-in inside Morph's Virtual Computer. Fresh authenticated page observation:\n\(Self.boundedToolOutput(freshRead.summary))\nContinue autonomously completing the user's goal."
+                    )
+                )
+                continue
             }
 
             if let nudge = pendingIdenticalCallNudge {
@@ -1410,22 +1487,37 @@ public final class AgentRunner: ObservableObject {
         return String(output.prefix(headCount)) + "\n...[truncated \(output.count - headCount) chars]"
     }
 
-    /// Trims long conversations while preserving `[system, initial user goal]` and
+    /// Trims long conversations while preserving `[system, initial user goal]`,
     /// advancing `tailStart` past any orphaned `role: "tool"` messages so Anthropic
-    /// `/v1/messages` never receives an unmatched `tool_result`.
+    /// `/v1/messages` never receives an unmatched `tool_result`, and pruning older
+    /// vision screenshots so at most the latest 2 messages retain `images`.
     public static func trimConversationIfNeeded(
         _ messages: inout [OllamaChatMessage],
-        maxMessages: Int = maxConversationMessages
+        maxMessages: Int = maxConversationMessages,
+        maxRetainedImageMessages: Int = 2
     ) {
-        guard messages.count > maxMessages else { return }
-        let keepHead = min(2, messages.count) // system + initial user goal
-        let keepTail = max(1, maxMessages - keepHead)
-        var tailStart = messages.count - keepTail
-        while tailStart < messages.count && messages[tailStart].role == "tool" {
-            tailStart += 1
+        if messages.count > maxMessages {
+            let keepHead = min(2, messages.count) // system + initial user goal
+            let keepTail = max(1, maxMessages - keepHead)
+            var tailStart = messages.count - keepTail
+            while tailStart < messages.count && messages[tailStart].role == "tool" {
+                tailStart += 1
+            }
+            if tailStart > keepHead && tailStart <= messages.count {
+                messages.removeSubrange(keepHead..<tailStart)
+            }
         }
-        if tailStart > keepHead && tailStart <= messages.count {
-            messages.removeSubrange(keepHead..<tailStart)
+
+        // Strip older vision screenshots so context never bloats on long multi-step runs.
+        var keptImages = 0
+        for idx in stride(from: messages.count - 1, through: 0, by: -1) {
+            if let imgs = messages[idx].images, !imgs.isEmpty {
+                if keptImages < maxRetainedImageMessages {
+                    keptImages += 1
+                } else {
+                    messages[idx].images = nil
+                }
+            }
         }
     }
 
@@ -1444,15 +1536,16 @@ public final class AgentRunner: ObservableObject {
             - Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`: recall or store durable user preferences, context, and project notes.
 
             Rules:
-            1. Always observe (`noca_observe`) before clicking or typing by index, pass `observation_id` when available, and do not repeat identical calls without changing approach.
-            2. After any mutating action, verify once with a read-only check before concluding.
-            3. Never invent output; cite only observed tool results and keep your final answer terse.\(desktopNOCALine)
+            1. Plan multi-step web tasks step-by-step. Use the `[observation_id: obs-N]` and snippet returned by `noca_click`/`noca_type`/`noca_scroll`/`noca_key`; call `noca_observe` when you need fresh indexed elements.
+            2. Scroll (`noca_scroll`) when controls are offscreen, retry with ARIA label/CSS/visible text on selector miss, type directly into `contenteditable` editors via `noca_type`, and use `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout matters.
+            3. Sign-in walls (`NEEDS_SIGN_IN`) pause automatically for the user to sign in inside Morph's Virtual Computer and resume autonomously once authenticated.
+            4. After any mutating action, verify once with a read-only check before concluding. Never invent output; cite only observed tool results and keep your final answer terse.\(desktopNOCALine)
             """
         }
 
         let virtualWorkflow = nocaEnabled
             ? """
-            - Primary Virtual Browser: use `noca_open`, `noca_observe`, `noca_click`, `noca_type` (with `submit` and `observation_id`), `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` inside Morph's isolated Virtual Computer browser.
+            - Primary Virtual Browser: use `noca_open`, `noca_observe` (supports `include_screenshot: true`), `noca_click`, `noca_type` (with `submit` and `observation_id`, works on inputs and `contenteditable` rich editors), `noca_key` (supports `Cmd+Enter`, `Ctrl+`, `Alt+`, `Shift+`), `noca_scroll` (handles inner scrollable panes), `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` (attaches a vision screenshot) inside Morph's isolated Virtual Computer browser.
             - Primary Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
             - Primary Virtual Clipboard: use `noca_clipboard_read` and `noca_clipboard_write` (backed by `~/.morph/node/clipboard.txt`, never the host macOS clipboard).
             """
@@ -1467,13 +1560,16 @@ public final class AgentRunner: ObservableObject {
 
         Tool routing:
         \(virtualWorkflow)
-        - Sign-in required: if `noca_open` or `noca_observe` reports `NEEDS_SIGN_IN`, stop and ask the user to click **Sign In** on Morph's Virtual Computer preview so they can sign in directly inside Morph's isolated Virtual Computer window without touching their real browser.
+        - Sign-in walls (`NEEDS_SIGN_IN`): Morph automatically pauses for the user to sign in inside its isolated Virtual Computer and resumes autonomously with a fresh authenticated page observation. Continue the task seamlessly after resume.
         - Memory & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`.
 
         Rules:
-        1. Always observe (`noca_observe`) before clicking or typing by index, pass `observation_id` when available, and do not repeat identical calls without changing approach.
-        2. After any mutating action, verify once with a read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding.
-        3. Never invent output; cite only observed tool results and keep your final answer terse.
+        1. Plan multi-step tasks on modern SPAs (Gmail, Wikipedia, search engines, forms, React/contenteditable apps) step-by-step.
+        2. Observe (`noca_observe`) before clicking or typing by `[idx]`, pass `observation_id` when available, and reuse the `[observation_id: obs-N]` and visible snippet returned by `noca_click`/`noca_type`/`noca_scroll`/`noca_key` instead of redundant observes.
+        3. When controls are offscreen, check scroll metrics and call `noca_scroll`. On selector miss, retry with ARIA label, CSS selector, or visible text—never repeat identical calls.
+        4. Type directly into `contenteditable` editors (e.g. email compose bodies) via `noca_type`, and call `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout or icon disambiguation matters.
+        5. After any mutating action, verify once with a read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding.
+        6. Never invent output; cite only observed tool results and keep your final answer terse.
         """
     }
 }

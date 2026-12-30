@@ -134,6 +134,8 @@ public struct NOCAAction: Sendable, Equatable {
     public let path: String?
     public let content: String?
     public let answer: String?
+    /// Optional flag for `.observe` to attach a downscaled vision screenshot.
+    public let includeScreenshot: Bool
 
     public init(
         kind: NOCAActionKind,
@@ -155,7 +157,8 @@ public struct NOCAAction: Sendable, Equatable {
         timeoutSeconds: Int? = nil,
         path: String? = nil,
         content: String? = nil,
-        answer: String? = nil
+        answer: String? = nil,
+        includeScreenshot: Bool = false
     ) {
         self.kind = kind
         self.target = target
@@ -177,6 +180,7 @@ public struct NOCAAction: Sendable, Equatable {
         self.path = path
         self.content = content
         self.answer = answer
+        self.includeScreenshot = includeScreenshot
     }
 
     /// Stable signature used by the loop guard.
@@ -414,7 +418,13 @@ public enum NOCAActionParser {
         case .open:
             guard let url = str("url") else { throw NOCAParseError.missingField("url") }
             return NOCAAction(kind: kind, target: target, url: url)
-        case .observe, .done:
+        case .observe:
+            return NOCAAction(
+                kind: kind,
+                target: target,
+                includeScreenshot: boolValue("include_screenshot") ?? false
+            )
+        case .done:
             return NOCAAction(kind: kind, target: target, answer: str("answer"))
         case .back, .forward:
             return NOCAAction(kind: kind, target: target)
@@ -1003,7 +1013,12 @@ public enum NOCAExecutor {
             return AgentToolResult(success: ok, output: summary)
         case .observe where action.target == .virtualBrowser:
             let (ok, summary) = await MorphSandboxBrowser.shared.readPage()
-            return AgentToolResult(success: ok, output: summary)
+            var images: [String]? = nil
+            if ok && action.includeScreenshot,
+               let base64 = await MorphSandboxBrowser.shared.captureVisionBase64() {
+                images = [base64]
+            }
+            return AgentToolResult(success: ok, output: summary, images: images)
         case .click where action.target == .virtualBrowser:
             guard let selector = action.selector, !selector.isEmpty else {
                 return AgentToolResult(success: false, output: NOCAEngineError.noToolMapping(action).localizedDescription)
@@ -1038,7 +1053,11 @@ public enum NOCAExecutor {
             return AgentToolResult(success: ok, output: summary)
         case .snapshot where action.target == .virtualBrowser:
             let (ok, _, summary) = await MorphSandboxBrowser.shared.captureSnapshot(toPath: action.path)
-            return AgentToolResult(success: ok, output: summary)
+            var images: [String]? = nil
+            if ok, let base64 = await MorphSandboxBrowser.shared.captureVisionBase64() {
+                images = [base64]
+            }
+            return AgentToolResult(success: ok, output: summary, images: images)
 
         // Virtual Terminal, Files, and Clipboard executed strictly inside ~/.morph/node/
         case .terminal where action.target == .virtualTerminal:

@@ -537,4 +537,204 @@ final class VirtualComputerTests: XCTestCase {
             }
         }
     }
+
+    func testContentEditableTypingAndReadPageValueReporting() async {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>Compose Mail</title></head>
+          <body>
+            <div id="composer" role="textbox" aria-label="Message Body" contenteditable="true" style="width:400px;height:120px;border:1px solid #ccc;">Old draft</div>
+            <div id="plainEditor" contenteditable="plaintext-only" aria-label="Notes" style="width:300px;height:60px;"></div>
+            <script>
+              window.__inputEvents = 0;
+              document.getElementById('composer').addEventListener('input', () => { window.__inputEvents += 1; });
+            </script>
+          </body>
+        </html>
+        """
+        let load = await browser.loadHTML(html)
+        XCTAssertTrue(load.ok, load.summary)
+
+        let typeRes = await browser.typeText(selector: "Message Body", text: "Hello from Morph SPA!", submit: false)
+        XCTAssertTrue(typeRes.ok, typeRes.summary)
+        XCTAssertTrue(typeRes.summary.contains("[observation_id: obs-"), typeRes.summary)
+
+        let readRes = await browser.readPage()
+        XCTAssertTrue(readRes.ok, readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("contenteditable"), readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("value=\"Hello from Morph SPA!\""), readRes.summary)
+        XCTAssertFalse(readRes.summary.contains("Old draft"), "Replaced contenteditable text should not retain old text")
+
+        let inputCount = try? await browser.evaluateJS("window.__inputEvents") as? Int
+        XCTAssertGreaterThanOrEqual(inputCount ?? 0, 1, "contenteditable typing must dispatch input event")
+    }
+
+    func testReadPageViewportFirstOrderingAndScrollMetrics() async {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>Viewport Test</title></head>
+          <body style="margin:0;padding:0;">
+            <div style="position:absolute;top:2400px;left:20px;">
+              <button id="offscreenFirst">Offscreen DOM First</button>
+            </div>
+            <div style="position:fixed;top:20px;left:20px;">
+              <button id="visibleSecond" title="Compose Tip" data-tooltip="New Message">Visible Viewport Control</button>
+            </div>
+            <div style="height:2800px;"></div>
+          </body>
+        </html>
+        """
+        let load = await browser.loadHTML(html)
+        XCTAssertTrue(load.ok, load.summary)
+
+        let readRes = await browser.readPage()
+        XCTAssertTrue(readRes.ok, readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("Scroll: Y=0px / total="), readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("canScrollDown=true"), readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("canScrollUp=false"), readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("title=\"Compose Tip\""), readRes.summary)
+        XCTAssertTrue(readRes.summary.contains("tooltip=\"New Message\""), readRes.summary)
+
+        guard let elementsHeader = readRes.summary.range(of: "Interactive Elements:") else {
+            return XCTFail("Missing Interactive Elements section in \(readRes.summary)")
+        }
+        let elementsSection = String(readRes.summary[elementsHeader.upperBound...])
+        let visibleRange = elementsSection.range(of: "[0] button | text=\"Visible Viewport Control\"")
+        let offscreenRange = elementsSection.range(of: "[1] button | text=\"Offscreen DOM First\"")
+        XCTAssertNotNil(visibleRange, "Expected Visible Viewport Control at [0], got:\n\(elementsSection)")
+        XCTAssertNotNil(offscreenRange, "Expected Offscreen DOM First at [1], got:\n\(elementsSection)")
+        if let v = visibleRange, let o = offscreenRange {
+            XCTAssertLessThan(v.lowerBound, o.lowerBound, "In-viewport controls must be indexed before offscreen elements")
+        }
+    }
+
+    func testScrollFallsBackToInnerScrollableContainer() async {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>SPA Pane</title></head>
+          <body style="margin:0;overflow:hidden;height:100vh;">
+            <div id="inboxPane" style="width:900px;height:600px;overflow-y:auto;">
+              <div style="height:2400px;">Thread list content</div>
+            </div>
+          </body>
+        </html>
+        """
+        let load = await browser.loadHTML(html)
+        XCTAssertTrue(load.ok, load.summary)
+
+        let scrollRes = await browser.scroll(deltaY: 420)
+        XCTAssertTrue(scrollRes.ok, scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("[observation_id: obs-"), scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("target=inner_container"), scrollRes.summary)
+        XCTAssertTrue(scrollRes.summary.contains("scrollY=420"), scrollRes.summary)
+    }
+
+    func testClickWalksUpFromNestedSpanAndReturnsObservationID() async {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>Nested Click</title></head>
+          <body>
+            <button id="sendBtn" onclick="window.__clicked = true; document.getElementById('status').innerText = 'Sent!';">
+              <span id="nestedLabel">Send Mail</span>
+            </button>
+            <div id="status">Idle</div>
+          </body>
+        </html>
+        """
+        let load = await browser.loadHTML(html)
+        XCTAssertTrue(load.ok, load.summary)
+
+        let clickRes = await browser.click(target: "#nestedLabel")
+        XCTAssertTrue(clickRes.ok, clickRes.summary)
+        XCTAssertTrue(clickRes.summary.contains("[observation_id: obs-"), clickRes.summary)
+        XCTAssertTrue(clickRes.summary.contains("Clicked button:"), "Clicking nested <span> must walk up to <button>: \(clickRes.summary)")
+        XCTAssertTrue(clickRes.summary.contains("Sent!"), "Post-action snippet should include updated text: \(clickRes.summary)")
+
+        let wasClicked = try? await browser.evaluateJS("Boolean(window.__clicked)") as? Bool
+        XCTAssertEqual(wasClicked, true)
+    }
+
+    func testPressKeySupportsCmdModifierAndReturnsObservationID() async {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        let html = """
+        <!doctype html>
+        <html>
+          <head><title>Shortcut Test</title></head>
+          <body>
+            <textarea id="draft"></textarea>
+            <script>
+              const ta = document.getElementById('draft');
+              ta.focus();
+              ta.addEventListener('keydown', (e) => {
+                if (e.metaKey && e.key === 'Enter') {
+                  window.__shortcutFired = 'cmd+enter';
+                }
+              });
+            </script>
+          </body>
+        </html>
+        """
+        let load = await browser.loadHTML(html)
+        XCTAssertTrue(load.ok, load.summary)
+
+        let keyRes = await browser.pressKey(key: "Cmd+Enter")
+        XCTAssertTrue(keyRes.ok, keyRes.summary)
+        XCTAssertTrue(keyRes.summary.contains("[observation_id: obs-"), keyRes.summary)
+        let fired = try? await browser.evaluateJS("window.__shortcutFired") as? String
+        XCTAssertEqual(fired, "cmd+enter")
+    }
+
+    func testTwoStepEmailLoginWallAndOnSignInCompletedCallback() async throws {
+        let browser = MorphSandboxBrowser(websiteDataStore: .nonPersistent())
+        var callbackCount = 0
+        browser.onSignInCompleted = {
+            callbackCount += 1
+        }
+
+        let emailStepHTML = """
+        <!doctype html>
+        <html>
+          <head><title>Sign in — Workspace</title></head>
+          <body>
+            <main>
+              <h1>Sign in</h1>
+              <p>Use your Google Account to continue to Gmail</p>
+              <form>
+                <input type="email" name="identifier" placeholder="Email or phone" />
+                <button type="submit">Next</button>
+              </form>
+            </main>
+          </body>
+        </html>
+        """
+        let loadRes = await browser.loadHTML(emailStepHTML)
+        XCTAssertTrue(loadRes.ok, loadRes.summary)
+        XCTAssertTrue(browser.needsUserSignIn, "Two-step email-only login wall must trigger needsUserSignIn")
+        XCTAssertTrue(loadRes.summary.contains("NEEDS_SIGN_IN"), loadRes.summary)
+
+        _ = try await browser.evaluateJS("document.title = 'Inbox'; document.body.innerHTML = '<h1>Inbox</h1><button>Sign out</button>';")
+        let signedIn = await browser.completeSignInHandoff()
+        XCTAssertTrue(signedIn)
+        XCTAssertEqual(callbackCount, 1, "completeSignInHandoff() must invoke onSignInCompleted when signed in")
+    }
+
+    func testViewerFrameIgnoresOffscreenSavedFrame() {
+        let visible = NSRect(x: 0, y: 0, width: 1512, height: 945)
+        let offscreenSaved = NSStringFromRect(NSRect(x: 4000, y: 2000, width: 1080, height: 700))
+        let resolved = MorphSandboxBrowser.resolvedInitialViewerFrame(
+            visibleFrame: visible,
+            spotlightFrame: nil,
+            savedFrameString: offscreenSaved
+        )
+        XCTAssertTrue(visible.intersects(resolved), "Offscreen saved frame must fall back to visible screen frame")
+        XCTAssertLessThan(resolved.origin.x, visible.maxX)
+    }
 }

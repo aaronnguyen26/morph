@@ -421,13 +421,17 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_observe",
-            description: "NOCA grounding step: observe the current UI (Virtual Computer browser by default, or the user's desktop with target=\"desktop\") and return [observation_id: obs-N], elements, selectors, or coordinates to ground the next action.",
+            description: "NOCA grounding step: observe the current UI (Virtual Computer browser by default, or the user's desktop with target=\"desktop\") and return [observation_id: obs-N], scroll metrics, elements, selectors, or coordinates to ground the next action. Set include_screenshot=true to also attach a vision screenshot.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "target": .object([
                         "type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]),
                         "description": .string("Where to observe (default: virtual_browser).")
+                    ]),
+                    "include_screenshot": .object([
+                        "type": .string("boolean"),
+                        "description": .string("Optional. Set true to attach a downscaled vision screenshot of the Virtual Computer browser (default: false).")
                     ])
                 ]),
                 "required": .array([])
@@ -664,7 +668,7 @@ public enum AgentToolRegistry {
         case "noca_observe":
             return ToolSpec(
                 name: spec.name,
-                description: "Observe Morph's Virtual Computer browser page and return [observation_id: obs-N], URL, title, visible text, and indexed interactive elements.",
+                description: "Observe Morph's Virtual Computer browser page and return [observation_id: obs-N], URL, title, scroll metrics, visible text, and viewport-prioritized interactive elements. Set include_screenshot=true to also attach a vision screenshot.",
                 parameters: .object([
                     "type": .string("object"),
                     "properties": .object([
@@ -672,6 +676,10 @@ public enum AgentToolRegistry {
                             "type": .string("string"),
                             "enum": .array([.string("virtual_browser")]),
                             "description": .string("Virtual Computer surface to observe (default: virtual_browser).")
+                        ]),
+                        "include_screenshot": .object([
+                            "type": .string("boolean"),
+                            "description": .string("Optional. Set true to attach a downscaled vision screenshot of the Virtual Computer browser (default: false).")
                         ])
                     ]),
                     "required": .array([])
@@ -1073,7 +1081,11 @@ public enum AgentToolRegistry {
         case "browser_snapshot":
             let path = stringArg(arguments, keys: ["path"])
             let (ok, _, summary) = await MorphSandboxBrowser.shared.captureSnapshot(toPath: path)
-            return AgentToolResult(success: ok, output: summary)
+            var images: [String]? = nil
+            if ok, let base64 = await MorphSandboxBrowser.shared.captureVisionBase64() {
+                images = [base64]
+            }
+            return AgentToolResult(success: ok, output: summary, images: images)
 
         case "brain_remember":
             guard let topic = stringArg(arguments, keys: ["topic", "key"]),
@@ -1148,7 +1160,11 @@ public enum AgentToolRegistry {
             switch toolName {
             case "noca_observe":
                 return await NOCAExecutor.execute(
-                    NOCAAction(kind: .observe, target: target),
+                    NOCAAction(
+                        kind: .observe,
+                        target: target,
+                        includeScreenshot: boolArg(arguments, keys: ["include_screenshot", "includeScreenshot"]) ?? false
+                    ),
                     allowUserDesktop: allowUserDesktop,
                     brainStore: brainStore
                 )

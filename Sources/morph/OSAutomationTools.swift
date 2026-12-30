@@ -12,10 +12,12 @@ import Vision
 public struct AgentToolResult: Sendable, Equatable {
     public let success: Bool
     public let output: String
+    public let images: [String]?
 
-    public init(success: Bool, output: String) {
+    public init(success: Bool, output: String, images: [String]? = nil) {
         self.success = success
         self.output = output
+        self.images = images
     }
 }
 

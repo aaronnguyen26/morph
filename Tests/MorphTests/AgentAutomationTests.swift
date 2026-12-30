@@ -2074,6 +2074,165 @@ final class AgentAutomationTests: XCTestCase {
         let nudgeText = blocks.last?["text"] as? String ?? ""
         XCTAssertTrue(nudgeText.contains("identical arguments"), "Expected identical-call nudge text, got: \(nudgeText)")
     }
+
+    func testToolResultImagesForwardedToBackendAndOldScreenshotsTrimmed() async {
+        // 1. Verify trimConversationIfNeeded keeps at most the latest 2 messages with images.
+        var history: [OllamaChatMessage] = [
+            OllamaChatMessage(role: "system", content: "sys"),
+            OllamaChatMessage(role: "user", content: "goal"),
+            OllamaChatMessage(role: "tool", content: "snap1", images: ["iVBORw0KGgoAAA1"], toolName: "noca_snapshot"),
+            OllamaChatMessage(role: "tool", content: "snap2", images: ["iVBORw0KGgoAAA2"], toolName: "noca_snapshot"),
+            OllamaChatMessage(role: "tool", content: "snap3", images: ["iVBORw0KGgoAAA3"], toolName: "noca_snapshot")
+        ]
+        AgentRunner.trimConversationIfNeeded(&history, maxMessages: 28)
+        XCTAssertNil(history[2].images, "Oldest screenshot should be stripped to avoid context bloat")
+        XCTAssertEqual(history[3].images, ["iVBORw0KGgoAAA2"])
+        XCTAssertEqual(history[4].images, ["iVBORw0KGgoAAA3"])
+
+        // 2. Verify AgentRunner forwards AgentToolResult.images into MuseBackend tool_result image blocks.
+        let turnBox = LockedBox(0)
+        let sawImageBlock = LockedBox(false)
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                if request.url?.path.hasSuffix("/v1/models") == true {
+                    let body = #"{"data":[{"id":"muse-local"}]}"#
+                    return (Data(body.utf8), Self.okHTTPResponse(url: request.url!))
+                }
+                let turn = turnBox.withLock { c -> Int in c += 1; return c }
+                if turn == 2,
+                   let data = request.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msgs = json["messages"] as? [[String: Any]],
+                   let lastUser = msgs.last,
+                   let blocks = lastUser["content"] as? [[String: Any]],
+                   let toolResult = blocks.first(where: { ($0["type"] as? String) == "tool_result" }),
+                   let trContent = toolResult["content"] as? [[String: Any]],
+                   trContent.contains(where: { ($0["type"] as? String) == "image" }) {
+                    sawImageBlock.withLock { $0 = true }
+                }
+
+                let reply: String
+                if turn == 1 {
+                    reply = #"{"id":"m1","model":"muse-local","content":[{"type":"tool_use","id":"tu1","name":"noca_snapshot","input":{}}],"stop_reason":"tool_use"}"#
+                } else {
+                    reply = #"{"id":"m2","model":"muse-local","content":[{"type":"text","text":"Saw screenshot."}],"stop_reason":"end_turn"}"#
+                }
+                return (Data(reply.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let runner = AgentRunner(
+            toolExecutor: { _, _ in
+                AgentToolResult(
+                    success: true,
+                    output: "Captured snapshot",
+                    images: ["/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"]
+                )
+            },
+            backend: backend
+        )
+        runner.selectedModel = "muse-local"
+
+        await runner.submit(goal: "Check visual layout").value
+        XCTAssertTrue(sawImageBlock.value, "AgentToolResult.images must be forwarded into Anthropic tool_result image blocks")
+        XCTAssertEqual(runner.finalAnswer, "Saw screenshot.")
+    }
+
+    func testAgentRunnerPausesOnSignInWallAndResumesAutonomously() async {
+        let turnBox = LockedBox(0)
+        let sawResumeMessage = LockedBox(false)
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                if request.url?.path.hasSuffix("/v1/models") == true {
+                    let body = #"{"data":[{"id":"muse-local"}]}"#
+                    return (Data(body.utf8), Self.okHTTPResponse(url: request.url!))
+                }
+                let turn = turnBox.withLock { c -> Int in c += 1; return c }
+                if turn == 2,
+                   let data = request.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msgs = json["messages"] as? [[String: Any]],
+                   let raw = try? JSONSerialization.data(withJSONObject: msgs),
+                   let str = String(data: raw, encoding: .utf8),
+                   str.contains("completed sign-in") {
+                    sawResumeMessage.withLock { $0 = true }
+                }
+
+                let reply: String
+                if turn == 1 {
+                    reply = #"{"id":"m1","model":"muse-local","content":[{"type":"tool_use","id":"tu1","name":"noca_open","input":{"url":"https://mail.google.com"}}],"stop_reason":"tool_use"}"#
+                } else {
+                    reply = #"{"id":"m2","model":"muse-local","content":[{"type":"text","text":"Continued after sign-in."}],"stop_reason":"end_turn"}"#
+                }
+                return (Data(reply.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let runner = AgentRunner(
+            toolExecutor: { _, _ in
+                AgentToolResult(
+                    success: true,
+                    output: "[observation_id: obs-1]\n[NEEDS_SIGN_IN] User sign-in required.\nTitle: Sign in\nURL: https://accounts.google.com/v3/signin"
+                )
+            },
+            backend: backend
+        )
+        runner.selectedModel = "muse-local"
+
+        let task = runner.submit(goal: "Open Gmail and check inbox")
+        for _ in 0..<50 {
+            if runner.isAwaitingSignIn { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(runner.isAwaitingSignIn, "Runner must pause with isAwaitingSignIn == true on NEEDS_SIGN_IN")
+
+        runner.resumeAfterSignIn()
+        await task.value
+
+        XCTAssertFalse(runner.isAwaitingSignIn)
+        XCTAssertTrue(sawResumeMessage.value, "Resuming after sign-in must inject fresh authenticated observation")
+        XCTAssertEqual(runner.finalAnswer, "Continued after sign-in.")
+    }
+
+    func testAgentRunnerCancelUnblocksSignInPauseCleanly() async {
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                if request.url?.path.hasSuffix("/v1/models") == true {
+                    let body = #"{"data":[{"id":"muse-local"}]}"#
+                    return (Data(body.utf8), Self.okHTTPResponse(url: request.url!))
+                }
+                let reply = #"{"id":"m1","model":"muse-local","content":[{"type":"tool_use","id":"tu1","name":"noca_open","input":{"url":"https://accounts.google.com"}}],"stop_reason":"tool_use"}"#
+                return (Data(reply.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let runner = AgentRunner(
+            toolExecutor: { _, _ in
+                AgentToolResult(success: true, output: "[observation_id: obs-1]\n[NEEDS_SIGN_IN] User sign-in required.")
+            },
+            backend: backend
+        )
+        runner.selectedModel = "muse-local"
+
+        let task = runner.submit(goal: "Open Gmail")
+        for _ in 0..<50 {
+            if runner.isAwaitingSignIn { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(runner.isAwaitingSignIn)
+
+        runner.cancel()
+        await task.value
+
+        XCTAssertFalse(runner.isAwaitingSignIn)
+        XCTAssertFalse(runner.isRunning)
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {
