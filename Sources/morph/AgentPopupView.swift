@@ -12,10 +12,10 @@ public struct AgentPopupView: View {
     @State private var promptText: String = ""
     @State private var lastSubmittedGoal: String = ""
     @State private var isHoveringMiniComputer: Bool = false
-    @State private var isHoveringEyeButton: Bool = false
     @State private var isHoveringSettingsButton: Bool = false
     @State private var isHoveringBackgroundButton: Bool = false
     @State private var isHoveringStopButton: Bool = false
+    @State private var isHoveringSubmitButton: Bool = false
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
     @State private var copiedAnswer: Bool = false
@@ -132,7 +132,9 @@ public struct AgentPopupView: View {
     // MARK: - Command Bar
 
     private var commandBar: some View {
-        HStack(spacing: 10) {
+        let hasPromptText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return HStack(spacing: 10) {
             statusLeadingIcon
 
             TextField("Ask Morph to do anything...", text: $promptText)
@@ -147,29 +149,11 @@ public struct AgentPopupView: View {
                     }
                 }
 
-            if agentRunner.isRunning {
-                Button {
-                    dismissPopup()
-                } label: {
-                    Text("Background")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(isHoveringBackgroundButton ? theme.textPrimary : theme.textSecondary)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(isHoveringBackgroundButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
-                        )
-                }
-                .buttonStyle(.plain)
-                .onHover { hovering in
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isHoveringBackgroundButton = hovering
-                    }
-                }
-                .help("Continue in background (Esc)")
-                .accessibilityIdentifier("spotlight-background-button")
+            if agentRunner.isRunning || (isIdle && hasPromptText) {
+                backgroundPillButton
+            }
 
+            if agentRunner.isRunning {
                 Button {
                     agentRunner.cancel()
                 } label: {
@@ -218,9 +202,31 @@ public struct AgentPopupView: View {
                 .buttonStyle(.plain)
                 .help("Clear results")
                 .accessibilityIdentifier("spotlight-clear-button")
+            } else if hasPromptText {
+                Button {
+                    submitPrompt()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(theme.activePillText)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            Circle()
+                                .fill(isHoveringSubmitButton
+                                      ? theme.activePillBackground.opacity(0.88)
+                                      : theme.activePillBackground)
+                        )
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        isHoveringSubmitButton = hovering
+                    }
+                }
+                .help("Run Morph (Return)")
+                .accessibilityLabel("Submit")
+                .accessibilityIdentifier("spotlight-submit-button")
             }
-
-            virtualComputerButton
 
             settingsButton
         }
@@ -228,6 +234,34 @@ public struct AgentPopupView: View {
         // Drag the bar by its chrome: this sits behind the text field and
         // buttons, so only empty padding / the status icon start a drag.
         .background(SpotlightDragHandle())
+    }
+
+    private var backgroundPillButton: some View {
+        Button {
+            dismissPopup()
+        } label: {
+            Text("Background")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(isHoveringBackgroundButton ? theme.textPrimary : theme.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isHoveringBackgroundButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
+                )
+                .overlay(
+                    Capsule(style: .continuous)
+                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeInOut(duration: 0.14)) {
+                isHoveringBackgroundButton = hovering
+            }
+        }
+        .help("Continue in background (Esc)")
+        .accessibilityIdentifier("spotlight-background-button")
     }
 
     // MARK: - Backend Status Strip
@@ -327,49 +361,14 @@ public struct AgentPopupView: View {
         }
     }
 
-    /// Eye toggle for Morph's virtual computer: opens the isolated
-    /// mini-computer (`MorphSandboxBrowser`) live in its own window so
-    /// the user can watch the agent work without the agent ever
-    /// touching their real screen or browser.
-    private var virtualComputerButton: some View {
-        Button {
-            sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
-        } label: {
-            Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(sandboxBrowser.isVirtualComputerVisible || isHoveringEyeButton ? theme.textPrimary : theme.textTertiary)
-                .frame(width: 26, height: 26)
-                .contentShape(Circle())
-                .background(
-                    Circle()
-                        .fill(
-                            sandboxBrowser.isVirtualComputerVisible
-                                ? theme.cardBackgroundElevated
-                                : (isHoveringEyeButton ? theme.elevatedHoverBackground : Color.clear)
-                        )
-                )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringEyeButton = hovering
-            }
-        }
-        .help(sandboxBrowser.isVirtualComputerVisible
-              ? "Minimize Virtual Computer"
-              : "Open larger Virtual Computer")
-        .accessibilityLabel("Virtual computer")
-        .accessibilityIdentifier("spotlight-virtual-computer-toggle")
-    }
-
     private var settingsButton: some View {
         Button {
             MorphController.shared?.presentConnectorsSettings()
         } label: {
             Image(systemName: "gearshape")
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(isHoveringSettingsButton ? theme.textPrimary : theme.textTertiary)
-                .frame(width: 26, height: 26)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(isHoveringSettingsButton ? theme.textPrimary : theme.textTertiary.opacity(0.72))
+                .frame(width: 24, height: 24)
                 .contentShape(Circle())
                 .background(
                     Circle()
