@@ -711,4 +711,122 @@ final class SpotlightBarTests: XCTestCase {
             )
         )
     }
+
+    // MARK: - Background Execution, Unread Completion & Safe Notifications
+
+    func testBackgroundCompletionSetsUnreadAndClearsOnPresent() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        XCTAssertFalse(model.hasUnreadCompletion)
+        XCTAssertFalse(model.autoHideOnSubmit)
+
+        // Start a run while Spotlight is presented, then send to background.
+        controller.presentAgentPopup()
+        model.agentRunner.isRunning = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertFalse(model.hasUnreadCompletion)
+
+        controller.sendToBackground()
+        XCTAssertFalse(controller.isAgentPopupOpen)
+        XCTAssertTrue(model.agentRunner.isRunning)
+
+        // Finish run while hidden -> marks hasUnreadCompletion = true.
+        model.agentRunner.finalAnswer = "Finished summarizing your notes."
+        model.agentRunner.isRunning = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        XCTAssertTrue(model.hasUnreadCompletion)
+
+        // Reopening Spotlight clears hasUnreadCompletion.
+        controller.presentAgentPopup()
+        XCTAssertFalse(model.hasUnreadCompletion)
+    }
+
+    func testAutoHideOnSubmitDismissesSpotlightWhenRunStarts() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        model.autoHideOnSubmit = true
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        model.agentRunner.isRunning = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+
+        XCTAssertFalse(controller.isAgentPopupOpen)
+        XCTAssertFalse(model.isCommandBarPresented)
+        model.agentRunner.isRunning = false
+    }
+
+    func testMenuBarManagerShowsDoneAndSignInRequiredStates() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        let menuBar = MenuBarManager(model: model, controller: controller)
+        defer {
+            menuBar.teardown()
+            controller.teardown()
+        }
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        menuBar.rebuildMenu()
+        XCTAssertTrue((menuBar.currentMenu?.items.map(\.title) ?? []).contains("Morph • Ready"))
+
+        // Unread completion shows Morph • Done
+        model.hasUnreadCompletion = true
+        menuBar.rebuildMenu()
+        XCTAssertTrue((menuBar.currentMenu?.items.map(\.title) ?? []).contains("Morph • Done"))
+
+        // Awaiting sign-in takes precedence and shows Morph • Sign In Required
+        model.agentRunner.isAwaitingSignIn = true
+        menuBar.rebuildMenu()
+        XCTAssertTrue((menuBar.currentMenu?.items.map(\.title) ?? []).contains("Morph • Sign In Required"))
+
+        // Clearing both returns to Morph • Ready
+        model.agentRunner.isAwaitingSignIn = false
+        model.hasUnreadCompletion = false
+        menuBar.rebuildMenu()
+        XCTAssertTrue((menuBar.currentMenu?.items.map(\.title) ?? []).contains("Morph • Ready"))
+    }
+
+    func testMorphNotificationManagerIsSafeInTestEnvironment() {
+        // Must never crash when UNUserNotificationCenter.current() is unavailable in xctest.
+        MorphNotificationManager.shared.configureDelegate()
+        MorphNotificationManager.shared.requestAuthorizationIfNeeded()
+        MorphNotificationManager.shared.notifyTaskCompleted(summary: "All done.\n\nSecond line.")
+        MorphNotificationManager.shared.notifyTaskFailed(error: "Something went wrong.")
+        MorphNotificationManager.shared.notifySignInRequired()
+
+        XCTAssertEqual(
+            MorphNotificationManager.formattedBody("  Line 1\n  Line 2  ", fallback: "Fallback"),
+            "Line 1 Line 2"
+        )
+        XCTAssertEqual(
+            MorphNotificationManager.formattedBody("   \n ", fallback: "Fallback"),
+            "Fallback"
+        )
+
+        let longText = String(repeating: "a", count: 200)
+        let truncated = MorphNotificationManager.formattedBody(longText, fallback: "Fallback")
+        XCTAssertEqual(truncated.count, 160)
+        XCTAssertTrue(truncated.hasSuffix("..."))
+
+        // Notification activation opens Spotlight (and Virtual Computer when isSignIn is true).
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            controller.teardown()
+        }
+
+        XCTAssertFalse(controller.isAgentPopupOpen)
+        MorphNotificationManager.shared.onNotificationActivated?(true)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+    }
 }

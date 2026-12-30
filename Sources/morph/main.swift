@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
+        MorphNotificationManager.shared.configureDelegate()
 
         let axTrusted = MorphEnvironment.isTestingEnvironment ? false : AXIsProcessTrusted()
 

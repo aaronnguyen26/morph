@@ -24,7 +24,6 @@ public final class MenuBarManager: NSObject {
             self.statusItem = item
 
             if let button = item.button {
-                button.image = NSImage(systemSymbolName: "sparkle", accessibilityDescription: "Morph")
                 button.imagePosition = .imageLeft
                 button.toolTip = "Morph — Virtual Computer Agent (⌘⇧M)"
             }
@@ -37,10 +36,12 @@ public final class MenuBarManager: NSObject {
     private func observeModel() {
         Publishers.MergeMany([
             model.$isCommandBarPresented.map { _ in () }.eraseToAnyPublisher(),
+            model.$hasUnreadCompletion.map { _ in () }.eraseToAnyPublisher(),
             model.theme.$mode.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$backendState.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$isOllamaReachable.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
+            model.agentRunner.$isAwaitingSignIn.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isVirtualComputerVisible.map { _ in () }.eraseToAnyPublisher()
         ])
         .receive(on: RunLoop.main)
@@ -51,6 +52,8 @@ public final class MenuBarManager: NSObject {
     }
 
     public func rebuildMenu() {
+        updateStatusButton()
+
         let menu = NSMenu()
 
         let titleItem = NSMenuItem(title: "Morph — Virtual Computer Agent", action: nil, keyEquivalent: "")
@@ -58,8 +61,12 @@ public final class MenuBarManager: NSObject {
         menu.addItem(titleItem)
 
         let statusText: String
-        if model.agentRunner.isRunning {
+        if model.agentRunner.isAwaitingSignIn {
+            statusText = "Morph • Sign In Required"
+        } else if model.agentRunner.isRunning {
             statusText = "Morph • Working"
+        } else if model.hasUnreadCompletion {
+            statusText = "Morph • Done"
         } else {
             switch model.agentRunner.backendState {
             case .ready:
@@ -143,6 +150,23 @@ public final class MenuBarManager: NSObject {
 
         self.currentMenu = menu
         self.statusItem?.menu = menu
+    }
+
+    private func updateStatusButton() {
+        guard let button = statusItem?.button else { return }
+        if model.agentRunner.isAwaitingSignIn {
+            button.image = NSImage(systemSymbolName: "lock.circle", accessibilityDescription: "Morph — Sign In Required")
+            button.title = " Sign In"
+        } else if model.agentRunner.isRunning {
+            button.image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: "Morph — Working")
+            button.title = " Working"
+        } else if model.hasUnreadCompletion {
+            button.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: "Morph — Done")
+            button.title = " Done"
+        } else {
+            button.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Morph")
+            button.title = ""
+        }
     }
 
     public func teardown() {

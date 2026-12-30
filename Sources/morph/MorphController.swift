@@ -27,15 +27,20 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private var currentTargetScreen: NSScreen?
     private var cancellables = Set<AnyCancellable>()
     private var clickOutsideMonitor: Any?
+    private var wasRunning: Bool = false
+    private var wasAwaitingSignIn: Bool = false
     public private(set) var settingsWindow: NSWindow?
 
     public init(model: NotchModel? = nil) {
         self.model = model ?? NotchModel()
         super.init()
         Self.shared = self
+        self.wasRunning = self.model.agentRunner.isRunning
+        self.wasAwaitingSignIn = self.model.agentRunner.isAwaitingSignIn
         setupPanel()
         setupObservers()
         setupClickOutsideMonitor()
+        configureNotificationActivation()
     }
 
     public var isAgentPopupOpen: Bool {
@@ -194,6 +199,74 @@ public final class MorphController: NSObject, NSWindowDelegate {
             self?.syncPanelLayout()
         }
         .store(in: &cancellables)
+
+        model.agentRunner.$isRunning
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isRunning in
+                self?.handleRunningTransition(isRunning: isRunning)
+            }
+            .store(in: &cancellables)
+
+        model.agentRunner.$isAwaitingSignIn
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isAwaitingSignIn in
+                self?.handleAwaitingSignInTransition(isAwaitingSignIn: isAwaitingSignIn)
+            }
+            .store(in: &cancellables)
+    }
+
+    private func configureNotificationActivation() {
+        MorphNotificationManager.shared.onNotificationActivated = { [weak self] isSignIn in
+            guard let self else { return }
+            self.presentAgentPopup()
+            if isSignIn {
+                MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+            }
+        }
+    }
+
+    private func handleRunningTransition(isRunning: Bool) {
+        let previous = wasRunning
+        wasRunning = isRunning
+        guard previous != isRunning else { return }
+
+        if isRunning {
+            MorphNotificationManager.shared.requestAuthorizationIfNeeded()
+            model.hasUnreadCompletion = false
+            if model.autoHideOnSubmit && model.isCommandBarPresented {
+                dismissAgentPopup(restorePreviousApp: true)
+            }
+            return
+        }
+
+        let error = model.agentRunner.errorMessage
+        let wasCancelled = error == "Cancelled."
+        if !model.isCommandBarPresented && !wasCancelled {
+            model.hasUnreadCompletion = true
+        }
+
+        let shouldNotify = !model.isCommandBarPresented
+            || (!MorphEnvironment.isTestingEnvironment && !NSApp.isActive)
+        guard shouldNotify, !wasCancelled else { return }
+
+        if let error, !error.isEmpty {
+            MorphNotificationManager.shared.notifyTaskFailed(error: error)
+        } else {
+            let summary = model.agentRunner.finalAnswer ?? "Your task is ready to view."
+            MorphNotificationManager.shared.notifyTaskCompleted(summary: summary)
+        }
+    }
+
+    private func handleAwaitingSignInTransition(isAwaitingSignIn: Bool) {
+        let previous = wasAwaitingSignIn
+        wasAwaitingSignIn = isAwaitingSignIn
+        guard !previous, isAwaitingSignIn else { return }
+
+        let shouldNotify = !model.isCommandBarPresented
+            || (!MorphEnvironment.isTestingEnvironment && !NSApp.isActive)
+        if shouldNotify {
+            MorphNotificationManager.shared.notifySignInRequired()
+        }
     }
 
     private func setupClickOutsideMonitor() {
@@ -253,11 +326,18 @@ public final class MorphController: NSObject, NSWindowDelegate {
             }
         }
         currentTargetScreen = targetScreen()
+        model.hasUnreadCompletion = false
         model.openCommandBar()
         if let frame = resolvedSpotlightFrame() {
             panel.setSpotlightFrame(frame, animate: false)
         }
         panel.presentForTyping()
+    }
+
+    /// Tucks the Spotlight bar away without cancelling the active task and
+    /// restores focus to whichever app the user was previously using.
+    public func sendToBackground() {
+        dismissAgentPopup(restorePreviousApp: true)
     }
 
     /// Returns the bar to the default centered-near-top position and clears any

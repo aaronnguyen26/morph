@@ -26,6 +26,13 @@ public final class NotchModel: ObservableObject {
 
     @Published public var isCommandBarPresented: Bool = false
     @Published public var isBrowserPreviewExpanded: Bool = true
+    @Published public var hasUnreadCompletion: Bool = false
+    @Published public var autoHideOnSubmit: Bool = false {
+        didSet {
+            guard !MorphEnvironment.isTestingEnvironment else { return }
+            UserDefaults.standard.set(autoHideOnSubmit, forKey: Self.autoHideOnSubmitDefaultsKey)
+        }
+    }
     @Published public var theme: MorphTheme = MorphTheme.shared
     @Published public var agentRunner: AgentRunner = AgentRunner(allowUserDesktop: false)
 
@@ -36,6 +43,7 @@ public final class NotchModel: ObservableObject {
     /// stays wherever the user left it across launches.
     private var spotlightAnchor: SpotlightAnchor?
     private static let spotlightAnchorDefaultsKey = "com.morph.spotlight.anchor"
+    private static let autoHideOnSubmitDefaultsKey = "morph.autoHideOnSubmit"
 
     /// The current anchor, read by the controller when positioning the panel.
     public var spotlightAnchorValue: SpotlightAnchor? { spotlightAnchor }
@@ -53,12 +61,14 @@ public final class NotchModel: ObservableObject {
             }
             .store(in: &cancellables)
 
-        // Restore a previously dragged position. Suppressed in the test harness so
-        // tests start from a clean, centered baseline.
-        if !MorphEnvironment.isTestingEnvironment,
-           let data = UserDefaults.standard.data(forKey: Self.spotlightAnchorDefaultsKey),
-           let anchor = try? JSONDecoder().decode(SpotlightAnchor.self, from: data) {
-            spotlightAnchor = anchor
+        // Restore a previously dragged position and auto-hide preference.
+        // Suppressed in the test harness so tests start from a clean baseline.
+        if !MorphEnvironment.isTestingEnvironment {
+            autoHideOnSubmit = UserDefaults.standard.bool(forKey: Self.autoHideOnSubmitDefaultsKey)
+            if let data = UserDefaults.standard.data(forKey: Self.spotlightAnchorDefaultsKey),
+               let anchor = try? JSONDecoder().decode(SpotlightAnchor.self, from: data) {
+                spotlightAnchor = anchor
+            }
         }
     }
 
