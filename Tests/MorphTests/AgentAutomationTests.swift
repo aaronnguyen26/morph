@@ -169,48 +169,57 @@ final class AgentAutomationTests: XCTestCase {
             "brain_forget",
             "delegate_subtask"
         ]
-        let expectedSandboxOnly = AgentToolRegistry.nocaVirtualComputerToolNames.union(expectedMemoryAndSubtask)
-        let expectedFull = expectedSandboxOnly
+        let expectedNonInterruptingHostTools: Set<String> = [
+            "run_shell",
+            "read_screen_vision",
+            "get_screen_context"
+        ]
+        let expectedDefault = AgentToolRegistry.nocaVirtualComputerToolNames
+            .union(expectedMemoryAndSubtask)
+            .union(expectedNonInterruptingHostTools)
+        let expectedFull = expectedDefault
             .union(AgentToolRegistry.userDesktopToolNames)
             .union(AgentToolRegistry.legacySandboxBrowserToolNames)
-            .union(["run_shell"])
 
-        // Default toolset enables full Mac host control + NOCA Virtual Computer.
+        // Default toolset isolates GUI/browser/mouse/keyboard to NOCA Virtual Computer
+        // while keeping passive screen reading and VirtualTerminalPolicy-guarded run_shell.
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
-        XCTAssertEqual(defaultNames, expectedFull)
-        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedFull.count)
-        XCTAssertTrue(defaultNames.contains("open_app"))
+        XCTAssertEqual(defaultNames, expectedDefault)
+        XCTAssertEqual(defaultNames.count, 24)
+        XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedDefault.count)
+        XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
+        XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.legacySandboxBrowserToolNames))
         XCTAssertTrue(defaultNames.contains("run_shell"))
         XCTAssertTrue(defaultNames.contains("read_screen_vision"))
+        XCTAssertTrue(defaultNames.contains("get_screen_context"))
         XCTAssertTrue(defaultNames.contains("noca_open"))
+        XCTAssertFalse(defaultNames.contains("open_app"))
+        XCTAssertFalse(defaultNames.contains("noca_drag"))
 
-        // Explicit sandbox-only mode (includeUserDesktop: false, includeNOCA: true) keeps 21 isolated tools.
-        let sandboxOnlyNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: true).map(\.function.name))
-        XCTAssertEqual(sandboxOnlyNames, expectedSandboxOnly)
-        XCTAssertEqual(sandboxOnlyNames.count, 21)
-        XCTAssertTrue(sandboxOnlyNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
-        XCTAssertTrue(sandboxOnlyNames.isDisjoint(with: AgentToolRegistry.legacySandboxBrowserToolNames))
-        XCTAssertFalse(sandboxOnlyNames.contains("run_shell"))
-        XCTAssertFalse(sandboxOnlyNames.contains("noca_drag"))
+        // Explicit full Mac host mode (includeUserDesktop: true, includeNOCA: true) exposes all tools.
+        let fullNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))
+        XCTAssertEqual(fullNames, expectedFull)
+        XCTAssertTrue(fullNames.contains("open_app"))
+        XCTAssertTrue(fullNames.contains("noca_drag"))
 
-        // Legacy non-NOCA sandbox mode keeps legacy browser_* + run_shell while still blocking userDesktopToolNames.
+        // Legacy non-NOCA sandbox mode keeps legacy browser_* + non-interrupting tools while blocking userDesktopToolNames.
         let legacyNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: false).map(\.function.name))
         let expectedLegacy = expectedMemoryAndSubtask
             .union(AgentToolRegistry.legacySandboxBrowserToolNames)
-            .union(["run_shell"])
+            .union(expectedNonInterruptingHostTools)
         XCTAssertEqual(legacyNames, expectedLegacy)
         XCTAssertTrue(legacyNames.isDisjoint(with: AgentToolRegistry.nocaToolNames))
         XCTAssertTrue(legacyNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
     }
 
     func testDefaultToolsetBlocksUserDesktopToolsAndRoutesBrowserToSandbox() async {
-        // Executing any host-desktop, real-screen, host-clipboard, Mail.app, or main-browser tool
+        // Executing any host-desktop, host-clipboard, Mail.app, or main-browser tool
         // without explicit allowUserDesktop must fail cleanly.
         for blockedTool in [
             "mouse_move", "mouse_click", "mouse_drag", "scroll", "type_text", "press_key", "open_app", "inspect_ui_elements",
             "open_url", "main_browser_click", "main_browser_type", "read_browser_page",
-            "read_screen_vision", "get_screen_context", "compose_email", "clipboard_read", "clipboard_write", "noca_drag"
+            "compose_email", "clipboard_read", "clipboard_write", "noca_drag"
         ] {
             let res = await AgentToolRegistry.execute(toolName: blockedTool, arguments: [:] as [String: JSONValue], allowUserDesktop: false)
             XCTAssertFalse(res.success, "\(blockedTool) must be blocked when allowUserDesktop == false")
@@ -306,12 +315,14 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(capturedToolNames.all.contains("noca_open"))
         XCTAssertTrue(capturedToolNames.all.contains("noca_observe"))
         XCTAssertTrue(capturedToolNames.all.contains("noca_terminal"))
+        XCTAssertTrue(capturedToolNames.all.contains("run_shell"))
+        XCTAssertTrue(capturedToolNames.all.contains("read_screen_vision"))
+        XCTAssertTrue(capturedToolNames.all.contains("get_screen_context"))
         XCTAssertFalse(capturedToolNames.all.contains("browser_history"))
         XCTAssertFalse(capturedToolNames.all.contains("browser_bookmarks"))
         XCTAssertFalse(capturedToolNames.all.contains("browser_open"))
-        XCTAssertFalse(capturedToolNames.all.contains("run_shell"))
         XCTAssertFalse(capturedToolNames.all.contains("read_browser_page"))
-        XCTAssertFalse(capturedToolNames.all.contains("read_screen_vision"))
+        XCTAssertFalse(capturedToolNames.all.contains("open_app"))
         XCTAssertFalse(capturedToolNames.all.contains("open_url"))
         XCTAssertFalse(capturedToolNames.all.contains("main_browser_click"))
         XCTAssertFalse(capturedToolNames.all.contains("main_browser_type"))
@@ -1195,16 +1206,17 @@ final class AgentAutomationTests: XCTestCase {
     }
 
     func testScreenAndVisionToolsExecuteCleanlyInTestEnvironment() async {
-        // Explicit Virtual Computer mode (allowUserDesktop: false) blocks host screen context & host screen vision.
-        let blockedContextRes = await AgentToolRegistry.execute(toolName: "get_screen_context", arguments: [:], allowUserDesktop: false)
-        XCTAssertFalse(blockedContextRes.success, blockedContextRes.output)
+        // Virtual Computer mode (allowUserDesktop: false) allows passive read-only screen context & vision,
+        // while still blocking interactive UI inspection.
+        let passiveContextRes = await AgentToolRegistry.execute(toolName: "get_screen_context", arguments: [:], allowUserDesktop: false)
+        XCTAssertTrue(passiveContextRes.success, passiveContextRes.output)
 
-        let blockedVisionRes = await AgentToolRegistry.execute(
+        let passiveVisionRes = await AgentToolRegistry.execute(
             toolName: "read_screen_vision",
             arguments: ["question": .string("Describe the latest picture")],
             allowUserDesktop: false
         )
-        XCTAssertFalse(blockedVisionRes.success, blockedVisionRes.output)
+        XCTAssertTrue(passiveVisionRes.success, passiveVisionRes.output)
 
         let blockedInspectRes = await AgentToolRegistry.execute(
             toolName: "inspect_ui_elements",
@@ -1482,7 +1494,7 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertNil(sandboxTools["browser_history"])
         XCTAssertNil(sandboxTools["browser_bookmarks"])
 
-        let allTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools().map { ($0.function.name, $0.function.description) })
+        let allTools = Dictionary(uniqueKeysWithValues: AgentToolRegistry.ollamaTools(includeUserDesktop: true).map { ($0.function.name, $0.function.description) })
         XCTAssertTrue(allTools["open_url"]?.contains("default main browser") == true)
         XCTAssertTrue(allTools["read_browser_page"]?.contains("main logged-in browser") == true)
         XCTAssertTrue(allTools["read_browser_page"]?.contains("browser_read") == true)
@@ -1677,10 +1689,10 @@ final class AgentAutomationTests: XCTestCase {
     }
 
     func testAllFiveHostIsolationLeaksClosedAndRunShellEnforcesVirtualTerminalPolicy() async {
-        // 1-4: Host screen vision, screen context, Mail.app email, host clipboard, and desktop drag are all blocked.
+        // 1-4: Host Mail.app email, host clipboard, desktop drag, open_app, mouse_click, and type_text are all blocked.
         for leakedTool in [
-            "read_screen_vision", "get_screen_context", "compose_email",
-            "clipboard_read", "clipboard_write", "noca_drag"
+            "compose_email", "clipboard_read", "clipboard_write", "noca_drag",
+            "open_app", "mouse_click", "type_text"
         ] {
             XCTAssertTrue(AgentToolRegistry.userDesktopToolNames.contains(leakedTool), "\(leakedTool) must be in userDesktopToolNames")
             let res = await AgentToolRegistry.execute(toolName: leakedTool, arguments: [:] as [String: JSONValue], allowUserDesktop: false)
@@ -2008,6 +2020,9 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertTrue(prompt.contains("noca_open"))
         XCTAssertTrue(prompt.contains("noca_observe"))
         XCTAssertTrue(prompt.contains("noca_terminal"))
+        XCTAssertTrue(prompt.contains("run_shell"))
+        XCTAssertTrue(prompt.contains("read_screen_vision"))
+        XCTAssertTrue(prompt.contains("get_screen_context"))
         XCTAssertTrue(prompt.contains("~/.morph/node"))
         XCTAssertFalse(prompt.contains("~/.morph/sandbox"))
         XCTAssertFalse(prompt.contains("target=\"desktop\""))

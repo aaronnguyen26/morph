@@ -633,15 +633,14 @@ public enum AgentToolRegistry {
         "browser_snapshot"
     ]
 
-    /// Tools that act on (or read from) the user's real screen, real
+    /// Tools that act on (or mutate) the user's real screen, real
     /// mouse/keyboard, real clipboard, real Mail.app, or real browser tabs.
-    /// Gated behind `allowUserDesktop` so the default mode is Virtual Computer only.
+    /// Gated behind `allowUserDesktop` so the default mode is Virtual Computer only
+    /// (plus passive read-only screen reading and guarded `run_shell`).
     public static let userDesktopToolNames: Set<String> = [
         // Reads the user's already-open main-browser tab.
         "read_browser_page",
-        // Host screen capture / context / Mail.app / host clipboard / desktop drag.
-        "read_screen_vision",
-        "get_screen_context",
+        // Host Mail.app / host clipboard / desktop drag.
         "compose_email",
         "clipboard_read",
         "clipboard_write",
@@ -751,9 +750,10 @@ public enum AgentToolRegistry {
             result = result.filter { !nocaToolNames.contains($0.name) }
         } else if !includeUserDesktop {
             // Default NOCA Virtual Computer toolset excludes duplicate legacy browser_*
-            // wrapper tools and host run_shell so the model uses NOCA as its main toolset.
+            // wrapper tools so the model uses NOCA as its main toolset, while keeping
+            // guarded `run_shell` (enforced by VirtualTerminalPolicy) for local file/CLI access.
             result = result.filter {
-                !legacySandboxBrowserToolNames.contains($0.name) && $0.name != "run_shell"
+                !legacySandboxBrowserToolNames.contains($0.name)
             }
         }
         if !includeUserDesktop {
@@ -763,8 +763,8 @@ public enum AgentToolRegistry {
     }
 
     /// Typed tool definitions for `LocalModelBackend` / `OllamaClient`.
-    /// Defaults to full Mac host control + Morph's NOCA Virtual Computer toolset (`includeUserDesktop: true, includeNOCA: true`).
-    public static func ollamaTools(includeUserDesktop: Bool = true, includeNOCA: Bool = true) -> [OllamaTool] {
+    /// Defaults to Morph's isolated NOCA Virtual Computer toolset + passive screen reading + guarded `run_shell` (`includeUserDesktop: false, includeNOCA: true`).
+    public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = true) -> [OllamaTool] {
         filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             OllamaTool(
                 type: "function",
@@ -778,8 +778,8 @@ public enum AgentToolRegistry {
     }
 
     /// Untyped dictionary representation of tool definitions.
-    /// Defaults to full Mac host control + Morph's NOCA Virtual Computer toolset (`includeUserDesktop: true, includeNOCA: true`).
-    public static func ollamaToolDefinitions(includeUserDesktop: Bool = true, includeNOCA: Bool = true) -> [[String: Any]] {
+    /// Defaults to Morph's isolated NOCA Virtual Computer toolset + passive screen reading + guarded `run_shell` (`includeUserDesktop: false, includeNOCA: true`).
+    public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = true) -> [[String: Any]] {
         filteredSpecs(includeUserDesktop: includeUserDesktop, includeNOCA: includeNOCA).map { spec in
             [
                 "type": "function",
@@ -863,7 +863,7 @@ public enum AgentToolRegistry {
         toolName: String,
         arguments: [String: Any],
         brainStore: SecondBrainStore = .shared,
-        allowUserDesktop: Bool = true
+        allowUserDesktop: Bool = false
     ) async -> AgentToolResult {
         let jsonArgs = arguments.mapValues { JSONValue.fromAny($0) }
         return await execute(
@@ -879,7 +879,7 @@ public enum AgentToolRegistry {
         toolName: String,
         arguments: [String: JSONValue],
         brainStore: SecondBrainStore = .shared,
-        allowUserDesktop: Bool = true
+        allowUserDesktop: Bool = false
     ) async -> AgentToolResult {
         if !allowUserDesktop && userDesktopToolNames.contains(toolName) {
             return AgentToolResult(

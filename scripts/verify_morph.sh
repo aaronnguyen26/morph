@@ -94,7 +94,7 @@ done
 # Isolation gate: all 5 closed host-desktop leaks + noca_drag must stay in userDesktopToolNames.
 USER_DESKTOP_BLOCK="$(awk '/public static let userDesktopToolNames/,/^[[:space:]]*\]/' "Sources/morph/AgentToolRegistry.swift")"
 MISSING_ISOLATION_TOOLS=()
-for tool in "read_screen_vision" "get_screen_context" "compose_email" "clipboard_read" "clipboard_write" "noca_drag"; do
+for tool in "compose_email" "clipboard_read" "clipboard_write" "noca_drag" "open_app" "open_url" "mouse_click" "type_text"; do
     if ! printf '%s\n' "$USER_DESKTOP_BLOCK" | grep -qF "\"$tool\""; then
         MISSING_ISOLATION_TOOLS+=("$tool")
     fi
@@ -107,10 +107,10 @@ else
     LINT_FAILURES=$((LINT_FAILURES + 1))
 fi
 
-# NOCA-primary gate: ollamaTools / ollamaToolDefinitions must default to includeUserDesktop: true, includeNOCA: true.
-if grep -qF 'public static func ollamaTools(includeUserDesktop: Bool = true, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift" \
-   && grep -qF 'public static func ollamaToolDefinitions(includeUserDesktop: Bool = true, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift"; then
-    echo "✅ AgentToolRegistry.ollamaTools defaults to full Mac + NOCA mode (includeUserDesktop: true, includeNOCA: true)"
+# NOCA-primary gate: ollamaTools / ollamaToolDefinitions must default to includeUserDesktop: false, includeNOCA: true.
+if grep -qF 'public static func ollamaTools(includeUserDesktop: Bool = false, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift" \
+   && grep -qF 'public static func ollamaToolDefinitions(includeUserDesktop: Bool = false, includeNOCA: Bool = true)' "Sources/morph/AgentToolRegistry.swift"; then
+    echo "✅ AgentToolRegistry.ollamaTools defaults to isolated Virtual Computer mode (includeUserDesktop: false, includeNOCA: true)"
 else
     echo "❌ Structural lint failed: AgentToolRegistry.ollamaTools defaults must be (includeUserDesktop: Bool = false, includeNOCA: Bool = true)"
     LINT_FAILURES=$((LINT_FAILURES + 1))

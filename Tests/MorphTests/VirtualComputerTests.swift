@@ -44,35 +44,37 @@ final class VirtualComputerTests: XCTestCase {
     }
 
     func testUserBrowserToolsAreGatedBehindUserDesktopOptIn() async {
-        // Default toolset exposes both full Mac host control and NOCA Virtual Computer tools.
+        // Default toolset isolates GUI/browser/mouse/keyboard to Virtual Computer while allowing
+        // passive screen reading and VirtualTerminalPolicy-guarded run_shell.
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
-        for hostTool in [
-            "read_browser_page", "read_screen_vision", "get_screen_context", "compose_email",
-            "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url", "open_app", "run_shell"
+        for allowedTool in [
+            "read_screen_vision", "get_screen_context", "run_shell",
+            "noca_open", "noca_observe", "noca_click", "noca_type", "noca_snapshot",
+            "noca_terminal", "noca_file_read", "noca_clipboard_read"
         ] {
-            XCTAssertTrue(defaultNames.contains(hostTool), "\(hostTool) must be enabled by default")
+            XCTAssertTrue(defaultNames.contains(allowedTool), "\(allowedTool) must be available by default")
         }
-        for nocaTool in ["noca_open", "noca_observe", "noca_click", "noca_type", "noca_snapshot", "noca_terminal", "noca_file_read", "noca_clipboard_read"] {
-            XCTAssertTrue(defaultNames.contains(nocaTool), "\(nocaTool) must be available by default")
-        }
-
-        // Explicit includeUserDesktop: false isolates to Virtual Computer only.
-        let isolatedNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false).map(\.function.name))
         for gated in [
-            "read_browser_page", "read_screen_vision", "get_screen_context", "compose_email",
+            "read_browser_page", "compose_email",
             "clipboard_read", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url", "open_app"
         ] {
-            XCTAssertFalse(isolatedNames.contains(gated), "\(gated) must be gated when includeUserDesktop == false")
+            XCTAssertFalse(defaultNames.contains(gated), "\(gated) must be gated when includeUserDesktop == false")
             XCTAssertTrue(AgentToolRegistry.userDesktopToolNames.contains(gated))
         }
-        for legacyDuplicate in ["browser_open", "browser_read", "browser_click", "browser_type", "browser_snapshot", "run_shell"] {
-            XCTAssertFalse(isolatedNames.contains(legacyDuplicate), "\(legacyDuplicate) must be excluded when includeUserDesktop == false")
+        for legacyDuplicate in ["browser_open", "browser_read", "browser_click", "browser_type", "browser_snapshot"] {
+            XCTAssertFalse(defaultNames.contains(legacyDuplicate), "\(legacyDuplicate) must be excluded when includeUserDesktop == false")
         }
+
+        // Explicit includeUserDesktop: true exposes host GUI tools.
+        let fullNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
+        for hostTool in ["read_browser_page", "compose_email", "clipboard_write", "noca_drag", "mouse_click", "type_text", "open_url", "open_app"] {
+            XCTAssertTrue(fullNames.contains(hostTool), "\(hostTool) must be enabled when includeUserDesktop == true")
+        }
+
         let result = await AgentToolRegistry.execute(
             toolName: "read_browser_page",
-            arguments: [:],
-            allowUserDesktop: false
+            arguments: [:]
         )
         XCTAssertFalse(result.success)
     }
@@ -81,9 +83,9 @@ final class VirtualComputerTests: XCTestCase {
         let defaultTools = AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: true)
         let defaultNames = Set(defaultTools.map(\.function.name))
         let expected: Set<String> = AgentToolRegistry.nocaVirtualComputerToolNames
-            .union(["brain_remember", "brain_recall", "brain_list", "brain_forget", "delegate_subtask"])
+            .union(["brain_remember", "brain_recall", "brain_list", "brain_forget", "delegate_subtask", "run_shell", "read_screen_vision", "get_screen_context"])
 
-        XCTAssertEqual(defaultTools.count, 21)
+        XCTAssertEqual(defaultTools.count, 24)
         XCTAssertEqual(defaultNames, expected)
 
         let allToolsWithDesktop = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))

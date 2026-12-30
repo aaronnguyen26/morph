@@ -214,10 +214,10 @@ public struct ConnectorsSettingsView: View {
             }
 
             HStack(spacing: 6) {
-                Image(systemName: "macwindow.on.rectangle")
+                Image(systemName: "lock.shield")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(theme.textPrimary)
-                Text("Full Mac control + private Virtual Computer")
+                Text("Isolated Virtual Computer")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
             }
@@ -233,7 +233,7 @@ public struct ConnectorsSettingsView: View {
                     .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
             )
 
-            Text("Morph can run tasks directly on your Mac or inside its private Virtual Computer.")
+            Text("Morph runs all browser and UI tasks inside its private Virtual Computer so your screen stays uninterrupted. Signing into an account once inside the Virtual Computer keeps it ready for future tasks.")
                 .font(.system(size: 12))
                 .foregroundColor(theme.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)

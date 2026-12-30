@@ -186,7 +186,7 @@ public final class AgentRunner: ObservableObject {
         client: OllamaClient? = nil,
         maxSteps: Int? = nil,
         brainStore: SecondBrainStore = .shared,
-        allowUserDesktop: Bool = true,
+        allowUserDesktop: Bool = false,
         toolDefinitionsProvider: ToolDefinitionsProvider? = nil,
         irreversibleChecker: @escaping IrreversibleChecker = { name, args in
             AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
@@ -1521,7 +1521,7 @@ public final class AgentRunner: ObservableObject {
         }
     }
 
-    public static func systemPrompt(allowUserDesktop: Bool = true) -> String {
+    public static func systemPrompt(allowUserDesktop: Bool = false) -> String {
         let nocaEnabled = NOCAStore.shared.snapshotConfig().enabled
         if allowUserDesktop {
             let virtualComputerLine = nocaEnabled
@@ -1555,19 +1555,23 @@ public final class AgentRunner: ObservableObject {
             - Primary Virtual Browser: use `noca_open`, `noca_observe` (supports `include_screenshot: true`), `noca_click`, `noca_type` (with `submit` and `observation_id`, works on inputs and `contenteditable` rich editors), `noca_key` (supports `Cmd+Enter`, `Ctrl+`, `Alt+`, `Shift+`), `noca_scroll` (handles inner scrollable panes), `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` (attaches a vision screenshot) inside Morph's isolated Virtual Computer browser.
             - Primary Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
             - Primary Virtual Clipboard: use `noca_clipboard_read` and `noca_clipboard_write` (backed by `~/.morph/node/clipboard.txt`, never the host macOS clipboard).
+            - Local Mac files & CLI (non-GUI only): use `run_shell` to inspect or process local Mac files (`~/Desktop`, `~/Documents`, scripts, git, python); GUI/window/app-launch commands (`open`, `osascript`, `screencapture`, `pbcopy`, `pbpaste`, `cliclick`) are blocked so the user's screen is never interrupted.
+            - Passive read-only screen context: use `read_screen_vision` or `get_screen_context` ONLY if the user asks about something currently visible on their screen—never move the mouse, type, or focus windows.
             """
             : """
             - Virtual Browser: use `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, and `browser_snapshot` inside Morph's isolated Virtual Computer browser.
-            - Workspace shell: use `run_shell` (jailed inside `~/.morph/node`).
+            - Local Mac files & CLI (non-GUI only): use `run_shell` (GUI/window/app-launch commands are blocked).
+            - Passive read-only screen context: use `read_screen_vision` or `get_screen_context` ONLY if the user asks about something on their screen.
             """
 
         return """
-        You are Morph, an autonomous local macOS agent running locally on your Mac and operating strictly inside your isolated Virtual Computer (`MorphSandboxBrowser` + `~/.morph/node`).
-        NEVER interact with the user's real screen, windows, host clipboard, Mail.app, or main browser.
+        You are Morph, an autonomous local macOS agent running locally on your Mac.
+        ALL browser, UI, mouse, and typing actions happen ONLY inside your isolated Virtual Computer (`MorphSandboxBrowser` + `~/.morph/node`).
+        NEVER touch the user's real screen, move the mouse, type on the host desktop, open apps like Polar/Safari/Mail.app, or access the host clipboard.
 
         Tool routing:
         \(virtualWorkflow)
-        - Sign-in walls (`NEEDS_SIGN_IN`): Morph automatically pauses for the user to sign in inside its isolated Virtual Computer and resumes autonomously with a fresh authenticated page observation. Continue the task seamlessly after resume.
+        - Sign-in walls (`NEEDS_SIGN_IN`): if a site in the Virtual Computer requires sign-in, pause cleanly for the user to sign in once so Morph retains the session and resumes autonomously with a fresh authenticated page observation.
         - Memory & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`.
 
         Rules:

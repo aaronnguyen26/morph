@@ -251,14 +251,21 @@ final class NOCATests: XCTestCase {
 
     func testRegistryGatesNOCAToolsAndDesktopApproval() async {
         let defaultNames = Set(AgentToolRegistry.ollamaTools().map(\.function.name))
-        XCTAssertTrue(AgentToolRegistry.nocaToolNames.isSubset(of: defaultNames))
-        XCTAssertTrue(defaultNames.contains("open_app"))
+        XCTAssertTrue(AgentToolRegistry.nocaVirtualComputerToolNames.isSubset(of: defaultNames))
         XCTAssertTrue(defaultNames.contains("run_shell"))
         XCTAssertTrue(defaultNames.contains("read_screen_vision"))
+        XCTAssertTrue(defaultNames.contains("get_screen_context"))
+        XCTAssertFalse(defaultNames.contains("open_app"))
+        XCTAssertFalse(defaultNames.contains("noca_drag"))
+        XCTAssertFalse(defaultNames.contains("mouse_click"))
+        XCTAssertFalse(defaultNames.contains("type_text"))
+        XCTAssertFalse(defaultNames.contains("compose_email"))
+        XCTAssertFalse(defaultNames.contains("clipboard_write"))
 
-        let sandboxOnlyNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: false).map(\.function.name))
-        XCTAssertTrue(AgentToolRegistry.nocaVirtualComputerToolNames.isSubset(of: sandboxOnlyNames))
-        XCTAssertFalse(sandboxOnlyNames.contains("noca_drag"))
+        let desktopNames = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true).map(\.function.name))
+        XCTAssertTrue(AgentToolRegistry.nocaToolNames.isSubset(of: desktopNames))
+        XCTAssertTrue(desktopNames.contains("open_app"))
+        XCTAssertTrue(desktopNames.contains("noca_drag"))
 
         let withoutNOCA = AgentToolRegistry.ollamaTools(includeNOCA: false)
         XCTAssertTrue(withoutNOCA.filter { AgentToolRegistry.nocaToolNames.contains($0.function.name) }.isEmpty)
@@ -388,7 +395,7 @@ final class NOCATests: XCTestCase {
     func testNOCAStoreDefaultsSandboxFirstAndSnapshotConfigIsThreadSafe() {
         let store = NOCAStore(config: NOCAConfig())
         XCTAssertTrue(store.snapshotConfig().enabled)
-        XCTAssertTrue(store.snapshotConfig().allowUserDesktop)
+        XCTAssertFalse(store.snapshotConfig().allowUserDesktop)
         XCTAssertTrue(store.snapshotConfig().requireApprovalForDesktopActions)
         XCTAssertEqual(store.snapshotConfig().baseURLString, "")
         XCTAssertNil(store.snapshotConfig().baseURL)

@@ -998,7 +998,7 @@ public enum OSAutomationTools {
     public static func runShell(
         _ command: String,
         timeout: TimeInterval = 15,
-        allowUserDesktop: Bool = true
+        allowUserDesktop: Bool = false
     ) -> AgentToolResult {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {

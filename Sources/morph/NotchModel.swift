@@ -27,7 +27,7 @@ public final class NotchModel: ObservableObject {
     @Published public var isCommandBarPresented: Bool = false
     @Published public var isBrowserPreviewExpanded: Bool = true
     @Published public var theme: MorphTheme = MorphTheme.shared
-    @Published public var agentRunner: AgentRunner = AgentRunner(allowUserDesktop: true)
+    @Published public var agentRunner: AgentRunner = AgentRunner(allowUserDesktop: false)
 
     private var cancellables = Set<AnyCancellable>()
 
