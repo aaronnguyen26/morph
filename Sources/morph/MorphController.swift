@@ -59,6 +59,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
         }
         let runner = model.agentRunner
         let isErrorOnly = !runner.isRunning
+            && !runner.isAwaitingSignIn
             && runner.steps.isEmpty
             && (runner.finalAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && runner.pendingApproval == nil
@@ -148,6 +149,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
             model.agentRunner.$finalAnswer.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$errorMessage.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
+            model.agentRunner.$isAwaitingSignIn.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$backendState.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$lastSnapshotImage.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isBusy.map { _ in () }.eraseToAnyPublisher(),

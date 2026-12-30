@@ -74,8 +74,11 @@ public struct AgentPopupView: View {
         }
         .onChange(of: agentRunner.isRunning) { _, isRunning in
             // Refresh the virtual-computer preview continuously while the
-            // agent works and Spotlight is visible.
-            sandboxBrowser.setLivePreviewEnabled(isRunning && model.isCommandBarPresented)
+            // agent works (or awaits sign-in) and Spotlight is visible.
+            sandboxBrowser.setLivePreviewEnabled((isRunning || agentRunner.isAwaitingSignIn) && model.isCommandBarPresented)
+        }
+        .onChange(of: agentRunner.isAwaitingSignIn) { _, isAwaiting in
+            sandboxBrowser.setLivePreviewEnabled((agentRunner.isRunning || isAwaiting) && model.isCommandBarPresented)
         }
         .onExitCommand {
             dismissPopup()
@@ -89,7 +92,7 @@ public struct AgentPopupView: View {
                 || agentRunner.availableModels.isEmpty {
                 Task { await agentRunner.refreshModels(autoStartIfNeeded: true) }
             }
-            sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning)
+            sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning || agentRunner.isAwaitingSignIn)
             focusTask?.cancel()
             focusTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 50_000_000)
@@ -272,6 +275,13 @@ public struct AgentPopupView: View {
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundColor(theme.semanticWarning)
                 .frame(width: 16, height: 16)
+        } else if agentRunner.isAwaitingSignIn {
+            Image(systemName: "lock.circle")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .frame(width: 16, height: 16)
+                .help("Paused — sign in inside Virtual Computer to continue")
+                .accessibilityIdentifier("spotlight-awaiting-signin-icon")
         } else if agentRunner.isRunning {
             ProgressView()
                 .controlSize(.small)
@@ -304,8 +314,8 @@ public struct AgentPopupView: View {
         }
         .buttonStyle(.plain)
         .help(sandboxBrowser.isVirtualComputerVisible
-              ? "Hide Morph's virtual computer"
-              : "Watch Morph's virtual computer")
+              ? "Minimize Virtual Computer"
+              : "Open larger Virtual Computer")
         .accessibilityLabel("Virtual computer")
         .accessibilityIdentifier("spotlight-virtual-computer-toggle")
     }
@@ -451,95 +461,107 @@ public struct AgentPopupView: View {
     }
 
     private var miniBrowserCard: some View {
-        let titleText: String = {
-            if !sandboxBrowser.isShowingHomeScreen,
-               let title = sandboxBrowser.pageTitle,
-               !title.isEmpty {
-                return title
+        let displayURL = sandboxBrowser.displayURLString
+        let cleanHost: String? = {
+            guard !sandboxBrowser.isShowingHomeScreen,
+                  let raw = sandboxBrowser.currentURL,
+                  let host = URL(string: raw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !host.isEmpty else {
+                return nil
             }
-            return "Morph Virtual Computer"
+            return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
         }()
 
-        let displayURL = sandboxBrowser.displayURLString
-        let hasValidURL = !displayURL.isEmpty
-        let showSignInBanner = sandboxBrowser.isSignInHandoffPending
-            || (sandboxBrowser.needsUserSignIn && hasValidURL)
+        let titleText: String = {
+            if !sandboxBrowser.isShowingHomeScreen,
+               let title = sandboxBrowser.pageTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty,
+               title != "Morph Virtual Computer" {
+                return title
+            }
+            if let cleanHost {
+                return cleanHost
+            }
+            return "Virtual Computer"
+        }()
+
+        let subtitleDomain: String? = {
+            guard let cleanHost,
+                  cleanHost.caseInsensitiveCompare(titleText) != .orderedSame else {
+                return nil
+            }
+            return cleanHost
+        }()
+
+        let isPausedForSignIn = agentRunner.isAwaitingSignIn
+            || sandboxBrowser.needsUserSignIn
+            || sandboxBrowser.isSignInHandoffPending
+
+        let liveTickerText: String = {
+            if isPausedForSignIn {
+                return "Sign in to continue"
+            }
+            let status = sandboxBrowser.liveStatusText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !status.isEmpty {
+                return status
+            }
+            if sandboxBrowser.isBusy {
+                return displayURL.isEmpty ? "Working in Virtual Computer..." : "Open \(displayURL)"
+            }
+            return ""
+        }()
+
+        let isLiveActive = sandboxBrowser.isLivePreviewActive || sandboxBrowser.isBusy || (agentRunner.isRunning && !isPausedForSignIn)
+        let hasPreviewFrame = (sandboxBrowser.lastSnapshotImage != nil && !sandboxBrowser.isShowingHomeScreen)
+            || sandboxBrowser.isBusy
+            || isPausedForSignIn
+            || sandboxBrowser.isVirtualComputerVisible
 
         return VStack(alignment: .leading, spacing: 8) {
+            // Clean Dots / Claude Duet header: live status indicator + page title/domain + prominent Eye toggle + collapse chevron.
             HStack(spacing: 8) {
-                HStack(spacing: 4) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 9.5, weight: .medium))
-                    Text("Virtual Computer")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundColor(theme.badgeText)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2.5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(theme.badgeBackground)
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                )
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
+                HStack(spacing: 6) {
+                    if sandboxBrowser.isBusy && !isPausedForSignIn {
+                        ProgressView()
+                            .controlSize(.mini)
+                            .frame(width: 10, height: 10)
+                    } else {
+                        Circle()
+                            .fill(isLiveActive ? theme.textPrimary : theme.textTertiary)
+                            .frame(width: 6, height: 6)
+                    }
 
-                Text(titleText)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
-                    .lineLimit(1)
-
-                if hasValidURL {
-                    Text(displayURL)
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundColor(theme.textTertiary)
+                    Text(titleText)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
+
+                    if let subtitleDomain {
+                        Text(subtitleDomain)
+                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                            .foregroundColor(theme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
 
                 Spacer(minLength: 8)
 
-                if sandboxBrowser.isBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
-
-                if sandboxBrowser.isLivePreviewActive {
-                    Text("LIVE")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule(style: .continuous)
-                                .fill(theme.inactivePillBackground)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-                        .layoutPriority(1)
-                }
-
                 Button {
                     sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
                 } label: {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
-                            .font(.system(size: 9.5, weight: .medium))
-                        Text(sandboxBrowser.isVirtualComputerVisible ? "Hide" : "Watch")
-                            .font(.system(size: 10.5, weight: .medium))
+                            .font(.system(size: 10.5, weight: .semibold))
+                        Text(sandboxBrowser.isVirtualComputerVisible ? "Minimize" : "Open")
+                            .font(.system(size: 11, weight: .semibold))
                     }
-                    .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.textPrimary : theme.textSecondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
+                    .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.activePillText : theme.textPrimary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 3.5)
                     .background(
                         Capsule(style: .continuous)
-                            .fill(sandboxBrowser.isVirtualComputerVisible ? theme.cardBackgroundElevated : theme.inactivePillBackground)
+                            .fill(sandboxBrowser.isVirtualComputerVisible ? theme.activePillBackground : theme.cardBackgroundElevated)
                     )
                     .overlay(
                         Capsule(style: .continuous)
@@ -547,9 +569,15 @@ public struct AgentPopupView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .help("Watch the agent work live inside Morph's virtual computer")
+                .help(sandboxBrowser.isVirtualComputerVisible
+                      ? "Minimize Virtual Computer"
+                      : "Open larger Virtual Computer")
+                .accessibilityLabel(sandboxBrowser.isVirtualComputerVisible
+                                    ? "Minimize Virtual Computer"
+                                    : "Open larger Virtual Computer")
+                .accessibilityIdentifier("miniComputerEyeButton")
 
-                if (sandboxBrowser.lastSnapshotImage != nil && !sandboxBrowser.isShowingHomeScreen) || sandboxBrowser.isBusy {
+                if hasPreviewFrame {
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             model.isBrowserPreviewExpanded.toggle()
@@ -570,69 +598,143 @@ public struct AgentPopupView: View {
             }
             .frame(height: 24)
 
-            // Full-width 1-step sign-in sub-banner below the header so buttons never clip at 560pt width.
-            if showSignInBanner {
-                HStack(spacing: 8) {
-                    Image(systemName: "person.crop.circle.badge.exclamationmark")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(theme.semanticWarning)
+            // Framed 16:10 live miniature Virtual Computer screen viewport.
+            if model.isBrowserPreviewExpanded && hasPreviewFrame {
+                Button {
+                    sandboxBrowser.setVirtualComputerVisible(true)
+                } label: {
+                    ZStack(alignment: .bottomLeading) {
+                        theme.canvasSecondary
 
-                    Text(sandboxBrowser.isSignInHandoffPending
-                         ? "Finish signing in inside the Virtual Computer window, then confirm."
-                         : "Sign in required inside Morph's isolated Virtual Computer.")
-                        .font(.system(size: 11.5, weight: .regular))
-                        .foregroundColor(theme.textPrimary)
-                        .lineLimit(2)
-
-                    Spacer(minLength: 8)
-
-                    if sandboxBrowser.isSignInHandoffPending {
-                        Button {
-                            Task { _ = await sandboxBrowser.completeSignInHandoff() }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "checkmark.circle")
-                                    .font(.system(size: 10, weight: .medium))
-                                Text("Done Signing In")
-                                    .font(.system(size: 11, weight: .semibold))
+                        if let snapshot = sandboxBrowser.lastSnapshotImage, !sandboxBrowser.isShowingHomeScreen {
+                            Image(nsImage: snapshot)
+                                .resizable()
+                                .aspectRatio(16.0 / 10.0, contentMode: .fit)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if sandboxBrowser.isVirtualComputerVisible {
+                            VStack(spacing: 6) {
+                                Image(systemName: "macwindow")
+                                    .font(.system(size: 18, weight: .regular))
+                                    .foregroundColor(theme.textSecondary)
+                                Text("Viewing in larger Virtual Computer")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.textSecondary)
                             }
-                            .foregroundColor(theme.activePillText)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(theme.activePillBackground)
-                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            VStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Starting Virtual Computer...")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.textSecondary)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
-                        .buttonStyle(.plain)
-                        .help("Confirm sign-in inside Morph's Virtual Computer")
-                        .accessibilityIdentifier("spotlight-signin-done")
-                    } else {
-                        Button {
-                            sandboxBrowser.beginSignInHandoff()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "desktopcomputer")
-                                    .font(.system(size: 10, weight: .medium))
-                                Text("Sign In in Virtual Computer")
-                                    .font(.system(size: 11, weight: .semibold))
+
+                        if !liveTickerText.isEmpty {
+                            HStack(spacing: 6) {
+                                if isPausedForSignIn {
+                                    Image(systemName: "lock.circle")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundColor(Color.white.opacity(0.92))
+                                } else {
+                                    Circle()
+                                        .fill(Color.white.opacity(0.9))
+                                        .frame(width: 5, height: 5)
+                                }
+
+                                Text(liveTickerText)
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundColor(Color.white.opacity(0.94))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
                             }
-                            .foregroundColor(theme.textPrimary)
-                            .padding(.horizontal, 10)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(theme.cardBackgroundElevated)
+                                    .fill(Color.black.opacity(0.68))
                             )
                             .overlay(
                                 Capsule(style: .continuous)
-                                    .strokeBorder(theme.semanticWarning.opacity(0.65), lineWidth: 1)
+                                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
                             )
+                            .padding(8)
                         }
-                        .buttonStyle(.plain)
-                        .help("Open this page in Morph's isolated Virtual Computer to sign in")
-                        .accessibilityIdentifier("spotlight-signin-begin")
                     }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 180)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Click to open larger Virtual Computer")
+                .accessibilityIdentifier("miniComputerViewportButton")
+            }
+
+            // Full-width monochrome sign-in pause/resume sub-banner directly below the mini-computer frame.
+            if isPausedForSignIn {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle.badge.exclamationmark")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+
+                    Text("Sign in required to continue")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        sandboxBrowser.beginSignInHandoff()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "eye")
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text("Open & Sign In")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.cardBackgroundElevated)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open the larger Virtual Computer window on the login page")
+                    .accessibilityIdentifier("spotlight-signin-begin")
+
+                    Button {
+                        Task { _ = await sandboxBrowser.completeSignInHandoff() }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.circle")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Done Signing In")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(theme.activePillText)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.activePillBackground)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Resume Morph after signing in inside the Virtual Computer")
+                    .accessibilityIdentifier("spotlight-signin-done")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -644,36 +746,6 @@ public struct AgentPopupView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                 )
-            }
-
-            if model.isBrowserPreviewExpanded {
-                if let snapshot = sandboxBrowser.lastSnapshotImage, !sandboxBrowser.isShowingHomeScreen {
-                    ZStack {
-                        theme.canvasSecondary
-
-                        Image(nsImage: snapshot)
-                            .resizable()
-                            .aspectRatio(16.0 / 10.0, contentMode: .fit)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                } else if sandboxBrowser.isBusy {
-                    ZStack {
-                        theme.canvasSecondary
-
-                        VStack(spacing: 8) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Loading Morph Virtual Computer...")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(theme.textSecondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 180)
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                }
             }
         }
         .padding(.horizontal, 16)

@@ -86,6 +86,7 @@ public final class NotchModel: ObservableObject {
             && agentRunner.finalAnswer == nil
             && (agentRunner.errorMessage?.isEmpty ?? true)
             && !agentRunner.isRunning
+            && !agentRunner.isAwaitingSignIn
     }
 
     /// True when the slim status notice strip should render under the command bar
@@ -110,9 +111,10 @@ public final class NotchModel: ObservableObject {
         currentURL: String?,
         needsUserSignIn: Bool,
         isSignInHandoffPending: Bool,
-        isInteractiveWindowPresented: Bool
+        isInteractiveWindowPresented: Bool,
+        isAwaitingSignIn: Bool = false
     ) -> Bool {
-        if isBusy || needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented {
+        if isBusy || needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented || isAwaitingSignIn {
             return true
         }
         if lastSnapshotImage != nil && !isShowingHomeScreen {
@@ -142,7 +144,8 @@ public final class NotchModel: ObservableObject {
             currentURL: sandbox.currentURL,
             needsUserSignIn: sandbox.needsUserSignIn,
             isSignInHandoffPending: sandbox.isSignInHandoffPending,
-            isInteractiveWindowPresented: sandbox.isInteractiveWindowPresented
+            isInteractiveWindowPresented: sandbox.isInteractiveWindowPresented,
+            isAwaitingSignIn: agentRunner.isAwaitingSignIn
         )
     }
 

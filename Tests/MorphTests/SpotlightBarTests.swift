@@ -581,4 +581,95 @@ final class SpotlightBarTests: XCTestCase {
         )
         XCTAssertLessThan(controller.currentAgentPopupHeight, MorphController.agentPopupExpandedHeight)
     }
+
+    // MARK: - Dots / Claude Duet Mini-Computer & Sign-In Pause State
+
+    func testAwaitingSignInPreventsIdleAndShowsVirtualComputerPreview() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        // Idle baseline: compact 58pt, no preview
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertFalse(model.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        // Pure static predicate check for isAwaitingSignIn
+        XCTAssertTrue(
+            NotchModel.hasVirtualComputerPreview(
+                steps: [],
+                lastSnapshotImage: nil,
+                isShowingHomeScreen: true,
+                isBusy: false,
+                currentURL: nil,
+                needsUserSignIn: false,
+                isSignInHandoffPending: false,
+                isInteractiveWindowPresented: false,
+                isAwaitingSignIn: true
+            )
+        )
+
+        // Live model state: paused awaiting sign-in must NOT collapse to idle and MUST expand to mini-computer height
+        model.agentRunner.isAwaitingSignIn = true
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertTrue(model.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+
+        // Collapsing preview while awaiting sign-in uses collapsed browser height
+        model.isBrowserPreviewExpanded = false
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserCollapsedHeight)
+
+        // Clearing sign-in wait returns to compact 58pt idle bar
+        model.agentRunner.isAwaitingSignIn = false
+        model.isBrowserPreviewExpanded = true
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertFalse(model.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+    }
+
+    func testCompactIdleHeightExpandsForRunningAndAwaitingSignIn() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        // Idle: 58pt
+        XCTAssertEqual(controller.currentAgentPopupHeight, 58)
+
+        // Running without browser preview yet: standard expanded height
+        model.agentRunner.isRunning = true
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupExpandedHeight)
+
+        // Running with Virtual Computer viewer active: expanded mini-computer height
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+        defer { MorphSandboxBrowser.shared.setVirtualComputerVisible(false) }
+        XCTAssertTrue(model.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+
+        // Paused awaiting sign-in (even if viewer is hidden): stays at expanded mini-computer height
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        model.agentRunner.isRunning = false
+        model.agentRunner.isAwaitingSignIn = true
+        XCTAssertTrue(model.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+
+        // Back to idle: 58pt
+        model.agentRunner.isAwaitingSignIn = false
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 58)
+    }
 }
