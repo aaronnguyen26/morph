@@ -116,7 +116,7 @@ public struct OllamaBackend: LocalModelBackend {
         model: String,
         messages: [OllamaChatMessage],
         tools: [OllamaTool]?,
-        think: Bool?
+        think: Bool? = false
     ) async throws -> OllamaChatResponse {
         try await client.chat(model: model, messages: messages, tools: tools, think: think)
     }
@@ -397,7 +397,7 @@ public struct MuseBackend: LocalModelBackend {
         model: String,
         messages: [OllamaChatMessage],
         tools: [OllamaTool]?,
-        think: Bool?
+        think: Bool? = false
     ) async throws -> OllamaChatResponse {
         var resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         if resolvedModel.isEmpty {
@@ -424,7 +424,8 @@ public struct MuseBackend: LocalModelBackend {
                 model: resolvedModel,
                 messages: messages,
                 tools: tools,
-                stream: useStreaming
+                stream: useStreaming,
+                think: think ?? false
             )
         )
 
@@ -505,7 +506,8 @@ public struct MuseBackend: LocalModelBackend {
         messages: [OllamaChatMessage],
         tools: [OllamaTool]?,
         stream: Bool = false,
-        maxTokens: Int = defaultMaxTokens
+        maxTokens: Int = defaultMaxTokens,
+        think: Bool = false
     ) -> [String: Any] {
         var systemParts: [String] = []
         var anthropicMessages: [[String: Any]] = []
@@ -601,6 +603,11 @@ public struct MuseBackend: LocalModelBackend {
             "max_tokens": maxTokens,
             "messages": anthropicMessages
         ]
+        if think {
+            body["output_config"] = ["effort": "low"]
+        } else {
+            body["thinking"] = ["type": "disabled"]
+        }
         if stream {
             body["stream"] = true
         }

@@ -573,10 +573,10 @@ public final class AgentRunner: ObservableObject {
             : scopedTools
         let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
         let basePrompt = Self.systemPrompt(allowUserDesktop: allowUserDesktop)
-        let systemContent = memoryContext.map { "\(basePrompt)\n\n\($0)" } ?? basePrompt
+        let initialUserContent = memoryContext.map { "[Context from memory]\n\($0)\n\nUser request: \(goal)" } ?? goal
         var messages: [OllamaChatMessage] = [
-            OllamaChatMessage(role: "system", content: systemContent),
-            OllamaChatMessage(role: "user", content: goal)
+            OllamaChatMessage(role: "system", content: basePrompt),
+            OllamaChatMessage(role: "user", content: initialUserContent)
         ]
 
         var stepCounter = 0
@@ -945,20 +945,47 @@ public final class AgentRunner: ObservableObject {
                             succeeded: true
                         )
                         verificationRemindersInjected = 0
-                        if let idx = receiptIndex {
+                        if target == .virtualBrowser,
+                           ["noca_click", "noca_type", "noca_scroll", "noca_key"].contains(toolName),
+                           let obsID = NOCAEvidenceLedger.extractObservationID(from: result.output) {
+                            evidenceLedger.recordObservation(
+                                toolName: toolName,
+                                target: target,
+                                observationID: obsID,
+                                summary: result.output,
+                                succeeded: true
+                            )
+                            if let idx = receiptIndex {
+                                steps[idx].verified = true
+                            }
+                            if isRoot {
+                                for mutIdx in unverifiedMutationIndices {
+                                    steps[mutIdx].verified = true
+                                }
+                                unverifiedMutationIndices.removeAll()
+                            }
+                        } else if let idx = receiptIndex {
                             unverifiedMutationIndices.append(idx)
                         }
                     } else if (toolName == "noca_open" || toolName == "browser_open"),
-                              !evidenceLedger.hasPendingUnverifiedMutation,
-                              NOCAEvidenceLedger.extractObservationID(from: result.output) != nil {
+                              (!evidenceLedger.hasPendingUnverifiedMutation || toolName == "noca_open"),
+                              let obsID = NOCAEvidenceLedger.extractObservationID(from: result.output) {
                         evidenceLedger.recordObservation(
                             toolName: toolName,
                             target: .virtualBrowser,
+                            observationID: obsID,
                             summary: result.output,
                             succeeded: true
                         )
+                        verificationRemindersInjected = 0
                         if let idx = receiptIndex {
                             steps[idx].verified = true
+                        }
+                        if isRoot {
+                            for mutIdx in unverifiedMutationIndices {
+                                steps[mutIdx].verified = true
+                            }
+                            unverifiedMutationIndices.removeAll()
                         }
                     }
                 }
@@ -1543,7 +1570,7 @@ public final class AgentRunner: ObservableObject {
 
             Rules:
             1. Route Host Mac requests (launching apps like Polar, local files/shell, real screen inspection, host UI) directly to Host Mac tools. Route web browsing, research, and isolated tasks to the Virtual Computer.
-            2. Plan multi-step web tasks step-by-step. Use the `[observation_id: obs-N]` and snippet returned by `noca_click`/`noca_type`/`noca_scroll`/`noca_key`; call `noca_observe` when you need fresh indexed elements.
+            2. Plan multi-step web tasks step-by-step. `noca_open`, `noca_click`, `noca_type`, `noca_scroll`, and `noca_key` already return `[observation_id: obs-N]` and compact `[idx]` elements, so do NOT call `noca_observe` redundantly unless you need more elements or a screenshot.
             3. Scroll (`noca_scroll`) when controls are offscreen, retry with ARIA label/CSS/visible text on selector miss, type directly into `contenteditable` editors via `noca_type`, and use `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout matters.
             4. Sign-in walls (`NEEDS_SIGN_IN`) pause automatically for the user to sign in inside Morph's Virtual Computer and resume autonomously once authenticated.
             5. After any mutating action, verify once with a read-only check before concluding. Never invent output; cite only observed tool results and keep your final answer terse.
@@ -1576,7 +1603,7 @@ public final class AgentRunner: ObservableObject {
 
         Rules:
         1. Plan multi-step tasks on modern SPAs (Gmail, Wikipedia, search engines, forms, React/contenteditable apps) step-by-step.
-        2. Observe (`noca_observe`) before clicking or typing by `[idx]`, pass `observation_id` when available, and reuse the `[observation_id: obs-N]` and visible snippet returned by `noca_click`/`noca_type`/`noca_scroll`/`noca_key` instead of redundant observes.
+        2. `noca_open`, `noca_click`, `noca_type`, `noca_scroll`, and `noca_key` already return `[observation_id: obs-N]` and compact `[idx]` elements—do NOT call `noca_observe` redundantly unless you need more elements or a screenshot. Pass `observation_id` when available.
         3. When controls are offscreen, check scroll metrics and call `noca_scroll`. On selector miss, retry with ARIA label, CSS selector, or visible text—never repeat identical calls.
         4. Type directly into `contenteditable` editors (e.g. email compose bodies) via `noca_type`, and call `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout or icon disambiguation matters.
         5. After any mutating action, verify once with a read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding.

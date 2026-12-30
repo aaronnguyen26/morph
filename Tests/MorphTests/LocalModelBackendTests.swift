@@ -357,6 +357,29 @@ final class LocalModelBackendTests: XCTestCase {
         XCTAssertEqual(resultBlocks?.first?["content"] as? String, "clicked")
         let tools = request["tools"] as? [[String: Any]]
         XCTAssertEqual(tools?.first?["name"] as? String, "mouse_click")
+        let thinking = request["thinking"] as? [String: Any]
+        XCTAssertEqual(thinking?["type"] as? String, "disabled")
+        XCTAssertNil(request["output_config"])
+    }
+
+    func testBuildRequestSetsThinkingDisabledByDefaultAndLowEffortWhenThinkIsTrue() {
+        let disabledRequest = MuseBackend.buildRequest(
+            model: "local-model",
+            messages: [OllamaChatMessage(role: "user", content: "Hi")],
+            tools: nil,
+            think: false
+        )
+        XCTAssertEqual((disabledRequest["thinking"] as? [String: Any])?["type"] as? String, "disabled")
+        XCTAssertNil(disabledRequest["output_config"])
+
+        let lowEffortRequest = MuseBackend.buildRequest(
+            model: "local-model",
+            messages: [OllamaChatMessage(role: "user", content: "Plan this")],
+            tools: nil,
+            think: true
+        )
+        XCTAssertEqual((lowEffortRequest["output_config"] as? [String: Any])?["effort"] as? String, "low")
+        XCTAssertNil(lowEffortRequest["thinking"])
     }
 
     func testBuildRequestMergesConsecutiveToolResultsAndGeneratesStableSequentialIDs() {

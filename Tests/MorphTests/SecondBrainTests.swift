@@ -292,13 +292,18 @@ final class SecondBrainTests: XCTestCase {
         )
 
         let capturedSystemPrompt = StringBox()
+        let capturedUserPrompt = StringBox()
         let queue = MockTransportQueue(handlers: [
             { request in
                 let bodyData = request.httpBody ?? Data()
                 if let json = try JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
-                   let messages = json["messages"] as? [[String: Any]],
-                   let firstSystem = messages.first(where: { ($0["role"] as? String) == "system" }) {
-                    capturedSystemPrompt.value = firstSystem["content"] as? String
+                   let messages = json["messages"] as? [[String: Any]] {
+                    if let firstSystem = messages.first(where: { ($0["role"] as? String) == "system" }) {
+                        capturedSystemPrompt.value = firstSystem["content"] as? String
+                    }
+                    if let firstUser = messages.first(where: { ($0["role"] as? String) == "user" }) {
+                        capturedUserPrompt.value = firstUser["content"] as? String
+                    }
                 }
                 let data = try Self.chatResponseData(
                     content: "",
@@ -335,8 +340,10 @@ final class SecondBrainTests: XCTestCase {
 
         XCTAssertNil(runner.errorMessage)
         XCTAssertEqual(runner.finalAnswer, "Saved the swift testing note to Second Brain.")
-        XCTAssertTrue(capturedSystemPrompt.value?.contains("Relevant Second Brain Memories") == true)
-        XCTAssertTrue(capturedSystemPrompt.value?.contains("Always run swift test with -j 1") == true)
+        XCTAssertFalse(capturedSystemPrompt.value?.contains("Relevant Second Brain Memories") == true)
+        XCTAssertTrue(capturedUserPrompt.value?.contains("[Context from memory]") == true)
+        XCTAssertTrue(capturedUserPrompt.value?.contains("Relevant Second Brain Memories") == true)
+        XCTAssertTrue(capturedUserPrompt.value?.contains("Always run swift test with -j 1") == true)
 
         // Both the tool-saved project_note and the automatic episodic task outcome should be persisted.
         let projectNotes = store.listMemories(kind: .projectNote)

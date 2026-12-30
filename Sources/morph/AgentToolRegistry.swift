@@ -138,11 +138,11 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "run_shell",
-            description: "Run a zsh command locally via /bin/zsh -lc and return exit code, stdout, and stderr.",
+            description: "Run a local zsh command and return exit code, stdout, and stderr.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "command": .object(["type": .string("string"), "description": .string("Shell command to execute.")]),
+                    "command": .object(["type": .string("string"), "description": .string("Shell command.")]),
                     "timeout": .object(["type": .string("number"), "description": .string("Timeout in seconds (default: 15).")])
                 ]),
                 "required": .array([.string("command")])
@@ -170,7 +170,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "get_screen_context",
-            description: "Get the frontmost application name/bundle ID, main screen bounds, mouse coordinates, and Accessibility & Screen Recording trust status.",
+            description: "Get frontmost app, screen bounds, mouse position, and Accessibility/Screen Recording status.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -227,13 +227,13 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "read_screen_vision",
-            description: "Capture a silent screenshot via ScreenCaptureKit and return visible windows, compact screen metadata, and on-device Vision OCR text in <1 second by default (no VLM stall). Only set include_vision=true (or mode='vision') when you specifically need visual description of non-text content such as photos, icons, or layout.",
+            description: "Capture silent screenshot and return windows + OCR text (<1s). Set include_vision=true only when visual description beyond OCR is needed.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "question": .object(["type": .string("string"), "description": .string("Optional question or focus for what to read/describe on screen (used when include_vision is true).")]),
-                    "include_vision": .object(["type": .string("boolean"), "description": .string("Optional. Default false (sub-second windows + OCR). Set true only when visual/image understanding beyond OCR is needed (15s timeout cap).")]),
-                    "mode": .object(["type": .string("string"), "description": .string("Optional mode: 'fast' (default, <1s windows + OCR) or 'vision' (adds 768px VLM summary with 15s cap).")])
+                    "question": .object(["type": .string("string"), "description": .string("Optional focus question when include_vision=true.")]),
+                    "include_vision": .object(["type": .string("boolean"), "description": .string("Default false (fast OCR). Set true for VLM visual analysis.")]),
+                    "mode": .object(["type": .string("string"), "description": .string("'fast' (default) or 'vision'.")])
                 ]),
                 "required": .array([])
             ])
@@ -337,101 +337,101 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "brain_remember",
-            description: "Save a persistent fact, user preference, project note, or insight into Morph's local Second Brain (~/.morph/brain/) so it is remembered across future tasks.",
+            description: "Save a persistent fact, preference, or project note to Second Brain (~/.morph/brain/).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "topic": .object(["type": .string("string"), "description": .string("Short key or topic name (e.g. 'preferred_editor', 'repo_path').")]),
-                    "content": .object(["type": .string("string"), "description": .string("The fact, preference, or project note to remember.")]),
+                    "topic": .object(["type": .string("string"), "description": .string("Short topic key.")]),
+                    "content": .object(["type": .string("string"), "description": .string("Content to remember.")]),
                     "tags": .object([
                         "type": .string("array"),
                         "items": .object(["type": .string("string")]),
-                        "description": .string("Optional tags for categorization and search.")
+                        "description": .string("Optional tags.")
                     ]),
                     "kind": .object([
                         "type": .string("string"),
                         "enum": .array([.string("fact"), .string("preference"), .string("project_note")]),
-                        "description": .string("Category of memory (default: fact).")
+                        "description": .string("Memory kind (default: fact).")
                     ]),
-                    "source": .object(["type": .string("string"), "description": .string("Optional origin/source of the memory (default: agent).")])
+                    "source": .object(["type": .string("string"), "description": .string("Optional source (default: agent).")])
                 ]),
                 "required": .array([.string("topic"), .string("content")])
             ])
         ),
         ToolSpec(
             name: "brain_recall",
-            description: "Search Morph's persistent Second Brain for relevant facts, preferences, project notes, and past task outcomes.",
+            description: "Search Second Brain for facts, preferences, project notes, and past outcomes.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "query": .object(["type": .string("string"), "description": .string("Keywords, topic, or tag to search for.")]),
-                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of memories to return (default: 5).")])
+                    "query": .object(["type": .string("string"), "description": .string("Search query.")]),
+                    "limit": .object(["type": .string("integer"), "description": .string("Max results (default: 5).")])
                 ]),
                 "required": .array([.string("query")])
             ])
         ),
         ToolSpec(
             name: "brain_list",
-            description: "List recent memories stored in Morph's persistent Second Brain, optionally filtered by kind.",
+            description: "List recent Second Brain memories, optionally filtered by kind.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "kind": .object([
                         "type": .string("string"),
                         "enum": .array([.string("fact"), .string("preference"), .string("project_note"), .string("episodic")]),
-                        "description": .string("Optional memory kind filter.")
+                        "description": .string("Optional kind filter.")
                     ]),
-                    "limit": .object(["type": .string("integer"), "description": .string("Maximum number of memories to list (default: 20).")])
+                    "limit": .object(["type": .string("integer"), "description": .string("Max results (default: 20).")])
                 ]),
                 "required": .array([])
             ])
         ),
         ToolSpec(
             name: "brain_forget",
-            description: "Delete a specific memory from Morph's Second Brain by its UUID.",
+            description: "Delete a Second Brain memory by UUID.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "id": .object(["type": .string("string"), "description": .string("UUID of the memory to delete (from brain_recall or brain_list).")])
+                    "id": .object(["type": .string("string"), "description": .string("Memory UUID.")])
                 ]),
                 "required": .array([.string("id")])
             ])
         ),
         ToolSpec(
             name: "delegate_subtask",
-            description: "Delegate an independent multi-step subtask to a fresh isolated sub-agent and return its concise verified summary.",
+            description: "Delegate an independent subtask to an isolated sub-agent and return its verified summary.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "goal": .object(["type": .string("string"), "description": .string("Self-contained goal for the sub-agent to execute and verify.")])
+                    "goal": .object(["type": .string("string"), "description": .string("Self-contained sub-agent goal.")])
                 ]),
                 "required": .array([.string("goal")])
             ])
         ),
         ToolSpec(
             name: "noca_open",
-            description: "Open a URL inside Morph's isolated Virtual Computer browser and return [observation_id: obs-N], page title, final URL, and visible text.",
+            description: "Open a URL in Morph's Virtual Computer browser and return [observation_id: obs-N], title, URL, text, and [idx] elements.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "url": .object(["type": .string("string"), "description": .string("The URL to open in Morph's Virtual Computer browser.")])
+                    "url": .object(["type": .string("string"), "description": .string("URL to open.")])
                 ]),
                 "required": .array([.string("url")])
             ])
         ),
         ToolSpec(
             name: "noca_observe",
-            description: "NOCA grounding step: observe the current UI (Virtual Computer browser by default, or the user's desktop with target=\"desktop\") and return [observation_id: obs-N], scroll metrics, elements, selectors, or coordinates to ground the next action. Set include_screenshot=true to also attach a vision screenshot.",
+            description: "Observe the Virtual Computer browser (or target=\"desktop\") and return [observation_id: obs-N], scroll metrics, elements, and selectors.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "target": .object([
                         "type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]),
-                        "description": .string("Where to observe (default: virtual_browser).")
+                        "description": .string("Target (default: virtual_browser).")
                     ]),
                     "include_screenshot": .object([
                         "type": .string("boolean"),
-                        "description": .string("Optional. Set true to attach a downscaled vision screenshot of the Virtual Computer browser (default: false).")
+                        "description": .string("Attach a vision screenshot (default: false).")
                     ])
                 ]),
                 "required": .array([])
@@ -439,62 +439,62 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_click",
-            description: "NOCA grounded click. Virtual browser: pass \"selector\" (CSS selector, [idx], or visible text) and optional \"observation_id\". Desktop: pass \"x\" and \"y\" coordinates from a prior noca_observe (requires user-desktop approval).",
+            description: "Click an element (Virtual browser: \"selector\" [idx]/CSS/text + optional \"observation_id\"; Desktop: \"x\",\"y\"). Returns updated [observation_id].",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to click (default: virtual_browser).")]),
-                    "selector": .object(["type": .string("string"), "description": .string("Virtual browser: CSS selector, [idx], or visible text.")]),
-                    "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1) from the latest noca_observe or noca_open.")]),
-                    "x": .object(["type": .string("number"), "description": .string("Desktop only: X coordinate.")]),
-                    "y": .object(["type": .string("number"), "description": .string("Desktop only: Y coordinate.")])
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Target (default: virtual_browser).")]),
+                    "selector": .object(["type": .string("string"), "description": .string("CSS selector, [idx], or visible text.")]),
+                    "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1).")]),
+                    "x": .object(["type": .string("number"), "description": .string("Desktop X coordinate.")]),
+                    "y": .object(["type": .string("number"), "description": .string("Desktop Y coordinate.")])
                 ]),
                 "required": .array([])
             ])
         ),
         ToolSpec(
             name: "noca_type",
-            description: "NOCA grounded typing. Virtual browser: pass \"selector\", \"text\", optional \"submit\", and optional \"observation_id\". Desktop: pass \"text\" (requires user-desktop approval).",
+            description: "Type text (Virtual browser: \"selector\", \"text\", optional \"submit\"/\"observation_id\"; Desktop: \"text\"). Returns updated [observation_id].",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to type (default: virtual_browser).")]),
-                    "selector": .object(["type": .string("string"), "description": .string("Virtual browser: CSS selector, [idx], placeholder, or label.")]),
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Target (default: virtual_browser).")]),
+                    "selector": .object(["type": .string("string"), "description": .string("CSS selector, [idx], placeholder, or label.")]),
                     "text": .object(["type": .string("string"), "description": .string("Text to type.")]),
-                    "submit": .object(["type": .string("boolean"), "description": .string("Whether to submit/press Enter after typing (default: false).")]),
-                    "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1) from the latest noca_observe or noca_open.")])
+                    "submit": .object(["type": .string("boolean"), "description": .string("Press Enter after typing (default: false).")]),
+                    "observation_id": .object(["type": .string("string"), "description": .string("Optional observation ID (e.g. obs-1).")])
                 ]),
                 "required": .array([.string("text")])
             ])
         ),
         ToolSpec(
             name: "noca_key",
-            description: "NOCA grounded key press. Virtual browser: send key into the isolated browser. Desktop: send key into the focused app (requires user-desktop approval).",
+            description: "Send a key press (Virtual browser or focused Desktop app). Returns updated [observation_id].",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to send the key (default: virtual_browser).")]),
-                    "key": .object(["type": .string("string"), "description": .string("Key name, e.g. Enter, Tab, Escape, ArrowDown.")])
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Target (default: virtual_browser).")]),
+                    "key": .object(["type": .string("string"), "description": .string("Key name (e.g. Enter, Tab, Escape, Cmd+Enter).")])
                 ]),
                 "required": .array([.string("key")])
             ])
         ),
         ToolSpec(
             name: "noca_scroll",
-            description: "NOCA grounded scroll by pixel deltas in the Virtual Computer browser (positive delta_y scrolls down, negative scrolls up).",
+            description: "Scroll Virtual Computer browser by pixel deltas (positive delta_y scrolls down). Returns updated [observation_id].",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Where to scroll (default: virtual_browser).")]),
-                    "delta_x": .object(["type": .string("integer"), "description": .string("Optional horizontal scroll delta in pixels.")]),
-                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical scroll delta in pixels.")])
+                    "target": .object(["type": .string("string"), "enum": .array([.string("virtual_browser"), .string("desktop")]), "description": .string("Target (default: virtual_browser).")]),
+                    "delta_x": .object(["type": .string("integer"), "description": .string("Horizontal delta in pixels.")]),
+                    "delta_y": .object(["type": .string("integer"), "description": .string("Vertical delta in pixels.")])
                 ]),
                 "required": .array([.string("delta_y")])
             ])
         ),
         ToolSpec(
             name: "noca_back",
-            description: "Navigate back to the previous page in Morph's Virtual Computer browser history.",
+            description: "Go back in Virtual Computer browser history.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -503,7 +503,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_forward",
-            description: "Navigate forward in Morph's Virtual Computer browser history.",
+            description: "Go forward in Virtual Computer browser history.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -512,75 +512,75 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_wait",
-            description: "NOCA wait for dynamic content to settle in the Virtual Computer (milliseconds, clamped to 0–30000).",
+            description: "Wait for dynamic content in Virtual Computer (0–30000 ms).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "milliseconds": .object(["type": .string("integer"), "description": .string("Duration to wait in milliseconds (default: 500).")])
+                    "milliseconds": .object(["type": .string("integer"), "description": .string("Wait ms (default: 500).")])
                 ]),
                 "required": .array([])
             ])
         ),
         ToolSpec(
             name: "noca_snapshot",
-            description: "Capture an offscreen PNG snapshot of Morph's Virtual Computer browser without touching the user's screen.",
+            description: "Capture offscreen PNG snapshot of Virtual Computer browser.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "path": .object(["type": .string("string"), "description": .string("Optional jailed output path inside ~/.morph/node (defaults to ~/.morph/node/browser_snapshot.png).")])
+                    "path": .object(["type": .string("string"), "description": .string("Optional path inside ~/.morph/node.")])
                 ]),
                 "required": .array([])
             ])
         ),
         ToolSpec(
             name: "noca_terminal",
-            description: "Run a shell command inside Morph's isolated Virtual Computer workspace (~/.morph/node/workspace) with sanitized environment and host-GUI escape protection.",
+            description: "Run a shell command in Virtual Computer workspace (~/.morph/node/workspace).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "command": .object(["type": .string("string"), "description": .string("Shell command to execute inside ~/.morph/node/workspace.")]),
-                    "timeout": .object(["type": .string("integer"), "description": .string("Optional timeout in seconds (default: 30, max: 60).")])
+                    "command": .object(["type": .string("string"), "description": .string("Shell command.")]),
+                    "timeout": .object(["type": .string("integer"), "description": .string("Timeout seconds (default: 30, max: 60).")])
                 ]),
                 "required": .array([.string("command")])
             ])
         ),
         ToolSpec(
             name: "noca_file_read",
-            description: "Read a text file inside Morph's jailed Virtual Computer directory (~/.morph/node/).",
+            description: "Read a text file in ~/.morph/node/.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "path": .object(["type": .string("string"), "description": .string("Relative or jailed file path inside ~/.morph/node/.")])
+                    "path": .object(["type": .string("string"), "description": .string("File path in ~/.morph/node/.")])
                 ]),
                 "required": .array([.string("path")])
             ])
         ),
         ToolSpec(
             name: "noca_file_write",
-            description: "Write UTF-8 text content to a file inside Morph's jailed Virtual Computer directory (~/.morph/node/).",
+            description: "Write UTF-8 text to a file in ~/.morph/node/.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "path": .object(["type": .string("string"), "description": .string("Relative or jailed file path inside ~/.morph/node/.")]),
-                    "content": .object(["type": .string("string"), "description": .string("UTF-8 content to write to the file.")])
+                    "path": .object(["type": .string("string"), "description": .string("File path in ~/.morph/node/.")]),
+                    "content": .object(["type": .string("string"), "description": .string("UTF-8 content.")])
                 ]),
                 "required": .array([.string("path"), .string("content")])
             ])
         ),
         ToolSpec(
             name: "noca_file_list",
-            description: "List files and directories inside Morph's jailed Virtual Computer directory (~/.morph/node/).",
+            description: "List files in ~/.morph/node/.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "path": .object(["type": .string("string"), "description": .string("Optional relative or jailed directory path inside ~/.morph/node/ (defaults to workspace root).")])
+                    "path": .object(["type": .string("string"), "description": .string("Optional directory in ~/.morph/node/.")])
                 ]),
                 "required": .array([])
             ])
         ),
         ToolSpec(
             name: "noca_clipboard_read",
-            description: "Read the plain-text contents of Morph's isolated Virtual Computer clipboard (~/.morph/node/clipboard.txt). Never accesses the host macOS clipboard.",
+            description: "Read Virtual Computer clipboard (~/.morph/node/clipboard.txt).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([:]),
@@ -589,11 +589,11 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "noca_clipboard_write",
-            description: "Write plain text to Morph's isolated Virtual Computer clipboard (~/.morph/node/clipboard.txt). Never modifies the host macOS clipboard.",
+            description: "Write text to Virtual Computer clipboard (~/.morph/node/clipboard.txt).",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
-                    "text": .object(["type": .string("string"), "description": .string("Text to store in Morph's Virtual Computer clipboard.")])
+                    "text": .object(["type": .string("string"), "description": .string("Clipboard text.")])
                 ]),
                 "required": .array([.string("text")])
             ])

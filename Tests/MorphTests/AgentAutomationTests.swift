@@ -2259,6 +2259,86 @@ final class AgentAutomationTests: XCTestCase {
         XCTAssertFalse(runner.isAwaitingSignIn)
         XCTAssertFalse(runner.isRunning)
     }
+
+    func testAgentRunnerKeepsSystemPromptStaticAndPrependsMemoryToUserMessage() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-kv-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SecondBrainStore(directoryURL: tempDir)
+        store.remember(
+            topic: "deploy_branch",
+            content: "Always deploy from main branch.",
+            tags: ["deploy", "git"],
+            kind: .preference
+        )
+
+        let capturedSystem = LockedBox<String?>(nil)
+        let capturedUser = LockedBox<String?>(nil)
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                if let body = request.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+                    capturedSystem.withLock { $0 = json["system"] as? String }
+                    if let msgs = json["messages"] as? [[String: Any]],
+                       let firstUser = msgs.first(where: { ($0["role"] as? String) == "user" }) {
+                        capturedUser.withLock { $0 = firstUser["content"] as? String }
+                    }
+                }
+                let reply = #"{"id":"m1","model":"muse-local","content":[{"type":"text","text":"Use main."}],"stop_reason":"end_turn"}"#
+                return (Data(reply.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let runner = AgentRunner(brainStore: store, backend: backend)
+        runner.selectedModel = "muse-local"
+        await runner.submit(goal: "Which deploy branch should I use?").value
+
+        XCTAssertEqual(capturedSystem.value, AgentRunner.systemPrompt(allowUserDesktop: false))
+        XCTAssertTrue(capturedUser.value?.hasPrefix("[Context from memory]\n") == true)
+        XCTAssertTrue(capturedUser.value?.contains("Always deploy from main branch.") == true)
+        XCTAssertTrue(capturedUser.value?.contains("\n\nUser request: Which deploy branch should I use?") == true)
+    }
+
+    func testAgentRunnerCreditsPostMutationObservationIDWithoutExtraObserveTurn() async {
+        let turnCount = LockedBox(0)
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                let turn = turnCount.withLock { value -> Int in
+                    value += 1
+                    return value
+                }
+                let reply: String
+                if turn == 1 {
+                    reply = #"{"id":"m1","model":"muse-local","content":[{"type":"tool_use","id":"tu1","name":"noca_click","input":{"selector":"[0]"}}],"stop_reason":"tool_use"}"#
+                } else {
+                    reply = #"{"id":"m2","model":"muse-local","content":[{"type":"text","text":"Clicked Submit and saw confirmation."}],"stop_reason":"end_turn"}"#
+                }
+                return (Data(reply.utf8), Self.okHTTPResponse(url: request.url!))
+            }
+        )
+
+        let runner = AgentRunner(
+            toolExecutor: { _, _ in
+                AgentToolResult(
+                    success: true,
+                    output: "[observation_id: obs-2]\nClicked [0]\nURL: https://example.com/done\nElements:\n[1] text \"Confirmed\""
+                )
+            },
+            backend: backend
+        )
+        runner.selectedModel = "muse-local"
+        await runner.submit(goal: "Click Submit").value
+
+        XCTAssertEqual(turnCount.value, 2, "Should not force an extra noca_observe verification turn when noca_click already returned [observation_id: obs-2]")
+        XCTAssertEqual(runner.finalAnswer, "Clicked Submit and saw confirmation.")
+        XCTAssertEqual(runner.steps.count, 1)
+        XCTAssertTrue(runner.steps[0].verified)
+    }
 }
 
 private final class LockedBox<Value>: @unchecked Sendable {
