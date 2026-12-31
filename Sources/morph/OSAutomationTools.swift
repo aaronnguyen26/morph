@@ -998,7 +998,8 @@ public enum OSAutomationTools {
     public static func runShell(
         _ command: String,
         timeout: TimeInterval = 15,
-        allowUserDesktop: Bool = false
+        allowUserDesktop: Bool = false,
+        nodeHome: URL? = nil
     ) -> AgentToolResult {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1015,7 +1016,7 @@ public enum OSAutomationTools {
             }
         }
 
-        let nodePaths = MorphMiniComputer.provisionNode()
+        let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
         proc.arguments = allowUserDesktop ? ["-lc", command] : ["-c", command]
@@ -2589,5 +2590,310 @@ public enum OSAutomationTools {
             return nil
         }
         return CGPoint(x: point.x + size.width / 2.0, y: point.y + size.height / 2.0)
+    }
+
+    // MARK: - Extended Virtual Computer Tools (NOCA)
+
+    public static func nocaFileEdit(
+        path: String,
+        target: String,
+        replacement: String,
+        nodeHome: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> AgentToolResult {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            return AgentToolResult(success: false, output: MorphVirtualComputerError.emptyPath.localizedDescription)
+        }
+        guard !target.isEmpty else {
+            return AgentToolResult(success: false, output: "Target text for noca_file_edit cannot be empty.")
+        }
+        do {
+            let resolved = try MorphVirtualComputer.resolvePath(trimmedPath, nodeHome: nodeHome, fileManager: fileManager)
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
+                return AgentToolResult(success: false, output: "Virtual file not found: \(trimmedPath)")
+            }
+            guard !isDir.boolValue else {
+                return AgentToolResult(success: false, output: "'\(trimmedPath)' is a directory.")
+            }
+            let content = try String(contentsOf: resolved, encoding: .utf8)
+            var ranges: [Range<String.Index>] = []
+            var searchStart = content.startIndex
+            while searchStart < content.endIndex,
+                  let found = content.range(of: target, range: searchStart..<content.endIndex) {
+                ranges.append(found)
+                searchStart = found.upperBound
+            }
+            guard !ranges.isEmpty else {
+                return AgentToolResult(success: false, output: "Target text not found in \(trimmedPath).")
+            }
+            guard ranges.count == 1 else {
+                return AgentToolResult(
+                    success: false,
+                    output: "Target text matched \(ranges.count) times in \(trimmedPath); provide a more specific target."
+                )
+            }
+            var updated = content
+            updated.replaceSubrange(ranges[0], with: replacement)
+            try Data(updated.utf8).write(to: resolved, options: .atomic)
+            return AgentToolResult(
+                success: true,
+                output: "Edited \(resolved.path) (replaced \(target.count) chars with \(replacement.count) chars)."
+            )
+        } catch {
+            return AgentToolResult(success: false, output: error.localizedDescription)
+        }
+    }
+
+    public static func nocaFileSearch(
+        query: String,
+        path: String? = nil,
+        nodeHome: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> AgentToolResult {
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedQuery.isEmpty else {
+            return AgentToolResult(success: false, output: "Search query cannot be empty.")
+        }
+        let targetPath = (path?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "."
+        do {
+            let resolved = try MorphVirtualComputer.resolvePath(targetPath, nodeHome: nodeHome, fileManager: fileManager)
+            var isDir: ObjCBool = false
+            guard fileManager.fileExists(atPath: resolved.path, isDirectory: &isDir) else {
+                return AgentToolResult(success: false, output: "Virtual path not found: \(targetPath)")
+            }
+
+            let loweredQuery = trimmedQuery.lowercased()
+            var matches: [String] = []
+            let maxMatches = 50
+
+            let candidateFiles: [URL]
+            if isDir.boolValue {
+                let enumerator = fileManager.enumerator(
+                    at: resolved,
+                    includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+                    options: [.skipsHiddenFiles]
+                )
+                var collected: [URL] = []
+                while let next = enumerator?.nextObject() as? URL {
+                    let values = try? next.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                    if values?.isRegularFile == true {
+                        collected.append(next)
+                    }
+                }
+                candidateFiles = collected.sorted { $0.path < $1.path }
+            } else {
+                candidateFiles = [resolved]
+            }
+
+            let basePath = isDir.boolValue ? resolved.path : resolved.deletingLastPathComponent().path
+            for fileURL in candidateFiles {
+                guard matches.count < maxMatches else { break }
+                let relPath: String
+                if fileURL.path.hasPrefix(basePath + "/") {
+                    relPath = String(fileURL.path.dropFirst(basePath.count + 1))
+                } else {
+                    relPath = fileURL.lastPathComponent
+                }
+                if relPath.lowercased().contains(loweredQuery) {
+                    matches.append("[file] \(relPath)")
+                }
+                let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                guard size <= 512 * 1024,
+                      let data = try? Data(contentsOf: fileURL),
+                      let text = String(data: data, encoding: .utf8) else {
+                    continue
+                }
+                let lines = text.components(separatedBy: .newlines)
+                for (index, line) in lines.enumerated() {
+                    if line.lowercased().contains(loweredQuery) {
+                        let clipped = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let display = clipped.count > 140 ? String(clipped.prefix(137)) + "..." : clipped
+                        matches.append("\(relPath):\(index + 1): \(display)")
+                        if matches.count >= maxMatches { break }
+                    }
+                }
+            }
+
+            if matches.isEmpty {
+                return AgentToolResult(success: true, output: "No matches for '\(trimmedQuery)' in \(targetPath).")
+            }
+            return AgentToolResult(success: true, output: matches.joined(separator: "\n"))
+        } catch {
+            return AgentToolResult(success: false, output: error.localizedDescription)
+        }
+    }
+
+    @MainActor
+    public static func nocaBrowserExtract(
+        mode: String = "text",
+        selector: String? = nil
+    ) async -> AgentToolResult {
+        let normalizedMode = mode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let allowedModes: Set<String> = ["links", "tables", "headings", "text"]
+        let resolvedMode = allowedModes.contains(normalizedMode) ? normalizedMode : "text"
+
+        let selectorJSON: String
+        if let selector = selector?.trimmingCharacters(in: .whitespacesAndNewlines), !selector.isEmpty,
+           let encoded = try? JSONSerialization.data(withJSONObject: [selector]),
+           let str = String(data: encoded, encoding: .utf8) {
+            selectorJSON = "\(str)[0]"
+        } else {
+            selectorJSON = "null"
+        }
+
+        let script = """
+        (() => {
+            const mode = "\(resolvedMode)";
+            const sel = \(selectorJSON);
+            const root = sel ? document.querySelector(sel) : document.body;
+            if (!root) return "Selector not found: " + sel;
+            if (mode === "links") {
+                const links = Array.from(root.querySelectorAll("a[href]")).slice(0, 40).map(a => {
+                    const text = (a.innerText || a.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim().slice(0, 80);
+                    return `[${text || "link"}](${a.href})`;
+                });
+                return links.length ? links.join("\\n") : "(no links found)";
+            }
+            if (mode === "headings") {
+                const heads = Array.from(root.querySelectorAll("h1,h2,h3,h4,h5,h6")).slice(0, 40).map(h => {
+                    const level = Number(h.tagName.slice(1)) || 1;
+                    const text = (h.innerText || "").replace(/\\s+/g, " ").trim();
+                    return `${"#".repeat(level)} ${text}`;
+                }).filter(Boolean);
+                return heads.length ? heads.join("\\n") : "(no headings found)";
+            }
+            if (mode === "tables") {
+                const rows = Array.from(root.querySelectorAll("table tr")).slice(0, 30).map(tr => {
+                    const cells = Array.from(tr.querySelectorAll("th,td")).map(c => (c.innerText || "").replace(/\\s+/g, " ").trim());
+                    return "| " + cells.join(" | ") + " |";
+                });
+                return rows.length ? rows.join("\\n") : "(no tables found)";
+            }
+            const text = (root.innerText || "").replace(/\\n{3,}/g, "\\n\\n").trim();
+            return text.length > 4000 ? text.slice(0, 3980) + "\\n...[truncated]" : (text || "(empty)");
+        })();
+        """
+
+        do {
+            let value = try await MorphSandboxBrowser.shared.evaluateJS(script)
+            let output = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return AgentToolResult(success: true, output: output.isEmpty ? "(empty)" : output)
+        } catch {
+            return AgentToolResult(success: false, output: "Browser extract failed: \(error.localizedDescription)")
+        }
+    }
+
+    public static func nocaHttpFetch(
+        urlString: String,
+        maxBytes: Int = 32_768,
+        session: URLSession? = nil
+    ) async -> AgentToolResult {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return AgentToolResult(success: false, output: "Invalid URL for noca_http_fetch (only http/https supported).")
+        }
+
+        let cappedBytes = max(1024, min(maxBytes, 262_144))
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
+        request.httpMethod = "GET"
+        request.setValue("MorphVirtualComputer/1.0", forHTTPHeaderField: "User-Agent")
+        // Strip any secret-like headers if present.
+        if let headers = request.allHTTPHeaderFields {
+            for key in headers.keys where VirtualTerminalPolicy.shouldStripEnvironmentKey(key) {
+                request.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+
+        let activeSession: URLSession
+        if let session {
+            activeSession = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.timeoutIntervalForRequest = 15
+            config.timeoutIntervalForResource = 15
+            activeSession = URLSession(configuration: config)
+        }
+
+        do {
+            let (data, response) = try await activeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return AgentToolResult(success: false, output: "Non-HTTP response from \(trimmed).")
+            }
+            guard (200..<400).contains(http.statusCode) else {
+                return AgentToolResult(success: false, output: "HTTP \(http.statusCode) from \(trimmed).")
+            }
+            let slice = data.prefix(cappedBytes)
+            let body = String(decoding: slice, as: UTF8.self)
+            let suffix = data.count > cappedBytes ? "\n... [truncated at \(cappedBytes) of \(data.count) bytes]" : ""
+            return AgentToolResult(success: true, output: "HTTP \(http.statusCode) (\(url.absoluteString))\n\(body)\(suffix)")
+        } catch {
+            return AgentToolResult(success: false, output: "HTTP fetch failed: \(error.localizedDescription)")
+        }
+    }
+
+    public static func nocaScratchpad(
+        action: String,
+        key: String? = nil,
+        value: String? = nil,
+        nodeHome: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> AgentToolResult {
+        let normalizedAction = action.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        do {
+            let scratchpadURL = try MorphVirtualComputer.resolvePath(
+                ".morph_scratchpad.json",
+                nodeHome: nodeHome,
+                fileManager: fileManager
+            )
+            var store: [String: String] = [:]
+            if fileManager.fileExists(atPath: scratchpadURL.path),
+               let data = try? Data(contentsOf: scratchpadURL),
+               let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
+                store = decoded
+            }
+
+            switch normalizedAction {
+            case "write":
+                guard let k = key?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty,
+                      let v = value else {
+                    return AgentToolResult(success: false, output: "Missing required 'key' and 'value' for noca_scratchpad write.")
+                }
+                store[k] = v
+                let encoded = try JSONEncoder().encode(store)
+                try encoded.write(to: scratchpadURL, options: .atomic)
+                return AgentToolResult(success: true, output: "Saved scratchpad key '\(k)' (\(v.count) chars).")
+
+            case "read":
+                guard let k = key?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty else {
+                    return AgentToolResult(success: false, output: "Missing required 'key' for noca_scratchpad read.")
+                }
+                guard let v = store[k] else {
+                    return AgentToolResult(success: false, output: "Scratchpad key '\(k)' not found.")
+                }
+                return AgentToolResult(success: true, output: v)
+
+            case "list":
+                if store.isEmpty {
+                    return AgentToolResult(success: true, output: "(scratchpad empty)")
+                }
+                let lines = store.keys.sorted().map { k in
+                    let v = store[k] ?? ""
+                    let clipped = v.count > 120 ? String(v.prefix(117)) + "..." : v
+                    return "\(k): \(clipped)"
+                }
+                return AgentToolResult(success: true, output: lines.joined(separator: "\n"))
+
+            default:
+                return AgentToolResult(success: false, output: "Unsupported noca_scratchpad action '\(action)'. Use 'write', 'read', or 'list'.")
+            }
+        } catch {
+            return AgentToolResult(success: false, output: error.localizedDescription)
+        }
     }
 }

@@ -85,7 +85,7 @@ final class VirtualComputerTests: XCTestCase {
         let expected: Set<String> = AgentToolRegistry.nocaVirtualComputerToolNames
             .union(["brain_remember", "brain_recall", "brain_list", "brain_forget", "delegate_subtask", "run_shell", "read_screen_vision", "get_screen_context"])
 
-        XCTAssertEqual(defaultTools.count, 24)
+        XCTAssertEqual(defaultTools.count, 29)
         XCTAssertEqual(defaultNames, expected)
 
         let allToolsWithDesktop = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))
@@ -806,5 +806,34 @@ final class VirtualComputerTests: XCTestCase {
         XCTAssertTrue(scrollRes.summary.contains("[observation_id: obs-"), scrollRes.summary)
         XCTAssertTrue(scrollRes.summary.contains("[0]"), scrollRes.summary)
         XCTAssertTrue(scrollRes.summary.contains("Bottom Action"), scrollRes.summary)
+    }
+
+    func testSavedViewerFrameOverlappingSpotlightIsRepositionedWithoutOverlap() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 840)
+        let spotlight = NSRect(x: 490, y: 740, width: 460, height: 90)
+        let overlappingSaved = NSStringFromRect(NSRect(x: 180, y: 100, width: 1080, height: 700))
+
+        let resolved = MorphSandboxBrowser.resolvedInitialViewerFrame(
+            visibleFrame: visible,
+            spotlightFrame: spotlight,
+            savedFrameString: overlappingSaved,
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        XCTAssertLessThanOrEqual(resolved.maxY, spotlight.minY - 14.0)
+        XCTAssertGreaterThanOrEqual(resolved.minY, visible.minY + 16.0)
+    }
+
+    func testViewerFramePlacesAboveSpotlightWhenDraggedLow() {
+        let visible = NSRect(x: 0, y: 0, width: 1440, height: 840)
+        let lowSpotlight = NSRect(x: 490, y: 30, width: 460, height: 90)
+
+        let resolved = MorphSandboxBrowser.resolvedInitialViewerFrame(
+            visibleFrame: visible,
+            spotlightFrame: lowSpotlight,
+            savedFrameString: nil,
+            screenFrame: NSRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        XCTAssertGreaterThanOrEqual(resolved.minY, lowSpotlight.maxY + 14.0)
+        XCTAssertLessThanOrEqual(resolved.maxY, visible.maxY - 16.0)
     }
 }

@@ -48,6 +48,22 @@ public struct AgentStepReceipt: Identifiable, Sendable, Equatable {
     }
 }
 
+public struct AgentPlanStep: Identifiable, Sendable, Equatable {
+    public let id: UUID
+    public let title: String
+    public var status: AgentStepStatus
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        status: AgentStepStatus = .running
+    ) {
+        self.id = id
+        self.title = title
+        self.status = status
+    }
+}
+
 public struct AgentApprovalRequest: Identifiable, Sendable, Equatable {
     public let id: UUID
     public let toolName: String
@@ -124,8 +140,71 @@ public final class AgentRunner: ObservableObject {
     public static let maxDelegationDepth = 2
     public static let identicalCallNudgeThreshold = 2
     public static let identicalCallStopThreshold = 3
+    public static let failureRecoveryNudgeThreshold = 2
+    public static let maxConsecutiveFailures = 4
     private static let maxToolOutputChars = 4000
     public static let maxConversationMessages = 28
+
+    private static let updatePlanTool = OllamaTool(
+        type: "function",
+        function: OllamaToolFunction(
+            name: "update_plan",
+            description: "Publish or update a concise step-by-step plan and active step index (0-based) for multi-step tasks.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "steps": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("Ordered list of short step titles.")
+                    ]),
+                    "activeIndex": .object([
+                        "type": .string("integer"),
+                        "description": .string("0-based index of the currently active step.")
+                    ])
+                ]),
+                "required": .array([.string("steps"), .string("activeIndex")])
+            ])
+        )
+    )
+    public static let dispatchSubtasksTool = OllamaTool(
+        type: "function",
+        function: OllamaToolFunction(
+            name: "dispatch_subtasks",
+            description: "Execute 2 or more subtasks in parallel dependency waves with isolated Virtual Computer workspaces, memory-budgeted concurrency, and per-task failure handling.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "subtasks": .object([
+                        "type": .string("array"),
+                        "description": .string("List of subtasks (2-5+) forming a dependency DAG."),
+                        "items": .object([
+                            "type": .string("object"),
+                            "properties": .object([
+                                "id": .object(["type": .string("string"), "description": .string("Unique subtask identifier (e.g. 'research', 'draft').")]),
+                                "role": .object(["type": .string("string"), "description": .string("Short worker role label.")]),
+                                "goal": .object(["type": .string("string"), "description": .string("Concrete goal for this worker.")]),
+                                "depends_on": .object([
+                                    "type": .string("array"),
+                                    "items": .object(["type": .string("string")]),
+                                    "description": .string("Optional IDs of subtasks that must finish first.")
+                                ]),
+                                "on_failure": .object([
+                                    "type": .string("string"),
+                                    "enum": .array([.string("retry"), .string("fallback"), .string("skip"), .string("abort")]),
+                                    "description": .string("Failure policy (default: retry).")
+                                ]),
+                                "max_retries": .object(["type": .string("integer"), "description": .string("Max retry attempts when on_failure is retry (0-3, default: 1).")]),
+                                "fallback_goal": .object(["type": .string("string"), "description": .string("Optional fallback goal when on_failure is fallback.")])
+                            ]),
+                            "required": .array([.string("goal")])
+                        ])
+                    ])
+                ]),
+                "required": .array([.string("subtasks")])
+            ])
+        )
+    )
     private static let maxVerificationReminders = 2
     private static let verificationReminderPrompt = "Verify the effect of your last action with one read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding."
 
@@ -152,10 +231,42 @@ public final class AgentRunner: ObservableObject {
     @Published public var isOllamaReachable: Bool = false
     @Published public var isRunning: Bool = false
     @Published public var isAwaitingSignIn: Bool = false
+    @Published public private(set) var runStartedAt: Date?
+    @Published public private(set) var currentPhaseLabel: String = ""
+    @Published public private(set) var lastDurationSeconds: TimeInterval?
     @Published public var steps: [AgentStepReceipt] = []
+    @Published public private(set) var planSteps: [AgentPlanStep] = []
+    @Published public private(set) var activeWorkers: [SubAgentProgress] = []
     @Published public var pendingApproval: AgentApprovalRequest?
     @Published public var finalAnswer: String?
     @Published public var errorMessage: String?
+
+    public var formattedElapsedTime: String {
+        let elapsed: TimeInterval
+        if isRunning, let runStartedAt {
+            elapsed = max(0, Date().timeIntervalSince(runStartedAt))
+        } else if let lastDurationSeconds {
+            elapsed = max(0, lastDurationSeconds)
+        } else {
+            elapsed = 0
+        }
+        return Self.formatDuration(elapsed)
+    }
+
+    public static func formatDuration(_ seconds: TimeInterval) -> String {
+        let totalSeconds = max(0, Int(seconds.rounded(.down)))
+        if totalSeconds < 60 {
+            return "\(totalSeconds)s"
+        }
+        let minutes = totalSeconds / 60
+        let remainingSeconds = totalSeconds % 60
+        if minutes < 60 {
+            return "\(minutes)m \(remainingSeconds)s"
+        }
+        let hours = minutes / 60
+        let remainingMinutes = minutes % 60
+        return "\(hours)h \(remainingMinutes)m"
+    }
 
     /// Count of GUI interaction yield attempts during the current/last run (for isolation verification).
     public private(set) var guiInteractionYieldAttempts: Int = 0
@@ -173,10 +284,13 @@ public final class AgentRunner: ObservableObject {
     private let toolDefinitionsProvider: ToolDefinitionsProvider
     private let irreversibleChecker: IrreversibleChecker
     private let toolExecutor: ToolExecutor
+    private let hasCustomToolExecutor: Bool
     private let launcher: MuseLauncher
+    public let eventBus: ExecutionEventBus
 
     private var runTask: Task<Void, Never>?
     private var runTaskID: UUID?
+    private var lastSubmittedGoal: String?
     private var lastDiscoveryError: String?
     private var approvalContinuation: CheckedContinuation<Bool, Never>?
     private var signInContinuation: CheckedContinuation<Bool, Never>?
@@ -193,11 +307,13 @@ public final class AgentRunner: ObservableObject {
         },
         toolExecutor: ToolExecutor? = nil,
         backend: (any LocalModelBackend)? = nil,
-        launcher: MuseLauncher = .shared
+        launcher: MuseLauncher = .shared,
+        eventBus: ExecutionEventBus = ExecutionEventBus()
     ) {
         self.injectedClient = client
         self.injectedBackend = backend
         self.launcher = launcher
+        self.eventBus = eventBus
         self.maxSteps = maxSteps.map { max(1, $0) }
         self.brainStore = brainStore
         self.allowUserDesktop = allowUserDesktop
@@ -210,6 +326,7 @@ public final class AgentRunner: ObservableObject {
             )
         }
         self.irreversibleChecker = irreversibleChecker
+        self.hasCustomToolExecutor = (toolExecutor != nil)
         self.toolExecutor = toolExecutor ?? { name, args in
             await AgentToolRegistry.execute(
                 toolName: name,
@@ -406,11 +523,17 @@ public final class AgentRunner: ObservableObject {
 
         cancel()
 
+        lastSubmittedGoal = trimmedGoal
         steps = []
+        planSteps = []
+        activeWorkers = []
         finalAnswer = nil
         errorMessage = nil
         pendingApproval = nil
         guiInteractionYieldAttempts = 0
+        runStartedAt = Date()
+        lastDurationSeconds = nil
+        currentPhaseLabel = "Thinking"
         isRunning = true
         touchLauncherActivity()
 
@@ -425,14 +548,28 @@ public final class AgentRunner: ObservableObject {
         return task
     }
 
+    public func retryLastGoal() {
+        guard !isRunning,
+              let goal = lastSubmittedGoal?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !goal.isEmpty else {
+            return
+        }
+        _ = submit(goal: goal)
+    }
+
     public func clear() {
         cancel()
         steps = []
+        planSteps = []
+        activeWorkers = []
         finalAnswer = nil
         errorMessage = nil
         pendingApproval = nil
         isAwaitingSignIn = false
         guiInteractionYieldAttempts = 0
+        runStartedAt = nil
+        lastDurationSeconds = nil
+        currentPhaseLabel = ""
         MorphSandboxBrowser.shared.clearPreview()
     }
 
@@ -494,8 +631,77 @@ public final class AgentRunner: ObservableObject {
         MorphSandboxBrowser.shared.liveStatusText = ""
 
         if isRunning {
+            if let started = runStartedAt {
+                lastDurationSeconds = max(0, Date().timeIntervalSince(started))
+            }
+            currentPhaseLabel = ""
             isRunning = false
         }
+        activeWorkers = []
+    }
+
+    private func executeClioWorker(context: ClioWorkerContext, depth: Int) async -> ClioWorkerResult {
+        var promptSections: [String] = [
+            "[Worker Role: \(context.node.role)]",
+            "[Isolated Workspace: \(context.nodeHome.path)]"
+        ]
+        if !context.dependencyOutputs.isEmpty {
+            let depLines = context.dependencyOutputs.keys.sorted().map { depID in
+                "- \(depID): \(context.dependencyOutputs[depID] ?? "")"
+            }
+            promptSections.append("[Dependency Outputs]\n" + depLines.joined(separator: "\n"))
+        }
+        promptSections.append("Goal: \(context.node.goal)")
+        let effectiveGoal = promptSections.joined(separator: "\n\n")
+
+        let workerExecutor: ToolExecutor
+        if hasCustomToolExecutor {
+            workerExecutor = self.toolExecutor
+        } else {
+            let brainStore = self.brainStore
+            let allowDesktop = self.allowUserDesktop
+            let workerNodeHome = context.nodeHome
+            workerExecutor = { name, args in
+                await AgentToolRegistry.execute(
+                    toolName: name,
+                    arguments: args,
+                    brainStore: brainStore,
+                    allowUserDesktop: allowDesktop,
+                    nodeHome: workerNodeHome
+                )
+            }
+        }
+
+        let childRunner = AgentRunner(
+            client: injectedClient,
+            maxSteps: maxSteps,
+            brainStore: brainStore,
+            allowUserDesktop: allowUserDesktop,
+            toolDefinitionsProvider: toolDefinitionsProvider,
+            irreversibleChecker: irreversibleChecker,
+            toolExecutor: workerExecutor,
+            backend: injectedBackend ?? activeBackend,
+            launcher: launcher,
+            eventBus: eventBus
+        )
+        childRunner.activeBackend = self.activeBackend
+        childRunner.selectedModel = self.selectedModel
+
+        let outcome = await childRunner.executeLoop(
+            goal: effectiveGoal,
+            maxSteps: nil,
+            depth: depth,
+            expectedTaskID: nil
+        )
+        let succeeded = outcome.errorMessage == nil && !outcome.hitStepLimit
+        let summaryText = outcome.finalAnswer ?? outcome.errorMessage ?? "Completed."
+        await context.onStep(outcome.stepCount, summaryText, succeeded)
+        return ClioWorkerResult(
+            success: succeeded,
+            output: summaryText,
+            stepCount: outcome.stepCount,
+            verified: outcome.verified
+        )
     }
 
     // MARK: - Agent Loop
@@ -540,7 +746,16 @@ public final class AgentRunner: ObservableObject {
                         controller.panel?.orderFrontRegardless()
                     }
                 }
+                if let started = runStartedAt {
+                    lastDurationSeconds = max(0, Date().timeIntervalSince(started))
+                }
+                if finalAnswer != nil && errorMessage == nil {
+                    currentPhaseLabel = "Done"
+                } else {
+                    currentPhaseLabel = ""
+                }
                 isRunning = false
+                activeWorkers = []
                 runTask = nil
                 runTaskID = nil
                 touchLauncherActivity()
@@ -604,9 +819,15 @@ public final class AgentRunner: ObservableObject {
         let scopedTools = allowUserDesktop
             ? rawTools
             : rawTools.filter { !AgentToolRegistry.userDesktopToolNames.contains($0.function.name) }
-        let tools = depth >= Self.maxDelegationDepth
-            ? scopedTools.filter { $0.function.name != "delegate_subtask" }
+        let baseTools = depth >= Self.maxDelegationDepth
+            ? scopedTools.filter { $0.function.name != "delegate_subtask" && $0.function.name != "dispatch_subtasks" }
             : scopedTools
+        var tools = baseTools.contains(where: { $0.function.name == "update_plan" })
+            ? baseTools
+            : baseTools + [Self.updatePlanTool]
+        if depth < Self.maxDelegationDepth && !tools.contains(where: { $0.function.name == "dispatch_subtasks" }) {
+            tools.append(Self.dispatchSubtasksTool)
+        }
         let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
         let basePrompt = Self.systemPrompt(allowUserDesktop: allowUserDesktop)
         let initialUserContent = memoryContext.map { "[Context from memory]\n\($0)\n\nUser request: \(goal)" } ?? goal
@@ -623,6 +844,9 @@ public final class AgentRunner: ObservableObject {
         var lastToolCallName: String?
         var lastToolCallArgs: [String: JSONValue]?
         var consecutiveIdenticalCalls = 0
+        var consecutiveFailureCount = 0
+        var failedToolsBySignature: [String: Int] = [:]
+        var latestPlanSnapshot: String?
         var turnCount = 0
         var didBackendRecoveryAttempt = false
 
@@ -647,7 +871,11 @@ public final class AgentRunner: ObservableObject {
                 return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: stepCounter, verified: false, hitStepLimit: false)
             }
 
-            Self.trimConversationIfNeeded(&messages)
+            Self.trimConversationIfNeeded(&messages, pinnedPlanSnapshot: latestPlanSnapshot)
+
+            if isCurrentRootRun() {
+                currentPhaseLabel = "Thinking"
+            }
 
             let response: OllamaChatResponse
             do {
@@ -725,6 +953,9 @@ public final class AgentRunner: ObservableObject {
                 )
                 if !assessment.approved && verificationRemindersInjected < Self.maxVerificationReminders {
                     verificationRemindersInjected += 1
+                    if isCurrentRootRun() {
+                        currentPhaseLabel = "Verifying"
+                    }
                     messages.append(
                         OllamaChatMessage(
                             role: "user",
@@ -735,6 +966,9 @@ public final class AgentRunner: ObservableObject {
                 }
 
                 if isCurrentRootRun() {
+                    for idx in planSteps.indices {
+                        planSteps[idx].status = .succeeded
+                    }
                     finalAnswer = proposedAnswer
                     brainStore.recordTaskOutcome(
                         goal: goal,
@@ -754,6 +988,7 @@ public final class AgentRunner: ObservableObject {
             }
 
             var pendingIdenticalCallNudge: String?
+            var pendingFailureRecoveryNudge: String?
             var triggeredSignInWall = false
             for toolCall in toolCalls {
                 guard !Task.isCancelled else {
@@ -763,6 +998,35 @@ public final class AgentRunner: ObservableObject {
 
                 let toolName = toolCall.function.name
                 let args = toolCall.function.arguments
+
+                if toolName == "update_plan" {
+                    let stepTitles = (args["steps"]?.arrayValue ?? [])
+                        .compactMap(\.stringValue)
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
+                    let activeIndex = max(0, args["activeIndex"]?.intValue ?? args["active_index"]?.intValue ?? 0)
+                    if !stepTitles.isEmpty {
+                        let planLines = stepTitles.enumerated().map { idx, title -> String in
+                            let marker = idx < activeIndex ? "done" : (idx == activeIndex ? "active" : "todo")
+                            return "\(idx + 1). [\(marker)] \(title)"
+                        }
+                        latestPlanSnapshot = planLines.joined(separator: "\n")
+                        if isCurrentRootRun() {
+                            planSteps = stepTitles.enumerated().map { idx, title in
+                                let status: AgentStepStatus = idx < activeIndex ? .succeeded : .running
+                                return AgentPlanStep(title: title, status: status)
+                            }
+                        }
+                    }
+                    messages.append(
+                        OllamaChatMessage(
+                            role: "tool",
+                            content: "Plan updated (\(stepTitles.count) steps, activeIndex: \(activeIndex)).",
+                            toolName: toolName
+                        )
+                    )
+                    continue
+                }
 
                 if toolName == lastToolCallName && args == lastToolCallArgs {
                     consecutiveIdenticalCalls += 1
@@ -828,6 +1092,7 @@ public final class AgentRunner: ObservableObject {
 
                 if !isBlockedDesktopCall,
                    toolName != "delegate_subtask",
+                   toolName != "dispatch_subtasks",
                    let reason = irreversibleChecker(toolName, args) {
                     if let idx = receiptIndex {
                         steps[idx].status = .pendingApproval
@@ -909,7 +1174,61 @@ public final class AgentRunner: ObservableObject {
                             output: "Missing required string parameter 'goal' for delegate_subtask."
                         )
                     }
+                } else if toolName == "dispatch_subtasks" {
+                    if depth >= Self.maxDelegationDepth {
+                        result = AgentToolResult(
+                            success: false,
+                            output: "Subtask delegation depth limit (\(Self.maxDelegationDepth)) reached. Execute directly."
+                        )
+                    } else {
+                        do {
+                            let nodes = try ClioDAGPlanner.parseSubtasks(from: args)
+                            if isCurrentRootRun() {
+                                currentPhaseLabel = "Running \(nodes.count) parallel workers"
+                            }
+                            let isRootRun = isRoot
+                            let capturedExpectedTaskID = expectedTaskID
+                            let orchestrator = ClioOrchestrator(eventBus: self.eventBus)
+                            let outcome = try await orchestrator.execute(
+                                nodes: nodes,
+                                onProgress: { [weak self] progress in
+                                    await MainActor.run {
+                                        guard let self,
+                                              isRootRun,
+                                              (capturedExpectedTaskID == nil || self.runTaskID == capturedExpectedTaskID) else {
+                                            return
+                                        }
+                                        self.activeWorkers = progress
+                                    }
+                                },
+                                workerExecutor: { [weak self] context in
+                                    guard let self else {
+                                        return ClioWorkerResult(success: false, output: "Runner deallocated.")
+                                    }
+                                    return await self.executeClioWorker(context: context, depth: depth + 1)
+                                }
+                            )
+                            let allVerified = outcome.results.allSatisfy { $0.status == .completed || $0.status == .skipped }
+                            subOutcome = LoopOutcome(
+                                finalAnswer: outcome.summary,
+                                errorMessage: outcome.succeeded ? nil : outcome.summary,
+                                stepCount: outcome.results.reduce(0) { $0 + $1.stepCount },
+                                verified: allVerified,
+                                hitStepLimit: false
+                            )
+                            result = AgentToolResult(success: outcome.succeeded, output: outcome.summary)
+                        } catch {
+                            result = AgentToolResult(success: false, output: "Invalid dispatch_subtasks DAG: \(error.localizedDescription)")
+                        }
+                    }
                 } else {
+                    if isCurrentRootRun() {
+                        if Self.isVerificationTool(toolName: toolName, arguments: args) {
+                            currentPhaseLabel = "Verifying"
+                        } else {
+                            currentPhaseLabel = "Using Virtual Computer"
+                        }
+                    }
                     if Self.isGUIInteractionTool(toolName, arguments: args) {
                         guiInteractionYieldAttempts += 1
                         if !MorphEnvironment.isTestingEnvironment {
@@ -931,8 +1250,38 @@ public final class AgentRunner: ObservableObject {
                 }
 
                 if result.success {
+                    consecutiveFailureCount = 0
+                } else {
+                    consecutiveFailureCount += 1
+                    let signature = "\(toolName):\(argSummary)"
+                    failedToolsBySignature[signature, default: 0] += 1
+                    if consecutiveFailureCount >= Self.maxConsecutiveFailures {
+                        let abortMsg = "Stopped after \(consecutiveFailureCount) consecutive tool failures without recovery. Last error: \(result.output)"
+                        if isCurrentRootRun() {
+                            finalAnswer = abortMsg
+                            brainStore.recordTaskOutcome(
+                                goal: goal,
+                                outcome: abortMsg,
+                                success: false,
+                                stepCount: stepCounter,
+                                toolsUsed: toolsUsed
+                            )
+                        }
+                        return LoopOutcome(
+                            finalAnswer: abortMsg,
+                            errorMessage: nil,
+                            stepCount: stepCounter,
+                            verified: !evidenceLedger.hasPendingUnverifiedMutation && evidenceLedger.verifiedObservationCount > 0,
+                            hitStepLimit: false
+                        )
+                    } else if consecutiveFailureCount == Self.failureRecoveryNudgeThreshold {
+                        pendingFailureRecoveryNudge = "Tool failed twice consecutively (`\(toolName)`). Switch strategy: call `noca_observe` or `noca_file_search` to inspect the current state, or try a different tool or selector before retrying."
+                    }
+                }
+
+                if result.success {
                     let target = Self.nocaTarget(for: toolName, arguments: args)
-                    if toolName == "delegate_subtask" {
+                    if toolName == "delegate_subtask" || toolName == "dispatch_subtasks" {
                         let subVerified = subOutcome?.verified ?? false
                         if subVerified {
                             evidenceLedger.recordObservation(
@@ -1050,11 +1399,15 @@ public final class AgentRunner: ObservableObject {
             if triggeredSignInWall && !Task.isCancelled {
                 if isCurrentRootRun() {
                     isAwaitingSignIn = true
+                    currentPhaseLabel = "Waiting for Sign-In"
                     MorphSandboxBrowser.shared.liveStatusText = "Sign in to continue"
                 }
                 let resumed = await waitForUserSignIn()
                 if isCurrentRootRun() {
                     isAwaitingSignIn = false
+                    if resumed && !Task.isCancelled {
+                        currentPhaseLabel = "Using Virtual Computer"
+                    }
                 }
                 guard resumed, !Task.isCancelled else {
                     if isCurrentRootRun() { errorMessage = "Cancelled." }
@@ -1078,6 +1431,15 @@ public final class AgentRunner: ObservableObject {
                     )
                 )
                 continue
+            }
+
+            if let nudge = pendingFailureRecoveryNudge {
+                messages.append(
+                    OllamaChatMessage(
+                        role: "user",
+                        content: nudge
+                    )
+                )
             }
 
             if let nudge = pendingIdenticalCallNudge {
@@ -1189,8 +1551,10 @@ public final class AgentRunner: ObservableObject {
         switch toolName {
         case "noca_terminal", "run_shell":
             return .virtualTerminal
-        case "noca_file_read", "noca_file_write", "noca_file_list":
+        case "noca_file_read", "noca_file_write", "noca_file_edit", "noca_file_list", "noca_file_search", "noca_scratchpad":
             return .virtualFiles
+        case "noca_browser_extract", "noca_http_fetch":
+            return .virtualBrowser
         case "noca_clipboard_read", "noca_clipboard_write":
             return .virtualClipboard
         case "noca_drag":
@@ -1232,8 +1596,11 @@ public final class AgentRunner: ObservableObject {
 
     public static func isVerificationTool(toolName: String, arguments: [String: JSONValue]) -> Bool {
         switch toolName {
-        case "noca_observe", "noca_snapshot", "noca_file_read", "noca_file_list", "noca_clipboard_read":
+        case "noca_observe", "noca_snapshot", "noca_file_read", "noca_file_list", "noca_file_search", "noca_browser_extract", "noca_http_fetch", "noca_clipboard_read":
             return true
+        case "noca_scratchpad":
+            let action = arguments["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return action == "read" || action == "list"
         case "noca_terminal", "run_shell":
             guard let command = arguments["command"]?.stringValue else { return false }
             return isReadOnlyShellCommand(command)
@@ -1249,8 +1616,11 @@ public final class AgentRunner: ObservableObject {
             return true
         }
         switch toolName {
-        case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_back", "noca_forward", "noca_drag", "noca_file_write", "noca_clipboard_write":
+        case "noca_click", "noca_type", "noca_key", "noca_scroll", "noca_back", "noca_forward", "noca_drag", "noca_file_write", "noca_file_edit", "noca_clipboard_write":
             return true
+        case "noca_scratchpad":
+            let action = arguments["action"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "write"
+            return action == "write"
         case "noca_terminal", "run_shell":
             guard let command = arguments["command"]?.stringValue else { return true }
             return !isReadOnlyShellCommand(command)
@@ -1482,6 +1852,9 @@ public final class AgentRunner: ObservableObject {
             return "Find files matching \"\(truncate(str(["query", "q"]) ?? "", limit: 40))\""
         case "delegate_subtask":
             return "Delegate: \(truncate(str(["goal"]) ?? "", limit: 50))"
+        case "dispatch_subtasks":
+            let count = arguments["subtasks"]?.arrayValue?.count ?? 0
+            return "Dispatch \(count) parallel subtasks"
         case "noca_open":
             return "Open \(truncate(str(["url", "urlString"]) ?? "URL", limit: 50))"
         case "noca_observe":
@@ -1516,11 +1889,27 @@ public final class AgentRunner: ObservableObject {
             return "Read \(truncate(str(["path"]) ?? "file", limit: 48))"
         case "noca_file_write":
             return "Write \(truncate(str(["path"]) ?? "file", limit: 48))"
+        case "noca_file_edit":
+            return "Edit \(truncate(str(["path"]) ?? "file", limit: 48))"
         case "noca_file_list":
             if let path = str(["path"]) {
                 return "List \(truncate(path, limit: 48))"
             }
             return "List workspace files"
+        case "noca_file_search":
+            return "Search \"\(truncate(str(["query"]) ?? "", limit: 42))\""
+        case "noca_browser_extract":
+            return "Extract \(str(["mode"]) ?? "text") from browser"
+        case "noca_http_fetch":
+            return "Fetch \(truncate(str(["url", "urlString"]) ?? "URL", limit: 48))"
+        case "noca_scratchpad":
+            let action = str(["action"]) ?? "update"
+            if let key = str(["key"]) {
+                return "Scratchpad \(action): \(truncate(key, limit: 36))"
+            }
+            return "Scratchpad \(action)"
+        case "update_plan":
+            return "Update execution plan"
         case "noca_clipboard_read":
             return "Read virtual clipboard"
         case "noca_clipboard_write":
@@ -1551,17 +1940,46 @@ public final class AgentRunner: ObservableObject {
         return String(output.prefix(headCount)) + "\n...[truncated \(output.count - headCount) chars]"
     }
 
-    /// Trims long conversations while preserving `[system, initial user goal]`,
-    /// advancing `tailStart` past any orphaned `role: "tool"` messages so Anthropic
-    /// `/v1/messages` never receives an unmatched `tool_result`, and pruning older
-    /// vision screenshots so at most the latest 2 messages retain `images`.
+    /// Trims long conversations while preserving `[system, initial user goal, optional pinned plan]`,
+    /// summarizing older tool outputs to <= 200 chars, advancing `tailStart` past any orphaned
+    /// `role: "tool"` messages so Anthropic `/v1/messages` never receives an unmatched `tool_result`,
+    /// and pruning older vision screenshots so at most the latest 2 messages retain `images`.
     public static func trimConversationIfNeeded(
         _ messages: inout [OllamaChatMessage],
         maxMessages: Int = maxConversationMessages,
-        maxRetainedImageMessages: Int = 2
+        maxRetainedImageMessages: Int = 2,
+        pinnedPlanSnapshot: String? = nil
     ) {
+        let pinnedPrefix = "[Pinned Plan]"
+        let recentToolKeepCount = 6
+        let toolSummarizeStartLimit = max(0, messages.count - recentToolKeepCount)
+        for idx in 0..<toolSummarizeStartLimit where idx >= 2 {
+            let msg = messages[idx]
+            if msg.role == "tool" && msg.content.count > 200 {
+                messages[idx] = OllamaChatMessage(
+                    role: msg.role,
+                    content: String(msg.content.prefix(197)) + "...",
+                    images: msg.images,
+                    toolCalls: msg.toolCalls,
+                    toolName: msg.toolName
+                )
+            }
+        }
+
         if messages.count > maxMessages {
-            let keepHead = min(2, messages.count) // system + initial user goal
+            var keepHead = min(2, messages.count) // system + initial user goal
+            if let plan = pinnedPlanSnapshot?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !plan.isEmpty,
+               messages.count >= 2 {
+                let planMessage = OllamaChatMessage(role: "user", content: "\(pinnedPrefix)\n\(plan)")
+                if messages.count > 2 && messages[2].content.hasPrefix(pinnedPrefix) {
+                    messages[2] = planMessage
+                } else {
+                    messages.insert(planMessage, at: 2)
+                }
+                keepHead = min(3, messages.count)
+            }
+
             let keepTail = max(1, maxMessages - keepHead)
             var tailStart = messages.count - keepTail
             while tailStart < messages.count && messages[tailStart].role == "tool" {
@@ -1603,7 +2021,7 @@ public final class AgentRunner: ObservableObject {
               - Control real Mac UI using `noca_click`/`noca_type`/`noca_key`/`noca_scroll`/`noca_observe` with `target="desktop"`, or `mouse_click`, `mouse_move`, `mouse_drag`, `type_text`, `press_key`, `scroll`, `noca_drag`.
               - Read/write the host clipboard using `clipboard_read` / `clipboard_write`, or compose emails using `compose_email`.
             \(virtualComputerLine)
-            - **Memory & subtasks**: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`.
+            - **Memory & subtasks**: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), `delegate_subtask`, and `dispatch_subtasks` for parallel multi-worker DAGs.
 
             Rules:
             1. Route Host Mac requests (launching apps like Polar, local files/shell, real screen inspection, host UI) directly to Host Mac tools. Route web browsing, research, and isolated tasks to the Virtual Computer.
@@ -1636,7 +2054,7 @@ public final class AgentRunner: ObservableObject {
         Tool routing:
         \(virtualWorkflow)
         - Sign-in walls (`NEEDS_SIGN_IN`): if a site in the Virtual Computer requires sign-in, pause cleanly for the user to sign in once so Morph retains the session and resumes autonomously with a fresh authenticated page observation.
-        - Memory & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`) and `delegate_subtask`.
+        - Memory & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), `delegate_subtask`, and `dispatch_subtasks` for parallel multi-worker DAGs.
 
         Rules:
         1. Plan multi-step tasks on modern SPAs (Gmail, Wikipedia, search engines, forms, React/contenteditable apps) step-by-step.

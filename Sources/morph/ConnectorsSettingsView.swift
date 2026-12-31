@@ -1,11 +1,13 @@
 import SwiftUI
 import AppKit
 import ApplicationServices
+import UserNotifications
 
 /// Minimal, monochrome Apple System Settings-style preferences view for Morph.
 public struct ConnectorsSettingsView: View {
     @ObservedObject private var theme = MorphTheme.shared
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
+    @ObservedObject private var notificationManager = MorphNotificationManager.shared
     @ObservedObject private var agentRunner: AgentRunner
     @AppStorage("morph.autoHideOnSubmit") private var autoHideOnSubmit: Bool = false
     @AppStorage("morph.completionNotificationsEnabled") private var completionNotificationsEnabled: Bool = true
@@ -297,13 +299,17 @@ public struct ConnectorsSettingsView: View {
                     Text("Completion Notifications")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundColor(theme.textPrimary)
-                    Text("Notify when a background task finishes")
+                    Text(notificationSubtitle)
                         .font(.system(size: 11.5))
                         .foregroundColor(theme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Spacer(minLength: 8)
+
+                if completionNotificationsEnabled {
+                    notificationActionButton
+                }
 
                 Toggle("Completion Notifications", isOn: $completionNotificationsEnabled)
                     .labelsHidden()
@@ -313,6 +319,66 @@ public struct ConnectorsSettingsView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
+            .onAppear {
+                notificationManager.refreshAuthorizationStatus()
+            }
+        }
+    }
+
+    private var notificationSubtitle: String {
+        guard completionNotificationsEnabled else {
+            return "Notify when a background task finishes"
+        }
+        if let status = notificationManager.lastDeliveryStatus {
+            return "Notify when a background task finishes · \(status)"
+        }
+        switch notificationManager.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            return "Notify when a background task finishes · Allowed"
+        case .denied:
+            return "Denied in System Settings"
+        case .notDetermined:
+            return "Notify when a background task finishes · Permission not requested"
+        @unknown default:
+            return "Notify when a background task finishes"
+        }
+    }
+
+    @ViewBuilder
+    private var notificationActionButton: some View {
+        HStack(spacing: 6) {
+            if notificationManager.authorizationStatus == .denied {
+                Button("System Settings") {
+                    notificationManager.openSystemNotificationSettings()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.inactivePillBackground)
+                )
+            }
+
+            Button("Test") {
+                notificationManager.sendTestNotification()
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5, weight: .medium))
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(theme.cardBackgroundElevated)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+            .accessibilityIdentifier("settings-notifications-action")
         }
     }
 

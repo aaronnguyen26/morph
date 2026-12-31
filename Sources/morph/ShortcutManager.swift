@@ -1,7 +1,7 @@
 import Cocoa
 import Carbon.HIToolbox
 
-/// Minimal global & local shortcut manager for Morph's Spotlight floating bar (`⌘⇧M`).
+/// Minimal global & local shortcut manager for Morph's Spotlight floating bar (`⌘J`).
 @MainActor
 public final class ShortcutManager: NSObject, ObservableObject {
     public static let shared = ShortcutManager()
@@ -98,8 +98,8 @@ public final class ShortcutManager: NSObject, ObservableObject {
     public func handleLocalKeyDown(_ event: NSEvent, keyWindow: NSWindow? = NSApp?.keyWindow) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
-        // ⌘⇧M toggles the Spotlight bar
-        if event.keyCode == UInt16(kVK_ANSI_M) && flags == [.command, .shift] {
+        // ⌘J toggles the Spotlight bar
+        if event.keyCode == UInt16(kVK_ANSI_J) && flags == .command {
             controller?.toggleAgentPopup()
             return true
         }
@@ -136,10 +136,10 @@ public final class ShortcutManager: NSObject, ObservableObject {
             return false
         }
 
-        // Esc only dismisses Spotlight when the Spotlight panel itself is the key window
+        // Esc stops a running task first; a second Esc dismisses Spotlight when idle
         if event.keyCode == UInt16(kVK_Escape) && flags.isEmpty {
             if let controller = controller, controller.isAgentPopupOpen, keyWindow === controller.panel {
-                controller.dismissAgentPopup()
+                controller.handleEscapeKey()
                 return true
             }
             return false
@@ -148,7 +148,7 @@ public final class ShortcutManager: NSObject, ObservableObject {
         return false
     }
 
-    // MARK: - Global Carbon Hotkeys (⌘⇧M and ⌥Space)
+    // MARK: - Global Carbon Hotkeys (⌘J and ⌥Space)
 
     private func setupCarbonHotKeys() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
@@ -189,11 +189,11 @@ public final class ShortcutManager: NSObject, ObservableObject {
 
         guard status == noErr else { return }
 
-        // Primary: ⌘⇧M
+        // Primary: ⌘J
         let primaryID = EventHotKeyID(signature: OSType(0x4D525048), id: 1) // 'MRPH'
         RegisterEventHotKey(
-            UInt32(kVK_ANSI_M),
-            UInt32(cmdKey | shiftKey),
+            UInt32(kVK_ANSI_J),
+            UInt32(cmdKey),
             primaryID,
             GetApplicationEventTarget(),
             0,

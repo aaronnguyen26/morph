@@ -25,7 +25,7 @@ public final class MenuBarManager: NSObject {
 
             if let button = item.button {
                 button.imagePosition = .imageLeft
-                button.toolTip = "Morph — Virtual Computer Agent (⌘⇧M)"
+                button.toolTip = "Morph — Virtual Computer Agent (⌘J)"
             }
         }
         // Always build the menu (including in tests) so currentMenu is usable;
@@ -91,7 +91,7 @@ public final class MenuBarManager: NSObject {
 
         let isOpen = controller.isAgentPopupOpen
         let openAgentItem = NSMenuItem(
-            title: isOpen ? "Hide Morph (⌘⇧M)" : "Open Morph (⌘⇧M)",
+            title: isOpen ? "Hide Morph (⌘J)" : "Open Morph (⌘J)",
             action: #selector(toggleAgentPopup),
             keyEquivalent: ""
         )
@@ -107,6 +107,26 @@ public final class MenuBarManager: NSObject {
         virtualComputerItem.target = self
         menu.addItem(virtualComputerItem)
 
+        menu.addItem(NSMenuItem.separator())
+
+        let quickWorkflows: [(title: String, prompt: String)] = [
+            ("Summarize Current Page", "Summarize the current page in Virtual Computer."),
+            ("Research & Compare", "Research and compare the top options on this topic."),
+            ("Check Email / Inbox", "Check my inbox for unread or important emails.")
+        ]
+        for workflow in quickWorkflows {
+            let item = NSMenuItem(
+                title: workflow.title,
+                action: #selector(runQuickWorkflow(_:)),
+                keyEquivalent: ""
+            )
+            item.representedObject = workflow.prompt
+            item.target = self
+            menu.addItem(item)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
         let settingsItem = NSMenuItem(
             title: "Settings...",
             action: #selector(openConnectorsSettings),
@@ -116,7 +136,7 @@ public final class MenuBarManager: NSObject {
         menu.addItem(settingsItem)
 
         let recenterItem = NSMenuItem(
-            title: "Recenter Morph",
+            title: "Reset Bar Position",
             action: #selector(recenterSpotlight),
             keyEquivalent: ""
         )
@@ -193,6 +213,13 @@ public final class MenuBarManager: NSObject {
 
     @objc private func recenterSpotlight() {
         controller.recenterSpotlight()
+    }
+
+    @objc private func runQuickWorkflow(_ sender: NSMenuItem) {
+        guard let prompt = sender.representedObject as? String, !prompt.isEmpty else { return }
+        controller.presentAgentPopup()
+        _ = model.agentRunner.submit(goal: prompt)
+        rebuildMenu()
     }
 
     @objc private func selectThemeMode(_ sender: NSMenuItem) {

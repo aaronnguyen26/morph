@@ -579,6 +579,76 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "noca_file_edit",
+            description: "Surgically replace a unique target string in a text file inside ~/.morph/node/.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "path": .object(["type": .string("string"), "description": .string("File path in ~/.morph/node/.")]),
+                    "target": .object(["type": .string("string"), "description": .string("Exact unique text to replace.")]),
+                    "replacement": .object(["type": .string("string"), "description": .string("Replacement text.")])
+                ]),
+                "required": .array([.string("path"), .string("target"), .string("replacement")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_file_search",
+            description: "Search filenames and UTF-8 file contents inside ~/.morph/node/.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Case-insensitive search text.")]),
+                    "path": .object(["type": .string("string"), "description": .string("Optional directory or file in ~/.morph/node/.")])
+                ]),
+                "required": .array([.string("query")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_browser_extract",
+            description: "Extract structured content (links, tables, headings, or compact text) from Morph's Virtual Computer browser.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "mode": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("links"), .string("tables"), .string("headings"), .string("text")]),
+                        "description": .string("Extraction mode (default: text).")
+                    ]),
+                    "selector": .object(["type": .string("string"), "description": .string("Optional CSS selector to scope extraction.")])
+                ]),
+                "required": .array(["mode"].map { .string($0) })
+            ])
+        ),
+        ToolSpec(
+            name: "noca_http_fetch",
+            description: "Perform a sandboxed read-only HTTP GET request without host credentials.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "url": .object(["type": .string("string"), "description": .string("HTTP or HTTPS URL to fetch.")]),
+                    "maxBytes": .object(["type": .string("integer"), "description": .string("Maximum response bytes to return (default: 32768).")])
+                ]),
+                "required": .array([.string("url")])
+            ])
+        ),
+        ToolSpec(
+            name: "noca_scratchpad",
+            description: "Read, write, or list persistent key-value working memory in ~/.morph/node/workspace/.morph_scratchpad.json.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "action": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("write"), .string("read"), .string("list")]),
+                        "description": .string("Scratchpad operation.")
+                    ]),
+                    "key": .object(["type": .string("string"), "description": .string("Key name for read or write.")]),
+                    "value": .object(["type": .string("string"), "description": .string("String value for write.")])
+                ]),
+                "required": .array([.string("action")])
+            ])
+        ),
+        ToolSpec(
             name: "noca_clipboard_read",
             description: "Read Virtual Computer clipboard (~/.morph/node/clipboard.txt).",
             parameters: .object([
@@ -614,12 +684,14 @@ public enum AgentToolRegistry {
         )
     ]
 
-    /// Primary NVIDIA NOCA Virtual Computer toolset (16 tools across virtual browser,
-    /// virtual terminal, virtual files, and virtual clipboard).
+    /// Primary NVIDIA NOCA Virtual Computer toolset (21 tools across virtual browser,
+    /// virtual terminal, virtual files, HTTP fetch, scratchpad, and virtual clipboard).
     public static let nocaVirtualComputerToolNames: Set<String> = [
         "noca_open", "noca_observe", "noca_click", "noca_type", "noca_key",
         "noca_scroll", "noca_back", "noca_forward", "noca_wait", "noca_snapshot",
         "noca_terminal", "noca_file_read", "noca_file_write", "noca_file_list",
+        "noca_file_edit", "noca_file_search", "noca_browser_extract",
+        "noca_http_fetch", "noca_scratchpad",
         "noca_clipboard_read", "noca_clipboard_write"
     ]
 
@@ -792,6 +864,81 @@ public enum AgentToolRegistry {
         }
     }
 
+    /// Clean, user-facing action verb for a tool name (never exposes internal
+    /// prefixes like `noca_`, `browser_`, or `brain_`).
+    public static func humanReadableLabel(for toolName: String) -> String {
+        switch toolName {
+        case "noca_open", "browser_open", "open_url":
+            return "Opening page"
+        case "noca_observe", "browser_read", "read_browser_page", "get_screen_context":
+            return "Reading screen"
+        case "noca_click", "browser_click", "main_browser_click", "mouse_click":
+            return "Clicking element"
+        case "noca_type", "browser_type", "main_browser_type", "type_text":
+            return "Typing text"
+        case "noca_key", "browser_press_key", "press_key":
+            return "Pressing key"
+        case "noca_scroll", "browser_scroll", "scroll":
+            return "Scrolling page"
+        case "noca_back", "browser_back":
+            return "Going back"
+        case "noca_forward":
+            return "Going forward"
+        case "noca_wait", "browser_wait":
+            return "Waiting for page"
+        case "noca_snapshot", "browser_snapshot", "read_screen_vision":
+            return "Capturing screen"
+        case "noca_terminal", "run_shell":
+            return "Running command"
+        case "noca_file_read":
+            return "Reading file"
+        case "noca_file_write":
+            return "Writing file"
+        case "noca_file_edit":
+            return "Editing file"
+        case "noca_file_list":
+            return "Listing files"
+        case "noca_file_search":
+            return "Searching files"
+        case "noca_browser_extract":
+            return "Extracting page data"
+        case "noca_http_fetch":
+            return "Fetching URL"
+        case "noca_scratchpad":
+            return "Updating scratchpad"
+        case "update_plan":
+            return "Updating plan"
+        case "noca_clipboard_read", "clipboard_read":
+            return "Reading clipboard"
+        case "noca_clipboard_write", "clipboard_write":
+            return "Copying to clipboard"
+        case "noca_drag", "mouse_drag":
+            return "Dragging item"
+        case "mouse_move":
+            return "Moving cursor"
+        case "open_app":
+            return "Opening app"
+        case "compose_email":
+            return "Drafting email"
+        case "inspect_ui_elements":
+            return "Inspecting elements"
+        case "brain_remember", "second_brain_remember":
+            return "Saving note"
+        case "brain_recall", "second_brain_recall":
+            return "Recalling note"
+        case "brain_list", "second_brain_list":
+            return "Listing notes"
+        case "brain_forget", "second_brain_forget":
+            return "Removing note"
+        case "delegate_subtask":
+            return "Running subtask"
+        case "dispatch_subtasks":
+            return "Running parallel subtasks"
+        default:
+            return "Working"
+        }
+    }
+
     // MARK: - Safety / Irreversibility Gate
 
     /// Returns a human-readable reason if executing `toolName` with `arguments` would be
@@ -879,7 +1026,8 @@ public enum AgentToolRegistry {
         toolName: String,
         arguments: [String: JSONValue],
         brainStore: SecondBrainStore = .shared,
-        allowUserDesktop: Bool = false
+        allowUserDesktop: Bool = false,
+        nodeHome: URL? = nil
     ) async -> AgentToolResult {
         if !allowUserDesktop && userDesktopToolNames.contains(toolName) {
             return AgentToolResult(
@@ -964,7 +1112,7 @@ public enum AgentToolRegistry {
             let timeout = doubleArg(arguments, keys: ["timeout"]) ?? 15.0
             let desktopAllowed = allowUserDesktop
             return await Task.detached(priority: .userInitiated) {
-                OSAutomationTools.runShell(command, timeout: timeout, allowUserDesktop: desktopAllowed)
+                OSAutomationTools.runShell(command, timeout: timeout, allowUserDesktop: desktopAllowed, nodeHome: nodeHome)
             }.value
 
         case "clipboard_read":
@@ -1129,6 +1277,9 @@ public enum AgentToolRegistry {
         case "delegate_subtask":
             return AgentToolResult(success: false, output: "delegate_subtask requires an active AgentRunner loop.")
 
+        case "dispatch_subtasks":
+            return AgentToolResult(success: false, output: "dispatch_subtasks requires an active AgentRunner loop.")
+
         case "noca_open":
             guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'url' for noca_open.")
@@ -1255,6 +1406,17 @@ public enum AgentToolRegistry {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'command' for noca_terminal.")
             }
             let timeout = intArg(arguments, keys: ["timeout"]).map { max(1, min($0, 60)) }
+            if let nodeHome {
+                let timeoutInterval = TimeInterval(timeout ?? 30)
+                return await Task.detached(priority: .userInitiated) {
+                    let (ok, output) = MorphVirtualComputer.runVirtualTerminal(
+                        command: command,
+                        timeout: timeoutInterval,
+                        nodeHome: nodeHome
+                    )
+                    return AgentToolResult(success: ok, output: output)
+                }.value
+            }
             let action = NOCAAction(kind: .terminal, target: .virtualTerminal, command: command, timeoutSeconds: timeout)
             let desktopAllowed = allowUserDesktop
             return await Task.detached(priority: .userInitiated) {
@@ -1264,6 +1426,10 @@ public enum AgentToolRegistry {
         case "noca_file_read":
             guard let path = stringArg(arguments, keys: ["path"]) else {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'path' for noca_file_read.")
+            }
+            if let nodeHome {
+                let (ok, output) = MorphVirtualComputer.readVirtualFile(path: path, nodeHome: nodeHome)
+                return AgentToolResult(success: ok, output: output)
             }
             return await NOCAExecutor.execute(
                 NOCAAction(kind: .fileRead, target: .virtualFiles, path: path),
@@ -1276,6 +1442,10 @@ public enum AgentToolRegistry {
                   let content = stringArg(arguments, keys: ["content"]) else {
                 return AgentToolResult(success: false, output: "Missing required parameters ('path', 'content') for noca_file_write.")
             }
+            if let nodeHome {
+                let (ok, output) = MorphVirtualComputer.writeVirtualFile(path: path, content: content, nodeHome: nodeHome)
+                return AgentToolResult(success: ok, output: output)
+            }
             return await NOCAExecutor.execute(
                 NOCAAction(kind: .fileWrite, target: .virtualFiles, path: path, content: content),
                 allowUserDesktop: allowUserDesktop,
@@ -1283,13 +1453,57 @@ public enum AgentToolRegistry {
             )
 
         case "noca_file_list":
+            if let nodeHome {
+                let (ok, output) = MorphVirtualComputer.listVirtualFiles(path: stringArg(arguments, keys: ["path"]), nodeHome: nodeHome)
+                return AgentToolResult(success: ok, output: output)
+            }
             return await NOCAExecutor.execute(
                 NOCAAction(kind: .fileList, target: .virtualFiles, path: stringArg(arguments, keys: ["path"])),
                 allowUserDesktop: allowUserDesktop,
                 brainStore: brainStore
             )
 
+        case "noca_file_edit":
+            guard let path = stringArg(arguments, keys: ["path"]),
+                  let target = stringArg(arguments, keys: ["target"]),
+                  let replacement = stringArg(arguments, keys: ["replacement"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('path', 'target', 'replacement') for noca_file_edit.")
+            }
+            return OSAutomationTools.nocaFileEdit(path: path, target: target, replacement: replacement, nodeHome: nodeHome)
+
+        case "noca_file_search":
+            guard let query = stringArg(arguments, keys: ["query"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'query' for noca_file_search.")
+            }
+            return OSAutomationTools.nocaFileSearch(query: query, path: stringArg(arguments, keys: ["path"]), nodeHome: nodeHome)
+
+        case "noca_browser_extract":
+            let mode = stringArg(arguments, keys: ["mode"]) ?? "text"
+            return await OSAutomationTools.nocaBrowserExtract(mode: mode, selector: stringArg(arguments, keys: ["selector"]))
+
+        case "noca_http_fetch":
+            guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'url' for noca_http_fetch.")
+            }
+            let maxBytes = intArg(arguments, keys: ["maxBytes", "max_bytes"]) ?? 32_768
+            return await OSAutomationTools.nocaHttpFetch(urlString: url, maxBytes: maxBytes)
+
+        case "noca_scratchpad":
+            guard let action = stringArg(arguments, keys: ["action"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'action' for noca_scratchpad.")
+            }
+            return OSAutomationTools.nocaScratchpad(
+                action: action,
+                key: stringArg(arguments, keys: ["key"]),
+                value: stringArg(arguments, keys: ["value"]),
+                nodeHome: nodeHome
+            )
+
         case "noca_clipboard_read":
+            if let nodeHome {
+                let (ok, output) = MorphVirtualComputer.readVirtualClipboard(nodeHome: nodeHome)
+                return AgentToolResult(success: ok, output: output)
+            }
             return await NOCAExecutor.execute(
                 NOCAAction(kind: .clipboardRead, target: .virtualClipboard),
                 allowUserDesktop: allowUserDesktop,
@@ -1299,6 +1513,10 @@ public enum AgentToolRegistry {
         case "noca_clipboard_write":
             guard let text = stringArg(arguments, keys: ["text"]) else {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'text' for noca_clipboard_write.")
+            }
+            if let nodeHome {
+                let (ok, output) = MorphVirtualComputer.writeVirtualClipboard(text: text, nodeHome: nodeHome)
+                return AgentToolResult(success: ok, output: output)
             }
             return await NOCAExecutor.execute(
                 NOCAAction(kind: .clipboardWrite, target: .virtualClipboard, text: text),

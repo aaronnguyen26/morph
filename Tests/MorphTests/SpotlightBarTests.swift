@@ -1237,4 +1237,105 @@ final class SpotlightBarTests: XCTestCase {
             XCTAssertEqual(controller.panel.frame, runningFrame)
         }
     }
+
+    func testEscapeStopsRunningTaskThenSecondEscapeDismisses() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            model.agentRunner.clear()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        controller.presentAgentPopup()
+        model.agentRunner.isRunning = true
+
+        let esc = makeKeyEvent(keyCode: UInt16(kVK_Escape), modifiers: [], characters: "\u{1B}")
+
+        // First Esc stops the running task without dismissing the panel
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertFalse(model.agentRunner.isRunning)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        // Second Esc dismisses the panel
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    func testNotificationActionsAndAuthorizationHelpersAreSafeInTestEnvironment() {
+        MorphNotificationManager.shared.refreshAuthorizationStatus()
+        MorphNotificationManager.shared.requestAuthorization()
+        MorphNotificationManager.shared.sendTestNotification()
+        MorphNotificationManager.shared.openSystemNotificationSettings()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            controller.teardown()
+        }
+
+        controller.dismissAgentPopup(restorePreviousApp: false)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        MorphNotificationManager.shared.onNotificationAction?(
+            MorphNotificationManager.viewResultActionIdentifier,
+            false
+        )
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        controller.dismissAgentPopup(restorePreviousApp: false)
+        MorphNotificationManager.shared.onNotificationAction?(
+            MorphNotificationManager.openVirtualComputerActionIdentifier,
+            false
+        )
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+    }
+
+    func testBackgroundCompletionDeliversTopRightBannerAndTestNotificationWorks() {
+        let visible = NSRect(x: 0, y: 0, width: 1512, height: 944)
+        let bannerFrame = MorphNotificationManager.bannerFrame(forVisible: visible)
+        XCTAssertEqual(bannerFrame.maxX, visible.maxX - 16, accuracy: 0.5)
+        XCTAssertEqual(bannerFrame.maxY, visible.maxY - 16, accuracy: 0.5)
+        XCTAssertEqual(bannerFrame.width, MorphNotificationManager.bannerWidth, accuracy: 0.5)
+        XCTAssertEqual(bannerFrame.height, MorphNotificationManager.bannerHeight, accuracy: 0.5)
+
+        MorphNotificationManager.shared.dismissFloatingBanner()
+        MorphNotificationManager.shared.sendTestNotification()
+        XCTAssertTrue(MorphNotificationManager.shared.isFloatingBannerPresented)
+        XCTAssertEqual(MorphNotificationManager.shared.lastDeliveredNotificationTitle, "Morph — Task Completed")
+        XCTAssertEqual(
+            MorphNotificationManager.shared.lastDeliveredNotificationBody,
+            "Your task has been completed. Click to view in Morph."
+        )
+        MorphNotificationManager.shared.dismissFloatingBanner()
+        XCTAssertFalse(MorphNotificationManager.shared.isFloatingBannerPresented)
+
+        let model = NotchModel()
+        model.autoHideOnSubmit = true
+        let controller = MorphController(model: model)
+        defer {
+            MorphNotificationManager.shared.dismissFloatingBanner()
+            model.agentRunner.clear()
+            controller.teardown()
+        }
+
+        controller.presentAgentPopup()
+        model.agentRunner.isRunning = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        model.agentRunner.finalAnswer = "Sent the summary email."
+        model.agentRunner.isRunning = false
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
+
+        XCTAssertTrue(model.hasUnreadCompletion)
+        XCTAssertTrue(MorphNotificationManager.shared.isFloatingBannerPresented)
+        XCTAssertEqual(MorphNotificationManager.shared.lastDeliveredNotificationTitle, "Morph — Task Completed")
+        XCTAssertTrue(
+            MorphNotificationManager.shared.lastDeliveredNotificationBody?.contains("Sent the summary email.") ?? false
+        )
+    }
 }

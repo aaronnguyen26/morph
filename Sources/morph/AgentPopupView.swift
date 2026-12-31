@@ -86,7 +86,13 @@ public struct AgentPopupView: View {
             sandboxBrowser.setLivePreviewEnabled((agentRunner.isRunning || isAwaiting) && model.isCommandBarPresented)
         }
         .onExitCommand {
-            dismissPopup()
+            if let controller = MorphController.shared {
+                controller.handleEscapeKey()
+            } else if agentRunner.isRunning {
+                agentRunner.cancel()
+            } else {
+                dismissPopup()
+            }
         }
     }
 

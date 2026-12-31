@@ -152,7 +152,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             // Esc
             if event.keyCode == 53 && flags.isEmpty {
-                self.dismissAgentPopup()
+                self.handleEscapeKey()
                 return true
             }
             // ⌘W
@@ -246,6 +246,22 @@ public final class MorphController: NSObject, NSWindowDelegate {
                 MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
             }
         }
+        MorphNotificationManager.shared.onNotificationAction = { [weak self] actionIdentifier, isSignIn in
+            guard let self else { return }
+            switch actionIdentifier {
+            case MorphNotificationManager.runAgainActionIdentifier:
+                self.presentAgentPopup()
+                self.model.agentRunner.retryLastGoal()
+            case MorphNotificationManager.openVirtualComputerActionIdentifier:
+                self.presentAgentPopup()
+                MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+            default:
+                self.presentAgentPopup()
+                if isSignIn {
+                    MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+                }
+            }
+        }
     }
 
     private func handleRunningTransition(isRunning: Bool) {
@@ -276,7 +292,11 @@ public final class MorphController: NSObject, NSWindowDelegate {
             MorphNotificationManager.shared.notifyTaskFailed(error: error)
         } else {
             let summary = model.agentRunner.finalAnswer ?? "Your task is ready to view."
-            MorphNotificationManager.shared.notifyTaskCompleted(summary: summary)
+            MorphNotificationManager.shared.notifyTaskCompleted(
+                summary: summary,
+                durationSeconds: model.agentRunner.lastDurationSeconds,
+                stepCount: model.agentRunner.steps.count
+            )
         }
     }
 
@@ -449,6 +469,14 @@ public final class MorphController: NSObject, NSWindowDelegate {
             height: currentAgentPopupHeight
         )
         panel.setSpotlightFrame(frame, animate: true)
+    }
+
+    public func handleEscapeKey() {
+        if model.agentRunner.isRunning {
+            model.agentRunner.cancel()
+        } else {
+            dismissAgentPopup()
+        }
     }
 
     public func dismissAgentPopup(restorePreviousApp: Bool = true) {

@@ -186,7 +186,7 @@ final class AgentAutomationTests: XCTestCase {
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
         XCTAssertEqual(defaultNames, expectedDefault)
-        XCTAssertEqual(defaultNames.count, 24)
+        XCTAssertEqual(defaultNames.count, 29)
         XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedDefault.count)
         XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
         XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.legacySandboxBrowserToolNames))
