@@ -33,6 +33,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private var wasInteractiveWindowPresented: Bool = false
     private var didAutoCollapsePreviewForViewer: Bool = false
     private var shouldRestoreSpotlightAfterSettings: Bool = false
+    private var shouldRestoreSpotlightAfterVirtualComputer: Bool = false
     public private(set) var settingsWindow: NSWindow?
 
     public init(model: NotchModel? = nil) {
@@ -312,30 +313,34 @@ public final class MorphController: NSObject, NSWindowDelegate {
         }
     }
 
-    /// Collapses the Spotlight mini-preview when the larger Virtual Computer opens
-    /// and returns the resulting target Spotlight frame for non-overlapping placement.
+    /// Hides the Dynamic Island and collapses its mini-preview when the larger
+    /// Virtual Computer opens so only the Virtual Computer is on screen.
     @discardableResult
     public func prepareForVirtualComputerViewer() -> NSRect? {
+        if isAgentPopupOpen {
+            shouldRestoreSpotlightAfterVirtualComputer = true
+            dismissAgentPopup(restorePreviousApp: false)
+        }
         if model.isBrowserPreviewExpanded {
             model.isBrowserPreviewExpanded = false
             didAutoCollapsePreviewForViewer = true
         }
-        guard isAgentPopupOpen, let frame = resolvedSpotlightFrame() else {
-            return nil
-        }
-        if !panel.isDraggingSpotlight {
-            panel.setSpotlightFrame(frame, animate: true)
-        }
-        return frame
+        return nil
     }
 
-    /// Restores the Spotlight mini-preview if it was auto-collapsed when the
-    /// larger Virtual Computer viewer opened.
+    /// Restores the Dynamic Island and its mini-preview when the larger Virtual
+    /// Computer closes (only if it was open before the viewer appeared).
     public func restorePreviewAfterVirtualComputerViewer() {
-        guard didAutoCollapsePreviewForViewer else { return }
-        didAutoCollapsePreviewForViewer = false
-        if !model.isBrowserPreviewExpanded {
-            model.isBrowserPreviewExpanded = true
+        if didAutoCollapsePreviewForViewer {
+            didAutoCollapsePreviewForViewer = false
+            if !model.isBrowserPreviewExpanded {
+                model.isBrowserPreviewExpanded = true
+            }
+        }
+        if shouldRestoreSpotlightAfterVirtualComputer {
+            shouldRestoreSpotlightAfterVirtualComputer = false
+            presentAgentPopup()
+            return
         }
         syncPanelLayout()
     }
@@ -346,15 +351,17 @@ public final class MorphController: NSObject, NSWindowDelegate {
         guard previous != isPresented else { return }
 
         if isPresented {
+            if isAgentPopupOpen {
+                shouldRestoreSpotlightAfterVirtualComputer = true
+                dismissAgentPopup(restorePreviousApp: false)
+            }
             if model.isBrowserPreviewExpanded {
                 model.isBrowserPreviewExpanded = false
                 didAutoCollapsePreviewForViewer = true
             }
-        } else {
-            restorePreviewAfterVirtualComputerViewer()
             return
         }
-        syncPanelLayout()
+        restorePreviewAfterVirtualComputerViewer()
     }
 
     private func setupClickOutsideMonitor() {
@@ -436,6 +443,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
 
     public func presentAgentPopup() {
         shouldRestoreSpotlightAfterSettings = false
+        shouldRestoreSpotlightAfterVirtualComputer = false
         if !MorphEnvironment.isTestingEnvironment {
             if let frontmost = NSWorkspace.shared.frontmostApplication,
                frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -474,9 +482,19 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public func handleEscapeKey() {
         if model.agentRunner.isRunning {
             model.agentRunner.cancel()
+        } else if !isAgentPopupIdle || hasVirtualComputerPreview {
+            resetToCompactDynamicIsland()
         } else {
             dismissAgentPopup()
         }
+    }
+
+    public func resetToCompactDynamicIsland() {
+        model.agentRunner.clear()
+        MorphSandboxBrowser.shared.clearPreview()
+        model.hasUnreadCompletion = false
+        model.isBrowserPreviewExpanded = true
+        syncPanelLayout()
     }
 
     public func dismissAgentPopup(restorePreviousApp: Bool = true) {
@@ -602,6 +620,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
 
     public func teardown() {
         shouldRestoreSpotlightAfterSettings = false
+        shouldRestoreSpotlightAfterVirtualComputer = false
         if let monitor = clickOutsideMonitor {
             NSEvent.removeMonitor(monitor)
             clickOutsideMonitor = nil

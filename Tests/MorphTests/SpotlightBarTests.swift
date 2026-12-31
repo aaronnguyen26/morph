@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import SwiftUI
 import Carbon.HIToolbox
 @testable import morph
 
@@ -874,9 +875,13 @@ final class SpotlightBarTests: XCTestCase {
         }
 
         XCTAssertFalse(controller.isAgentPopupOpen)
-        MorphNotificationManager.shared.onNotificationActivated?(true)
+        MorphNotificationManager.shared.onNotificationActivated?(false)
         XCTAssertTrue(controller.isAgentPopupOpen)
+        controller.dismissAgentPopup(restorePreviousApp: false)
+
+        MorphNotificationManager.shared.onNotificationActivated?(true)
         XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+        XCTAssertFalse(controller.isAgentPopupOpen)
     }
 
     func testCompletionNotificationsPreferenceDefaultAndGating() {
@@ -1258,7 +1263,45 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertFalse(model.agentRunner.isRunning)
         XCTAssertTrue(controller.isAgentPopupOpen)
 
-        // Second Esc dismisses the panel
+        // Second Esc dismisses the panel (when no steps/answer/preview remain)
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    func testEscapeCollapsesCompletedAnswerAndVirtualComputerToDynamicIslandAlone() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            model.agentRunner.clear()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        controller.presentAgentPopup()
+
+        model.agentRunner.steps = [
+            AgentStepReceipt(stepNumber: 1, toolName: "noca_open", argumentsSummary: "https://calendar.google.com", status: .succeeded)
+        ]
+        model.agentRunner.finalAnswer = "Your Google Calendar is open."
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertGreaterThan(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        let esc = makeKeyEvent(keyCode: UInt16(kVK_Escape), modifiers: [], characters: "\u{1B}")
+
+        // First Esc clears the answer and Virtual Computer preview back to Dynamic Island alone (44pt)
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        // Second Esc dismisses the Dynamic Island
         XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
         XCTAssertFalse(controller.isAgentPopupOpen)
     }
@@ -1290,8 +1333,8 @@ final class SpotlightBarTests: XCTestCase {
             MorphNotificationManager.openVirtualComputerActionIdentifier,
             false
         )
-        XCTAssertTrue(controller.isAgentPopupOpen)
         XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+        XCTAssertFalse(controller.isAgentPopupOpen)
     }
 
     func testBackgroundCompletionDeliversTopRightBannerAndTestNotificationWorks() {
@@ -1337,5 +1380,142 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(
             MorphNotificationManager.shared.lastDeliveredNotificationBody?.contains("Sent the summary email.") ?? false
         )
+    }
+
+    func testExpandingVirtualComputerHidesDynamicIslandAndClosingRestoresIt() async {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(model.isBrowserPreviewExpanded)
+
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(MorphSandboxBrowser.shared.isVirtualComputerVisible)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(model.isBrowserPreviewExpanded)
+
+        // If Dynamic Island was closed before opening Virtual Computer, closing Virtual Computer keeps it closed.
+        controller.dismissAgentPopup(restorePreviousApp: false)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    func testFullUIFlowAndCaptureVerificationArtifacts() async throws {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            MorphNotificationManager.shared.dismissFloatingBanner()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            model.agentRunner.clear()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        controller.presentAgentPopup()
+
+        let captureDir = ProcessInfo.processInfo.environment["MORPH_UI_CAPTURE_DIR"]
+        func saveSnapshot<V: View>(_ view: V, size: CGSize, name: String) {
+            guard let dir = captureDir, !dir.isEmpty else { return }
+            let dirURL = URL(fileURLWithPath: dir, isDirectory: true)
+            try? FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            if let data = MorphSnapshotRenderer.renderPNG(view, size: size, colorScheme: .dark) {
+                try? data.write(to: dirURL.appendingPathComponent(name))
+            }
+        }
+
+        // 1. Idle Dynamic Island (44pt, only forward + settings buttons)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+        saveSnapshot(
+            controller.hostingView.rootView,
+            size: CGSize(width: MorphController.agentPopupWidth, height: controller.currentAgentPopupHeight),
+            name: "01_idle_dynamic_island.png"
+        )
+
+        // 2. Running task with Virtual Computer underneath same Dynamic Island (rock-solid 304pt)
+        model.agentRunner.isRunning = true
+        let initialTop = controller.panel.frame.maxY
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(controller.panel.frame.height, MorphController.agentPopupBrowserExpandedHeight, accuracy: 0.5)
+        XCTAssertEqual(controller.panel.frame.maxY, initialTop, accuracy: 0.5)
+        saveSnapshot(
+            controller.hostingView.rootView,
+            size: CGSize(width: MorphController.agentPopupWidth, height: controller.currentAgentPopupHeight),
+            name: "02_running_with_virtual_computer.png"
+        )
+
+        // 3. Background completion notification (top-right Liquid Glass banner)
+        controller.dismissAgentPopup(restorePreviousApp: false)
+        model.agentRunner.finalAnswer = "Your Google Calendar is open — 2 all-day events this week (Thu Dec 31: New Year's Eve, Fri Jan 1: New Year's Day)."
+        model.agentRunner.isRunning = false
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(MorphNotificationManager.shared.isFloatingBannerPresented)
+        XCTAssertEqual(MorphNotificationManager.shared.lastDeliveredNotificationTitle, "Morph — Task Completed")
+        let bannerView = MorphNotificationBannerView(
+            title: MorphNotificationManager.shared.lastDeliveredNotificationTitle ?? "Morph — Task Completed",
+            body: MorphNotificationManager.shared.lastDeliveredNotificationBody ?? ""
+        )
+        saveSnapshot(
+            bannerView,
+            size: CGSize(width: MorphNotificationManager.bannerWidth, height: MorphNotificationManager.bannerHeight),
+            name: "03_notification_banner.png"
+        )
+
+        // 4. Clicking notification opens completed answer + Virtual Computer
+        MorphNotificationManager.shared.onNotificationActivated?(false)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        saveSnapshot(
+            controller.hostingView.rootView,
+            size: CGSize(width: MorphController.agentPopupWidth, height: controller.currentAgentPopupHeight),
+            name: "04_completed_answer_and_preview.png"
+        )
+
+        // 5. Expanding Virtual Computer hides Dynamic Island; closing restores it
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        // 6. Pressing ESC collapses back to Dynamic Island alone; second ESC dismisses
+        let esc = makeKeyEvent(keyCode: UInt16(kVK_Escape), modifiers: [], characters: "\u{1B}")
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+        saveSnapshot(
+            controller.hostingView.rootView,
+            size: CGSize(width: MorphController.agentPopupWidth, height: controller.currentAgentPopupHeight),
+            name: "05_after_esc_dynamic_island_alone.png"
+        )
+
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
     }
 }

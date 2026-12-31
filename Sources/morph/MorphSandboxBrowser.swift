@@ -129,6 +129,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     public func clearPreview() {
+        isBusy = false
         lastSnapshotImage = nil
         lastSnapshotPath = nil
         currentURL = nil
@@ -2179,6 +2180,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// Clears transient preview state (snapshot image, URL, title, sign-in banner, live status)
     /// without wiping persistent cookies or storage. Safe to call on session reset / clear.
     public func clearPreview() {
+        isBusy = false
         isSignInHandoffPending = false
         signInHandoffURLString = nil
         liveStatusText = ""

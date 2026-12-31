@@ -388,27 +388,27 @@ public final class MorphNotificationManager: NSObject, ObservableObject, UNUserN
     }
 }
 
-private struct MorphNotificationBannerView: View {
-    let title: String
-    let bodyText: String
-    let isSignIn: Bool
-    let isError: Bool
-    let onHoverChange: (Bool) -> Void
-    let onActivate: () -> Void
-    let onDismiss: () -> Void
+public struct MorphNotificationBannerView: View {
+    public let title: String
+    public let bodyText: String
+    public let isSignIn: Bool
+    public let isError: Bool
+    public let onHoverChange: (Bool) -> Void
+    public let onActivate: () -> Void
+    public let onDismiss: () -> Void
 
     @ObservedObject private var theme = MorphTheme.shared
     @State private var isHovering = false
-    @State private var isVisible = false
+    @State private var isVisible = MorphEnvironment.isTestingEnvironment
 
-    init(
+    public init(
         title: String,
         body: String,
-        isSignIn: Bool,
-        isError: Bool,
-        onHoverChange: @escaping (Bool) -> Void,
-        onActivate: @escaping () -> Void,
-        onDismiss: @escaping () -> Void
+        isSignIn: Bool = false,
+        isError: Bool = false,
+        onHoverChange: @escaping (Bool) -> Void = { _ in },
+        onActivate: @escaping () -> Void = {},
+        onDismiss: @escaping () -> Void = {}
     ) {
         self.title = title
         self.bodyText = body
@@ -436,7 +436,7 @@ private struct MorphNotificationBannerView: View {
         return theme.activePillText
     }
 
-    var body: some View {
+    public var body: some View {
         HStack(alignment: .center, spacing: 12) {
             ZStack(alignment: .bottomTrailing) {
                 Circle()
