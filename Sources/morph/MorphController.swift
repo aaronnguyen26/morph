@@ -2,7 +2,7 @@ import Cocoa
 import SwiftUI
 import Combine
 
-/// Controls Morph's Spotlight-style floating bar (`⌘⇧M` / menu bar) for Morph's Second Brain & Agent runner.
+/// Controls Morph's Spotlight-style floating bar (`⌘J` / menu bar) for Morph's Second Brain & Agent runner.
 @MainActor
 public final class MorphController: NSObject, NSWindowDelegate {
     public private(set) static weak var shared: MorphController?
@@ -30,6 +30,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private var clickOutsideMonitor: Any?
     private var wasRunning: Bool = false
     private var wasAwaitingSignIn: Bool = false
+    private var wasInteractiveWindowPresented: Bool = false
+    private var didAutoCollapsePreviewForViewer: Bool = false
+    private var shouldRestoreSpotlightAfterSettings: Bool = false
     public private(set) var settingsWindow: NSWindow?
 
     public init(model: NotchModel? = nil) {
@@ -38,6 +41,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
         Self.shared = self
         self.wasRunning = self.model.agentRunner.isRunning
         self.wasAwaitingSignIn = self.model.agentRunner.isAwaitingSignIn
+        self.wasInteractiveWindowPresented = MorphSandboxBrowser.shared.isInteractiveWindowPresented
         setupPanel()
         setupObservers()
         setupClickOutsideMonitor()
@@ -105,7 +109,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
             let wrappedLines = lines.reduce(0) { partial, line in
                 partial + max(1, Int(ceil(Double(line.count) / 62.0)))
             }
-            let maxAnswerHeight: CGFloat = hasVirtualComputerPreview ? 260 : 358
+            let maxAnswerHeight: CGFloat = MorphSandboxBrowser.shared.isInteractiveWindowPresented
+                ? 140
+                : (hasVirtualComputerPreview ? 260 : 358)
             let estimatedAnswer = min(maxAnswerHeight, max(72, CGFloat(wrappedLines) * 20 + 28))
             height += estimatedAnswer
         }
@@ -116,8 +122,16 @@ public final class MorphController: NSObject, NSWindowDelegate {
         return min(maxAllowed, max(Self.agentPopupCompactHeight, height))
     }
 
+    public static func screenIndex(forMouseLocation mouseLocation: NSPoint, in screenFrames: [NSRect]) -> Int? {
+        screenFrames.firstIndex(where: { NSMouseInRect(mouseLocation, $0, false) })
+    }
+
     public func targetScreen() -> NSScreen? {
-        NSScreen.main ?? NSScreen.screens.first
+        let screens = NSScreen.screens
+        if let index = Self.screenIndex(forMouseLocation: NSEvent.mouseLocation, in: screens.map(\.frame)) {
+            return screens[index]
+        }
+        return NSScreen.main ?? NSScreen.screens.first
     }
 
     private func setupPanel() {
@@ -214,6 +228,13 @@ public final class MorphController: NSObject, NSWindowDelegate {
                 self?.handleAwaitingSignInTransition(isAwaitingSignIn: isAwaitingSignIn)
             }
             .store(in: &cancellables)
+
+        MorphSandboxBrowser.shared.$isInteractiveWindowPresented
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isPresented in
+                self?.handleInteractiveWindowTransition(isPresented: isPresented)
+            }
+            .store(in: &cancellables)
     }
 
     private func configureNotificationActivation() {
@@ -270,6 +291,51 @@ public final class MorphController: NSObject, NSWindowDelegate {
         }
     }
 
+    /// Collapses the Spotlight mini-preview when the larger Virtual Computer opens
+    /// and returns the resulting target Spotlight frame for non-overlapping placement.
+    @discardableResult
+    public func prepareForVirtualComputerViewer() -> NSRect? {
+        if model.isBrowserPreviewExpanded {
+            model.isBrowserPreviewExpanded = false
+            didAutoCollapsePreviewForViewer = true
+        }
+        guard isAgentPopupOpen, let frame = resolvedSpotlightFrame() else {
+            return nil
+        }
+        if !panel.isDraggingSpotlight {
+            panel.setSpotlightFrame(frame, animate: true)
+        }
+        return frame
+    }
+
+    /// Restores the Spotlight mini-preview if it was auto-collapsed when the
+    /// larger Virtual Computer viewer opened.
+    public func restorePreviewAfterVirtualComputerViewer() {
+        guard didAutoCollapsePreviewForViewer else { return }
+        didAutoCollapsePreviewForViewer = false
+        if !model.isBrowserPreviewExpanded {
+            model.isBrowserPreviewExpanded = true
+        }
+        syncPanelLayout()
+    }
+
+    private func handleInteractiveWindowTransition(isPresented: Bool) {
+        let previous = wasInteractiveWindowPresented
+        wasInteractiveWindowPresented = isPresented
+        guard previous != isPresented else { return }
+
+        if isPresented {
+            if model.isBrowserPreviewExpanded {
+                model.isBrowserPreviewExpanded = false
+                didAutoCollapsePreviewForViewer = true
+            }
+        } else {
+            restorePreviewAfterVirtualComputerViewer()
+            return
+        }
+        syncPanelLayout()
+    }
+
     private func setupClickOutsideMonitor() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
         clickOutsideMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
@@ -287,23 +353,46 @@ public final class MorphController: NSObject, NSWindowDelegate {
     /// (clamped to the current screen) if one exists, otherwise the default
     /// centered-near-top position — which is then saved so a subsequent drag has a
     /// baseline to build on. Returns `nil` when no screen is available.
-    private func resolvedSpotlightFrame() -> NSRect? {
-        let screen = currentTargetScreen ?? targetScreen()
-        guard let screen else { return nil }
-        let visible = screen.visibleFrame
-        let width = Self.agentPopupWidth
-        let height = currentAgentPopupHeight
-        if let anchor = model.spotlightAnchorValue {
-            return NotchPanel.frame(forAnchor: anchor, visible: visible, width: width, height: height)
+    public static func resolvedSpotlightFrame(
+        anchor: SpotlightAnchor?,
+        visible: NSRect,
+        screenFrame: NSRect,
+        width: CGFloat,
+        height: CGFloat
+    ) -> (frame: NSRect, updatedAnchor: SpotlightAnchor?) {
+        if let anchor, NotchPanel.isAnchor(anchor, onScreen: screenFrame) {
+            return (
+                NotchPanel.frame(forAnchor: anchor, visible: visible, width: width, height: height),
+                nil
+            )
         }
         let frame = NotchPanel.defaultSpotlightFrame(
             visible: visible,
-            screenFrame: screen.frame,
+            screenFrame: screenFrame,
             width: width,
             height: height
         )
-        model.setSpotlightAnchor(NotchPanel.anchor(from: frame))
-        return frame
+        return (frame, NotchPanel.anchor(from: frame))
+    }
+
+    /// Resolves the Spotlight bar's frame on `targetScreen()`. If the user has a
+    /// persisted anchor on the active monitor, respects it; otherwise centers
+    /// near the top of the active monitor and saves that anchor. Returns `nil`
+    /// when no screen is available.
+    private func resolvedSpotlightFrame() -> NSRect? {
+        let screen = currentTargetScreen ?? targetScreen()
+        guard let screen else { return nil }
+        let resolution = Self.resolvedSpotlightFrame(
+            anchor: model.spotlightAnchorValue,
+            visible: screen.visibleFrame,
+            screenFrame: screen.frame,
+            width: Self.agentPopupWidth,
+            height: currentAgentPopupHeight
+        )
+        if let updatedAnchor = resolution.updatedAnchor {
+            model.setSpotlightAnchor(updatedAnchor)
+        }
+        return resolution.frame
     }
 
     private func syncPanelLayout() {
@@ -325,6 +414,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     public func presentAgentPopup() {
+        shouldRestoreSpotlightAfterSettings = false
         if !MorphEnvironment.isTestingEnvironment {
             if let frontmost = NSWorkspace.shared.frontmostApplication,
                frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -383,6 +473,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
 
     public func presentConnectorsSettings() {
         if isAgentPopupOpen {
+            shouldRestoreSpotlightAfterSettings = true
             dismissAgentPopup(restorePreviousApp: false)
         }
 
@@ -390,9 +481,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
         if let existing = settingsWindow {
             window = existing
         } else {
-            let contentView = ConnectorsSettingsView(agentRunner: model.agentRunner)
-            let hosting = NSHostingView(rootView: contentView)
-            let rect = NSRect(x: 0, y: 0, width: 460, height: 380)
+            let rect = NSRect(x: 0, y: 0, width: 480, height: 600)
             let newWindow = NSWindow(
                 contentRect: rect,
                 styleMask: [.titled, .closable, .miniaturizable],
@@ -401,11 +490,36 @@ public final class MorphController: NSObject, NSWindowDelegate {
             )
             newWindow.title = "Morph Settings"
             newWindow.isReleasedWhenClosed = false
-            newWindow.contentView = hosting
+            newWindow.isOpaque = false
+            newWindow.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.01)
+            newWindow.titlebarAppearsTransparent = true
+            newWindow.appearance = NSAppearance(named: MorphTheme.shared.isDark ? .darkAqua : .aqua)
+            newWindow.delegate = self
+
+            let glassRoot = NSVisualEffectView(frame: NSRect(origin: .zero, size: rect.size))
+            glassRoot.material = .hudWindow
+            glassRoot.blendingMode = .behindWindow
+            glassRoot.state = .active
+            glassRoot.autoresizingMask = [.width, .height]
+
+            let contentView = ConnectorsSettingsView(agentRunner: model.agentRunner)
+            let hosting = NSHostingView(rootView: contentView)
+            hosting.translatesAutoresizingMaskIntoConstraints = false
+            glassRoot.addSubview(hosting)
+            NSLayoutConstraint.activate([
+                hosting.topAnchor.constraint(equalTo: glassRoot.topAnchor),
+                hosting.leadingAnchor.constraint(equalTo: glassRoot.leadingAnchor),
+                hosting.trailingAnchor.constraint(equalTo: glassRoot.trailingAnchor),
+                hosting.bottomAnchor.constraint(equalTo: glassRoot.bottomAnchor)
+            ])
+
+            newWindow.contentView = glassRoot
             newWindow.center()
             self.settingsWindow = newWindow
             window = newWindow
         }
+
+        window.appearance = NSAppearance(named: MorphTheme.shared.isDark ? .darkAqua : .aqua)
 
         if let screen = targetScreen() {
             let visible = screen.visibleFrame
@@ -444,7 +558,21 @@ public final class MorphController: NSObject, NSWindowDelegate {
         }
     }
 
+    @objc public func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === settingsWindow else { return }
+        guard shouldRestoreSpotlightAfterSettings else { return }
+        shouldRestoreSpotlightAfterSettings = false
+        if MorphEnvironment.isTestingEnvironment {
+            presentAgentPopup()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.presentAgentPopup()
+            }
+        }
+    }
+
     public func teardown() {
+        shouldRestoreSpotlightAfterSettings = false
         if let monitor = clickOutsideMonitor {
             NSEvent.removeMonitor(monitor)
             clickOutsideMonitor = nil

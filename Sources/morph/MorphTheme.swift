@@ -76,6 +76,7 @@ public final class MorphTheme: ObservableObject {
         let saved = UserDefaults.standard.string(forKey: kThemeModeKey)
         let initialMode = saved.flatMap(MorphThemeMode.init(rawValue:)) ?? .dark
         self.mode = initialMode
+
         updateEffectiveAppearance()
         observeSystemThemeChanges()
     }
@@ -134,26 +135,26 @@ public final class MorphTheme: ObservableObject {
     
     /// Standard card / panel surface
     public var cardBackground: Color {
-        isDark ? Color.white.opacity(0.055)
-               : Color.black.opacity(0.045)
+        isDark ? Color.white.opacity(0.16)
+               : Color.white.opacity(0.24)
     }
     
     /// Subtle card surface for secondary controls
     public var cardBackgroundSubtle: Color {
-        isDark ? Color.white.opacity(0.035)
-               : Color.black.opacity(0.03)
+        isDark ? Color.white.opacity(0.10)
+               : Color.white.opacity(0.14)
     }
     
     /// Elevated surface for focused / hovered elements
     public var cardBackgroundElevated: Color {
-        isDark ? Color.white.opacity(0.10)
-               : Color.black.opacity(0.08)
+        isDark ? Color.white.opacity(0.22)
+               : Color.white.opacity(0.32)
     }
     
     /// Specular perimeter hairline border
     public var hairlineBorder: Color {
-        isDark ? Color.white.opacity(0.10)
-               : Color.black.opacity(0.09)
+        isDark ? Color.white.opacity(0.12)
+               : Color(red: 0.08, green: 0.085, blue: 0.11).opacity(0.10)
     }
     
     /// Inset separator hairline
@@ -277,5 +278,162 @@ public final class MorphTheme: ObservableObject {
     public var semanticError: Color {
         isDark ? Color(red: 0.90, green: 0.28, blue: 0.30)
                : Color(red: 0.80, green: 0.18, blue: 0.20)
+    }
+
+    // MARK: - Liquid Glass Island Tokens
+
+    /// Vertical padding for rows inside the Dynamic Island and settings cards.
+    public let rowVerticalPadding: CGFloat = 9
+
+    /// Strictly monochrome/neutral surface tint for the Dynamic Island.
+    public var islandSurfaceColor: Color {
+        isDark ? Color(red: 0.075, green: 0.082, blue: 0.118)
+               : Color(red: 0.96, green: 0.965, blue: 0.98)
+    }
+
+    /// Opacity of the Dynamic Island glass surface overlay.
+    public var islandBlurOpacity: Double {
+        isDark ? 0.18 : 0.24
+    }
+
+    /// Monochrome live-activity pulse indicator color.
+    public var liveActivityPulseColor: Color {
+        isDark ? Color.white.opacity(0.85)
+               : Color.black.opacity(0.75)
+    }
+
+    /// Subtle inner top-edge glass sheen without milky haze.
+    public var islandTopSheen: LinearGradient {
+        LinearGradient(
+            stops: [
+                .init(color: Color.white.opacity(isDark ? 0.02 : 0.06), location: 0.0),
+                .init(color: .clear, location: 0.25)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
+    /// Subtle liquid-glass specular rim gradient for the Dynamic Island perimeter.
+    public var islandSpecularRim: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color.white.opacity(isDark ? 0.36 : 0.75),
+                Color.white.opacity(isDark ? 0.12 : 0.25),
+                isDark ? Color.white.opacity(0.06) : Color.black.opacity(0.08)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+}
+
+#if compiler(>=6.2)
+@available(macOS 26.0, *)
+private final class NonInteractiveGlassEffectView: NSGlassEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+#endif
+
+private final class NonInteractiveVisualEffectView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+public struct MorphVisualEffectBlur: NSViewRepresentable {
+    public let material: NSVisualEffectView.Material
+    public let blendingMode: NSVisualEffectView.BlendingMode
+    public let isDark: Bool
+    public let cornerRadius: CGFloat
+    public let preferLightweight: Bool
+
+    public init(
+        material: NSVisualEffectView.Material = .underWindowBackground,
+        blendingMode: NSVisualEffectView.BlendingMode = .behindWindow,
+        isDark: Bool,
+        cornerRadius: CGFloat = 22,
+        preferLightweight: Bool = false
+    ) {
+        self.material = material
+        self.blendingMode = blendingMode
+        self.isDark = isDark
+        self.cornerRadius = cornerRadius
+        self.preferLightweight = preferLightweight
+    }
+
+    public func makeNSView(context: Context) -> NSView {
+        #if compiler(>=6.2)
+        if !preferLightweight, #available(macOS 26.0, *) {
+            let glassView = NonInteractiveGlassEffectView()
+            glassView.style = .clear
+            glassView.tintColor = isDark
+                ? NSColor(red: 0.075, green: 0.082, blue: 0.118, alpha: 0.52)
+                : NSColor(white: 0.98, alpha: 0.45)
+            glassView.cornerRadius = cornerRadius
+            glassView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            return glassView
+        }
+        #endif
+        let view = NonInteractiveVisualEffectView()
+        view.material = material
+        view.blendingMode = blendingMode
+        view.state = .active
+        view.alphaValue = preferLightweight ? 0.65 : 0.42
+        view.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        return view
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {
+        #if compiler(>=6.2)
+        if !preferLightweight, #available(macOS 26.0, *), let glassView = nsView as? NSGlassEffectView {
+            glassView.style = .clear
+            glassView.tintColor = isDark
+                ? NSColor(red: 0.075, green: 0.082, blue: 0.118, alpha: 0.52)
+                : NSColor(white: 0.98, alpha: 0.45)
+            glassView.cornerRadius = cornerRadius
+            glassView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            return
+        }
+        #endif
+        if let effectView = nsView as? NSVisualEffectView {
+            effectView.material = material
+            effectView.blendingMode = blendingMode
+            effectView.state = .active
+            effectView.alphaValue = preferLightweight ? 0.65 : 0.42
+            effectView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        }
+    }
+}
+
+/// Offscreen SwiftUI-to-PNG snapshot renderer for headless visual verification.
+/// Renders via `NSHostingView` and `cacheDisplay(in:to:)` without creating or ordering an `NSWindow`.
+public enum MorphSnapshotRenderer {
+    @MainActor
+    public static func renderPNG<V: View>(
+        _ view: V,
+        size: CGSize,
+        colorScheme: ColorScheme? = nil
+    ) -> Data? {
+        guard size.width > 0, size.height > 0 else { return nil }
+
+        let wrappedView: AnyView
+        if let colorScheme {
+            wrappedView = AnyView(view.preferredColorScheme(colorScheme))
+        } else {
+            wrappedView = AnyView(view)
+        }
+
+        let hostingView = NSHostingView(rootView: wrappedView)
+        hostingView.frame = NSRect(origin: .zero, size: size)
+        if let colorScheme {
+            hostingView.appearance = NSAppearance(named: colorScheme == .dark ? .darkAqua : .aqua)
+        }
+        hostingView.layoutSubtreeIfNeeded()
+
+        let bounds = hostingView.bounds
+        guard let rep = hostingView.bitmapImageRepForCachingDisplay(in: bounds) else {
+            return nil
+        }
+        hostingView.cacheDisplay(in: bounds, to: rep)
+        return rep.representation(using: .png, properties: [:])
     }
 }

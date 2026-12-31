@@ -13,7 +13,8 @@ final class MorphThemeTests: XCTestCase {
     override func tearDown() {
         UserDefaults.standard.removeObject(forKey: "MorphThemeMode")
         MainActor.assumeIsolated {
-            MorphTheme.shared.setMode(.dark)
+            let theme = MorphTheme.shared
+            theme.setMode(.dark)
         }
         super.tearDown()
     }
@@ -85,5 +86,58 @@ final class MorphThemeTests: XCTestCase {
         XCTAssertNotEqual(darkText, lightText)
         XCTAssertNotEqual(darkActivePill, lightActivePill)
         XCTAssertNotEqual(darkActivePillText, lightActivePillText)
+    }
+
+    func testLiquidGlassTokens() {
+        let theme = MorphTheme.shared
+        theme.setMode(.dark)
+
+        XCTAssertEqual(theme.rowVerticalPadding, 9)
+        XCTAssertEqual(theme.islandBlurOpacity, 0.18, accuracy: 0.001)
+        XCTAssertEqual(theme.islandSurfaceColor, Color(red: 0.075, green: 0.082, blue: 0.118))
+        XCTAssertEqual(theme.liveActivityPulseColor, Color.white.opacity(0.85))
+        let darkSurface = theme.islandSurfaceColor
+        let darkCard = theme.cardBackground
+        let darkCardElevated = theme.cardBackgroundElevated
+        let darkHairline = theme.hairlineBorder
+
+        theme.setMode(.light)
+        XCTAssertEqual(theme.liveActivityPulseColor, Color.black.opacity(0.75))
+        XCTAssertEqual(theme.islandBlurOpacity, 0.24, accuracy: 0.001)
+        XCTAssertEqual(theme.islandSurfaceColor, Color(red: 0.96, green: 0.965, blue: 0.98))
+        XCTAssertNotEqual(darkSurface, theme.islandSurfaceColor)
+        XCTAssertNotEqual(darkCard, theme.cardBackground)
+        XCTAssertNotEqual(darkCardElevated, theme.cardBackgroundElevated)
+        XCTAssertNotEqual(darkHairline, theme.hairlineBorder)
+    }
+
+    func testSnapshotRendererProducesValidPNG() {
+        XCTAssertNil(
+            MorphSnapshotRenderer.renderPNG(
+                Color.clear,
+                size: .zero,
+                colorScheme: .dark
+            )
+        )
+
+        let settingsView = ConnectorsSettingsView(agentRunner: AgentRunner())
+        let darkPNG = MorphSnapshotRenderer.renderPNG(
+            settingsView,
+            size: CGSize(width: 480, height: 620),
+            colorScheme: .dark
+        )
+        let lightPNG = MorphSnapshotRenderer.renderPNG(
+            settingsView,
+            size: CGSize(width: 480, height: 620),
+            colorScheme: .light
+        )
+
+        let pngMagic: [UInt8] = [0x89, 0x50, 0x4E, 0x47]
+        XCTAssertNotNil(darkPNG)
+        XCTAssertNotNil(lightPNG)
+        XCTAssertEqual(Array(darkPNG!.prefix(4)), pngMagic)
+        XCTAssertEqual(Array(lightPNG!.prefix(4)), pngMagic)
+        XCTAssertGreaterThan(darkPNG!.count, 1000)
+        XCTAssertGreaterThan(lightPNG!.count, 1000)
     }
 }

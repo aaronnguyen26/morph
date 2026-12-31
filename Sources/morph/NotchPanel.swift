@@ -178,7 +178,7 @@ public final class NotchPanel: NSPanel {
         let anchorFrame = screenFrame ?? visible
         let rawX = floor(anchorFrame.midX - (width / 2))
         let x = min(max(rawX, visible.minX), max(visible.minX, visible.maxX - width))
-        let topGap: CGFloat = 6
+        let topGap: CGFloat = 18
         let y = max(visible.minY + 16, floor(visible.maxY - height - topGap))
         return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
     }
@@ -195,6 +195,14 @@ public final class NotchPanel: NSPanel {
     /// Builds a top-left anchor from a concrete frame (used when the user drags the bar).
     public static func anchor(from frame: NSRect) -> SpotlightAnchor {
         SpotlightAnchor(x: frame.minX.rounded(), top: frame.maxY.rounded())
+    }
+
+    /// Returns `true` when the anchor's top-left corner lies within `screenFrame`.
+    public static func isAnchor(_ anchor: SpotlightAnchor, onScreen screenFrame: NSRect) -> Bool {
+        anchor.x >= screenFrame.minX
+            && anchor.x < screenFrame.maxX
+            && anchor.top > screenFrame.minY
+            && anchor.top <= screenFrame.maxY
     }
 
     /// New window origin after dragging the bar from `startPoint` to `currentPoint`
@@ -217,7 +225,7 @@ public final class NotchPanel: NSPanel {
 
         if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.20
+                context.duration = 0.18
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 context.allowsImplicitAnimation = true
                 self.animator().setFrame(frame, display: true)

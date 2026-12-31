@@ -16,18 +16,26 @@ public struct ConnectorsSettingsView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            morphStatusSection
-            virtualComputerSection
-            appearanceSection
-
-            Spacer(minLength: 0)
-
-            shortcutsFooter
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 16) {
+                morphStatusSection
+                virtualComputerSection
+                appearanceSection
+                shortcutsFooter
+            }
+            .padding(20)
         }
-        .padding(20)
-        .frame(minWidth: 460, idealWidth: 480, minHeight: 450, idealHeight: 470)
-        .background(theme.canvasBackground)
+        .frame(minWidth: 460, idealWidth: 480, minHeight: 520, idealHeight: 620)
+        .background(
+            ZStack {
+                theme.islandSurfaceColor.opacity(theme.islandBlurOpacity)
+                theme.islandTopSheen
+            }
+            .allowsHitTesting(false)
+        )
+        .onExitCommand {
+            MorphController.shared?.settingsWindow?.performClose(nil)
+        }
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
     }
 
@@ -50,7 +58,7 @@ public struct ConnectorsSettingsView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
+                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
             )
         }
     }
@@ -308,22 +316,21 @@ public struct ConnectorsSettingsView: View {
         }
     }
 
-    // MARK: - 3. Appearance Section
+    // MARK: - 3. Appearance & Personalization Studio
 
     private var appearanceSection: some View {
         settingsSection(title: "Appearance") {
-            HStack(spacing: 10) {
-                Image(systemName: "circle.lefthalf.filled")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
-                    .frame(width: 20)
+            miniIslandPreview
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
 
-                Text("Appearance")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(theme.textPrimary)
+            Divider().overlay(theme.hairlineSubtle)
 
-                Spacer()
-
+            settingsPickerRow(
+                icon: "circle.lefthalf.filled",
+                title: "Appearance"
+            ) {
                 Picker(
                     "Appearance",
                     selection: Binding(
@@ -337,12 +344,130 @@ public struct ConnectorsSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 200)
+                .frame(width: 210)
                 .accessibilityLabel("Appearance")
+            }
+
+            Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .frame(width: 20)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Spotlight Position")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                    Text("Recenter the floating bar on your active display")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                }
+
+                Spacer(minLength: 8)
+
+                Button("Reset Bar Position") {
+                    MorphController.shared?.recenterSpotlight()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(theme.inactivePillBackground)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                )
+                .accessibilityIdentifier("settings-reset-bar-position")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
         }
+    }
+
+    private func settingsPickerRow<Control: View>(
+        icon: String,
+        title: String,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .frame(width: 20)
+
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+
+            Spacer()
+
+            control()
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var miniIslandPreview: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(theme.cardBackgroundSubtle)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.hairlineSubtle, lineWidth: 0.5)
+                )
+
+            HStack(spacing: 8) {
+                Text("Ask Morph...")
+                    .font(.system(size: 12.5, weight: .regular))
+                    .foregroundColor(theme.textTertiary)
+
+                Spacer()
+
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(theme.textTertiary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(theme.isDark ? Color.white.opacity(0.10) : Color.black.opacity(0.07))
+                        )
+
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 22, height: 22)
+                        .background(
+                            Circle()
+                                .fill(theme.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05))
+                        )
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(
+                ZStack {
+                    theme.islandSurfaceColor.opacity(theme.isDark ? 0.55 : 0.72)
+                    theme.islandTopSheen
+                }
+                .allowsHitTesting(false)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+            )
+            .shadow(color: theme.windowShadow.opacity(0.35), radius: 10, y: 4)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+        }
+        .accessibilityIdentifier("settings-island-preview")
     }
 
     private var hasFullMacPermissions: Bool {
@@ -363,7 +488,7 @@ public struct ConnectorsSettingsView: View {
     private var shortcutsFooter: some View {
         HStack(spacing: 0) {
             Spacer()
-            Text("⌘⇧M  ·  ⌘,  ·  ⌘W")
+            Text("⌘J  ·  ⌘,  ·  ⌘W")
                 .font(.system(size: 11, weight: .regular))
                 .foregroundColor(theme.textTertiary)
             Spacer()

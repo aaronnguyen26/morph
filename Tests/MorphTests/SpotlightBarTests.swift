@@ -59,7 +59,7 @@ final class SpotlightBarTests: XCTestCase {
         let menu = menuBar.currentMenu
         XCTAssertNotNil(menu)
         let titles = menu?.items.map(\.title) ?? []
-        XCTAssertTrue(titles.contains("Open Morph (⌘⇧M)"))
+        XCTAssertTrue(titles.contains("Open Morph (⌘J)"))
         XCTAssertTrue(titles.contains("Show Virtual Computer"))
         XCTAssertTrue(titles.contains("Quit Morph"))
         XCTAssertFalse(titles.contains { $0.contains("Ollama Offline") })
@@ -67,11 +67,11 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(titles.contains("Morph • Offline"))
 
         // Virtual Computer toggle sits directly below Open Morph
-        if let openIndex = titles.firstIndex(of: "Open Morph (⌘⇧M)"),
+        if let openIndex = titles.firstIndex(of: "Open Morph (⌘J)"),
            let vcIndex = titles.firstIndex(of: "Show Virtual Computer") {
             XCTAssertEqual(vcIndex, openIndex + 1)
         } else {
-            XCTFail("Expected Show Virtual Computer right below Open Morph (⌘⇧M)")
+            XCTFail("Expected Show Virtual Computer right below Open Morph (⌘J)")
         }
 
         // Starting state displays Morph • Starting...
@@ -102,7 +102,7 @@ final class SpotlightBarTests: XCTestCase {
         controller.presentAgentPopup()
         menuBar.rebuildMenu()
         let openTitles = menuBar.currentMenu?.items.map(\.title) ?? []
-        XCTAssertTrue(openTitles.contains("Hide Morph (⌘⇧M)"))
+        XCTAssertTrue(openTitles.contains("Hide Morph (⌘J)"))
     }
 
     func testShortcutManagerConfigureMainMenuAndRemove() {
@@ -146,6 +146,36 @@ final class SpotlightBarTests: XCTestCase {
         override func performClose(_ sender: Any?) {
             didPerformClose = true
         }
+    }
+
+    func testHandleLocalKeyDownCmdJTogglesSpotlightAndCmdShiftMDoesNot() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            ShortcutManager.shared.removeMonitors()
+            controller.teardown()
+        }
+
+        ShortcutManager.shared.configure(model: model, controller: controller)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        let cmdShiftM = makeKeyEvent(
+            keyCode: UInt16(kVK_ANSI_M),
+            modifiers: [.command, .shift],
+            characters: "M"
+        )
+        XCTAssertFalse(ShortcutManager.shared.handleLocalKeyDown(cmdShiftM, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        let cmdJ = makeKeyEvent(
+            keyCode: UInt16(kVK_ANSI_J),
+            modifiers: .command,
+            characters: "j"
+        )
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(cmdJ, keyWindow: controller.panel))
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(cmdJ, keyWindow: controller.panel))
+        XCTAssertFalse(controller.isAgentPopupOpen)
     }
 
     func testShortcutRoutingCommandCommaOpensSettings() {
@@ -450,9 +480,9 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertEqual(frame.height, 44, accuracy: 1)
         // Horizontally centered: (1920 - 460) / 2 = 730.
         XCTAssertEqual(frame.minX, 730, accuracy: 2)
-        // Dynamic Notch Island: anchored 6pt below visible.maxY (1080 - 44 - 6 = 1030).
-        XCTAssertEqual(frame.minY, 1030, accuracy: 2)
-        XCTAssertEqual(frame.maxY, 1074, accuracy: 2)
+        // Dynamic Notch Island: anchored 18pt below visible.maxY (1080 - 44 - 18 = 1018).
+        XCTAssertEqual(frame.minY, 1018, accuracy: 2)
+        XCTAssertEqual(frame.maxY, 1062, accuracy: 2)
     }
 
     func testDefaultSpotlightFrameCentersOnScreenFrameMidXWithMenuBarAndDock() {
@@ -467,9 +497,9 @@ final class SpotlightBarTests: XCTestCase {
         )
         // Centered on screenFrame.midX (756 - 230 = 526), not shifted right by the left Dock.
         XCTAssertEqual(frame.minX, 526, accuracy: 1)
-        // Anchored 6pt below visible.maxY (944 - 44 - 6 = 894).
-        XCTAssertEqual(frame.minY, 894, accuracy: 1)
-        XCTAssertEqual(frame.maxY, 938, accuracy: 1)
+        // Anchored 18pt below visible.maxY (944 - 44 - 18 = 882).
+        XCTAssertEqual(frame.minY, 882, accuracy: 1)
+        XCTAssertEqual(frame.maxY, 926, accuracy: 1)
     }
 
     func testAnchorFrameIsClampedToVisible() {
@@ -689,11 +719,11 @@ final class SpotlightBarTests: XCTestCase {
         ]
         XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
 
-        // Eye toggle opens and hides the larger Virtual Computer cleanly
+        // Eye toggle opens and hides the larger Virtual Computer cleanly, auto-collapsing Spotlight preview
         MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
         XCTAssertTrue(MorphSandboxBrowser.shared.isVirtualComputerVisible)
         XCTAssertTrue(model.hasVirtualComputerPreview)
-        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserCollapsedHeight)
 
         MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
         XCTAssertFalse(MorphSandboxBrowser.shared.isVirtualComputerVisible)
@@ -874,5 +904,298 @@ final class SpotlightBarTests: XCTestCase {
         // Re-enabling restores true.
         UserDefaults.standard.set(true, forKey: key)
         XCTAssertTrue(MorphNotificationManager.isCompletionNotificationsEnabled)
+    }
+
+    func testOpeningVirtualComputerAutoCollapsesPreviewAndRestoresOnClose() async {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        XCTAssertTrue(model.isBrowserPreviewExpanded)
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(true)
+        XCTAssertFalse(model.isBrowserPreviewExpanded)
+
+        // Allow RunLoop.main Combine sink to sync transition state
+        try? await Task.sleep(nanoseconds: 30_000_000)
+
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertTrue(model.isBrowserPreviewExpanded)
+    }
+
+    func testSettingsRestoresSpotlightOnCloseOnlyWhenPreviouslyOpen() {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        // Spotlight open -> Settings collapses it -> closing Settings restores Spotlight.
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        controller.presentConnectorsSettings()
+        XCTAssertFalse(controller.isAgentPopupOpen)
+        XCTAssertNotNil(controller.settingsWindow)
+        XCTAssertTrue(controller.settingsWindow?.styleMask.contains(.closable) == true)
+        XCTAssertTrue(controller.settingsWindow?.styleMask.contains(.miniaturizable) == true)
+        let closeBtn = controller.settingsWindow?.standardWindowButton(.closeButton)
+        let minBtn = controller.settingsWindow?.standardWindowButton(.miniaturizeButton)
+        XCTAssertTrue(closeBtn?.isEnabled == true)
+        XCTAssertTrue(minBtn?.isEnabled == true)
+
+        // Verify contentView is an NSVisualEffectView hosting NSHostingView (never click-blocking glass)
+        let rootView = controller.settingsWindow?.contentView
+        XCTAssertTrue(rootView is NSVisualEffectView)
+        XCTAssertFalse(rootView?.subviews.isEmpty ?? true)
+        if let rootBounds = rootView?.bounds {
+            let centerHit = rootView?.hitTest(NSPoint(x: rootBounds.midX, y: rootBounds.midY))
+            XCTAssertNotNil(centerHit)
+        }
+
+        closeBtn?.performClick(nil)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        // Spotlight closed -> Settings opens -> closing Settings does NOT open Spotlight.
+        controller.dismissAgentPopup()
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        controller.presentConnectorsSettings()
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        controller.settingsWindow?.close()
+        XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    func testMultiMonitorTargetScreenAndResolvedSpotlightFrame() throws {
+        let primaryScreen = NSRect(x: 0, y: 0, width: 1512, height: 982)
+        let primaryVisible = NSRect(x: 0, y: 0, width: 1512, height: 944)
+        let secondaryScreen = NSRect(x: 1512, y: 0, width: 2560, height: 1440)
+        let secondaryVisible = NSRect(x: 1512, y: 0, width: 2560, height: 1415)
+
+        // Mouse on secondary monitor selects secondary screen index.
+        XCTAssertEqual(
+            MorphController.screenIndex(
+                forMouseLocation: NSPoint(x: 2000, y: 800),
+                in: [primaryScreen, secondaryScreen]
+            ),
+            1
+        )
+        XCTAssertEqual(
+            MorphController.screenIndex(
+                forMouseLocation: NSPoint(x: 500, y: 500),
+                in: [primaryScreen, secondaryScreen]
+            ),
+            0
+        )
+
+        // Anchor saved on primary monitor must center on secondary monitor instead of clamping to left edge.
+        let primaryResolution = MorphController.resolvedSpotlightFrame(
+            anchor: nil,
+            visible: primaryVisible,
+            screenFrame: primaryScreen,
+            width: MorphController.agentPopupWidth,
+            height: MorphController.agentPopupCompactHeight
+        )
+        let primaryAnchor = try XCTUnwrap(primaryResolution.updatedAnchor)
+        XCTAssertTrue(NotchPanel.isAnchor(primaryAnchor, onScreen: primaryScreen))
+        XCTAssertFalse(NotchPanel.isAnchor(primaryAnchor, onScreen: secondaryScreen))
+
+        let secondaryResolution = MorphController.resolvedSpotlightFrame(
+            anchor: primaryAnchor,
+            visible: secondaryVisible,
+            screenFrame: secondaryScreen,
+            width: MorphController.agentPopupWidth,
+            height: MorphController.agentPopupCompactHeight
+        )
+        // Centered on secondaryScreen: 1512 + (2560 - 460) / 2 = 2562, NOT clamped to 1512.
+        XCTAssertEqual(secondaryResolution.frame.minX, 2562, accuracy: 1)
+        XCTAssertEqual(secondaryResolution.frame.maxY, 1397, accuracy: 1)
+        XCTAssertNotNil(secondaryResolution.updatedAnchor)
+    }
+
+    // MARK: - Liquid Glass Specular Dynamic Island Actions
+
+    func testTypingSubmitTriggersRunningLiveActivityAndClearResetsIdle() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            model.agentRunner.clear()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        let workflow = NotchModel.defaultQuickWorkflows[0]
+        let prefill = model.applyQuickWorkflow(workflow)
+        XCTAssertEqual(model.selectedWorkflowID, workflow.id)
+        let typedGoal = prefill + "top AI news today"
+
+        _ = model.agentRunner.submit(goal: typedGoal)
+        XCTAssertTrue(model.agentRunner.isRunning)
+        XCTAssertEqual(model.agentRunner.currentPhaseLabel, "Thinking")
+        XCTAssertFalse(model.agentRunner.formattedElapsedTime.isEmpty)
+        XCTAssertTrue(model.liveActivityElapsedText.hasPrefix("Thinking · "))
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertFalse(controller.isAgentPopupIdle)
+        XCTAssertTrue(controller.hasVirtualComputerPreview)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+
+        model.agentRunner.clear()
+        XCTAssertFalse(model.agentRunner.isRunning)
+        XCTAssertEqual(model.agentRunner.currentPhaseLabel, "")
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 44)
+    }
+
+    func testStepProgressionCompactHeightStabilityCompletionAndClear() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            model.agentRunner.clear()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        controller.presentAgentPopup()
+        model.agentRunner.isRunning = true
+
+        let stepsToRun = [
+            AgentStepReceipt(stepNumber: 1, toolName: "noca_open", argumentsSummary: "https://example.com", status: .succeeded),
+            AgentStepReceipt(stepNumber: 2, toolName: "noca_browser_extract", argumentsSummary: "main_article", status: .succeeded),
+            AgentStepReceipt(stepNumber: 3, toolName: "noca_file_write", argumentsSummary: "summary.md", status: .succeeded)
+        ]
+
+        for step in stepsToRun {
+            model.agentRunner.steps.append(step)
+            XCTAssertFalse(model.isAgentPopupIdle)
+            XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+            XCTAssertLessThan(controller.currentAgentPopupHeight, MorphController.agentPopupExpandedHeight)
+        }
+
+        model.agentRunner.finalAnswer = "Extracted the article and wrote summary.md."
+        model.agentRunner.isRunning = false
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertNotNil(model.agentRunner.finalAnswer)
+        XCTAssertGreaterThan(controller.currentAgentPopupHeight, MorphController.agentPopupCompactHeight)
+
+        model.agentRunner.clear()
+        XCTAssertTrue(model.agentRunner.steps.isEmpty)
+        XCTAssertNil(model.agentRunner.finalAnswer)
+        XCTAssertNil(model.agentRunner.errorMessage)
+        XCTAssertFalse(model.agentRunner.isRunning)
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 44)
+    }
+
+    func testSignInHandoffTransitionsToCompletionAndClear() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            model.agentRunner.clear()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        controller.presentAgentPopup()
+        model.agentRunner.isRunning = true
+        model.agentRunner.isAwaitingSignIn = true
+
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertTrue(controller.hasVirtualComputerPreview)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupBrowserExpandedHeight + MorphController.agentPopupSignInBannerHeight
+        )
+
+        model.isBrowserPreviewExpanded = false
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupBrowserCollapsedHeight + MorphController.agentPopupSignInBannerHeight
+        )
+
+        model.isBrowserPreviewExpanded = true
+        model.agentRunner.resumeAfterSignIn()
+        XCTAssertFalse(model.agentRunner.isAwaitingSignIn)
+
+        model.agentRunner.finalAnswer = "Signed in and finished checking inbox."
+        model.agentRunner.isRunning = false
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertEqual(model.agentRunner.finalAnswer, "Signed in and finished checking inbox.")
+
+        model.agentRunner.clear()
+        XCTAssertTrue(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 44)
+    }
+
+    func testErrorStateCompactHeightAndRetryClearsError() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            model.agentRunner.clear()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        controller.presentAgentPopup()
+
+        _ = model.agentRunner.submit(goal: "Check calendar")
+        model.agentRunner.cancel()
+        model.agentRunner.steps = []
+        model.agentRunner.finalAnswer = nil
+        model.agentRunner.errorMessage = "Request timed out."
+
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupErrorCompactHeight)
+        XCTAssertLessThan(controller.currentAgentPopupHeight, MorphController.agentPopupExpandedHeight)
+
+        model.agentRunner.retryLastGoal()
+        XCTAssertNil(model.agentRunner.errorMessage)
+        XCTAssertTrue(model.agentRunner.isRunning)
+        XCTAssertEqual(model.agentRunner.currentPhaseLabel, "Thinking")
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
     }
 }

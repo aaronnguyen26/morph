@@ -18,6 +18,21 @@ public struct SpotlightAnchor: Codable, Equatable, Sendable {
     }
 }
 
+/// A concise, non-technical quick workflow chip shown in the idle Spotlight bar.
+public struct QuickWorkflow: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let icon: String
+    public let prompt: String
+
+    public init(id: String, title: String, icon: String, prompt: String) {
+        self.id = id
+        self.title = title
+        self.icon = icon
+        self.prompt = prompt
+    }
+}
+
 /// Minimal state model for Morph's Spotlight-style floating bar and Morph agent runner.
 @MainActor
 public final class NotchModel: ObservableObject {
@@ -25,9 +40,37 @@ public final class NotchModel: ObservableObject {
     public static let agentPopupIdleHeight: CGFloat = 44
     public static let expandedPopupHeight: CGFloat = 416
 
+    public static let defaultQuickWorkflows: [QuickWorkflow] = [
+        QuickWorkflow(
+            id: "research",
+            title: "Research",
+            icon: "magnifyingglass",
+            prompt: "Research "
+        ),
+        QuickWorkflow(
+            id: "draft",
+            title: "Draft",
+            icon: "square.and.pencil",
+            prompt: "Draft "
+        ),
+        QuickWorkflow(
+            id: "summarize",
+            title: "Summarize",
+            icon: "text.alignleft",
+            prompt: "Summarize "
+        ),
+        QuickWorkflow(
+            id: "automate",
+            title: "Automate",
+            icon: "sparkles",
+            prompt: "Automate "
+        )
+    ]
+
     @Published public var isCommandBarPresented: Bool = false
     @Published public var isBrowserPreviewExpanded: Bool = true
     @Published public var hasUnreadCompletion: Bool = false
+    @Published public var selectedWorkflowID: String?
     @Published public var autoHideOnSubmit: Bool = false {
         didSet {
             guard !MorphEnvironment.isTestingEnvironment else { return }
@@ -164,6 +207,26 @@ public final class NotchModel: ObservableObject {
 
     public var agentPopupHeight: CGFloat {
         isAgentPopupIdle ? Self.compactPopupHeight : Self.expandedPopupHeight
+    }
+
+    /// Concise Dynamic Island live-activity status combining phase and elapsed time.
+    public var liveActivityElapsedText: String {
+        let phase = agentRunner.currentPhaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let elapsed = agentRunner.formattedElapsedTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !phase.isEmpty && !elapsed.isEmpty {
+            return "\(phase) · \(elapsed)"
+        }
+        if !phase.isEmpty {
+            return phase
+        }
+        return elapsed
+    }
+
+    /// Selects a quick workflow chip and returns its prefill prompt text.
+    @discardableResult
+    public func applyQuickWorkflow(_ workflow: QuickWorkflow) -> String {
+        selectedWorkflowID = workflow.id
+        return workflow.prompt
     }
 
     public func toggleTheme() {
