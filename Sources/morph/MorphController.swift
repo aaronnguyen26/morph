@@ -182,6 +182,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
             }
         )
         let hostingView = NSHostingView(rootView: popupView)
+        hostingView.sizingOptions = []
         hostingView.frame = NSRect(origin: .zero, size: initialFrame.size)
         hostingView.autoresizingMask = [.width, .height]
         self.hostingView = hostingView

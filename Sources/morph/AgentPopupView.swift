@@ -12,15 +12,11 @@ public struct AgentPopupView: View {
     @State private var promptText: String = ""
     @State private var lastSubmittedGoal: String = ""
     @State private var isHoveringMiniComputer: Bool = false
-    @State private var isHoveringLiveBar: Bool = false
     @State private var isHoveringSettingsButton: Bool = false
-    @State private var isHoveringBackgroundButton: Bool = false
-    @State private var isHoveringStopButton: Bool = false
     @State private var isHoveringSubmitButton: Bool = false
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
     @State private var copiedAnswer: Bool = false
-    @State private var isPulseActive: Bool = false
     @State private var copyResetTask: Task<Void, Never>?
     @State private var focusTask: Task<Void, Never>?
     @FocusState private var isPromptFocused: Bool
@@ -161,76 +157,8 @@ public struct AgentPopupView: View {
 
     // MARK: - Command Bar
 
-    @ViewBuilder
     private var commandBar: some View {
-        if agentRunner.isRunning
-            && agentRunner.pendingApproval == nil
-            && !agentRunner.isAwaitingSignIn
-            && (agentRunner.errorMessage?.isEmpty ?? true) {
-            liveActivityCommandBar
-        } else {
-            promptCommandBar
-        }
-    }
-
-    private var liveStatusSummary: String {
-        if let activeStep = agentRunner.steps.last(where: { $0.status == .running }) {
-            let label = AgentToolRegistry.humanReadableLabel(for: activeStep.toolName)
-            let summary = activeStep.summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            return summary.isEmpty ? "\(label)..." : "\(label) — \(summary)"
-        }
-        let phase = agentRunner.currentPhaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !phase.isEmpty {
-            return phase.hasSuffix("...") ? phase : "\(phase)..."
-        }
-        return "Working..."
-    }
-
-    private var liveActivityCommandBar: some View {
-        let primaryTextColor = theme.isDark
-            ? Color(red: 0.961, green: 0.961, blue: 0.969)
-            : theme.textPrimary
-
-        return HStack(spacing: 10) {
-            Circle()
-                .fill(theme.liveActivityPulseColor)
-                .frame(width: 6, height: 6)
-                .shadow(color: theme.liveActivityPulseColor.opacity(0.65), radius: 5, x: 0, y: 0)
-                .scaleEffect(isPulseActive ? 1.15 : 0.82)
-                .opacity(isPulseActive ? 1.0 : 0.55)
-                .onAppear {
-                    isPulseActive = false
-                    withAnimation(.easeInOut(duration: 0.95).repeatForever(autoreverses: true)) {
-                        isPulseActive = true
-                    }
-                }
-
-            Text(liveStatusSummary)
-                .font(.system(size: 14.5, weight: .regular))
-                .foregroundColor(primaryTextColor)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-            HStack(spacing: 6) {
-                if isHoveringLiveBar {
-                    backgroundPillButton
-                    stopButton(primaryTextColor: primaryTextColor)
-                }
-
-                settingsButton
-            }
-        }
-        .padding(.leading, 18)
-        .padding(.trailing, 8)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringLiveBar = hovering
-            }
-        }
-        .background(SpotlightDragHandle())
-        .accessibilityIdentifier("spotlight-live-activity-pill")
+        promptCommandBar
     }
 
     private var promptCommandBar: some View {
@@ -264,33 +192,7 @@ public struct AgentPopupView: View {
             }
 
             HStack(spacing: 6) {
-                if !isIdle {
-                    backgroundPillButton
-                }
-
-                if agentRunner.isRunning {
-                    stopButton(primaryTextColor: primaryTextColor)
-                } else if !isIdle && !hasPromptText {
-                    Button {
-                        clearSession()
-                    } label: {
-                        Text("Clear")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(theme.isDark ? Color.white.opacity(0.13) : theme.inactivePillBackground)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help("Clear results")
-                    .accessibilityIdentifier("spotlight-clear-button")
-                } else {
-                    submitButton(hasPromptText: hasPromptText)
-                }
-
+                submitButton(hasPromptText: hasPromptText)
                 settingsButton
             }
             .padding(.leading, 8)
@@ -302,35 +204,9 @@ public struct AgentPopupView: View {
         .background(SpotlightDragHandle())
     }
 
-    private func stopButton(primaryTextColor: Color) -> some View {
-        Button {
-            agentRunner.cancel()
-        } label: {
-            Image(systemName: "stop.fill")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(primaryTextColor)
-                .frame(width: 28, height: 28)
-                .background(
-                    Circle()
-                        .fill(
-                            theme.isDark
-                            ? (isHoveringStopButton ? Color.white.opacity(0.24) : Color.white.opacity(0.16))
-                            : (isHoveringStopButton ? theme.semanticError.opacity(0.28) : theme.semanticError.opacity(0.16))
-                        )
-                )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringStopButton = hovering
-            }
-        }
-        .help("Stop Morph (⌘.)")
-        .accessibilityIdentifier("spotlight-stop-button")
-    }
-
     private func submitButton(hasPromptText: Bool) -> some View {
-        Button {
+        let isEnabled = hasPromptText && !agentRunner.isRunning
+        return Button {
             submitPrompt()
         } label: {
             let activeFill = theme.isDark
@@ -348,17 +224,17 @@ public struct AgentPopupView: View {
 
             Image(systemName: "arrow.up")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundColor(hasPromptText ? activeArrow : emptyArrow)
+                .foregroundColor(isEnabled ? activeArrow : emptyArrow)
                 .frame(width: 28, height: 28)
                 .background(
                     Circle()
-                        .fill(hasPromptText ? activeFill : emptyFill)
+                        .fill(isEnabled ? activeFill : emptyFill)
                 )
-                .opacity(hasPromptText ? 1.0 : 0.35)
-                .animation(.easeInOut(duration: 0.16), value: hasPromptText)
+                .opacity(isEnabled ? 1.0 : 0.35)
+                .animation(.easeInOut(duration: 0.16), value: isEnabled)
         }
         .buttonStyle(.plain)
-        .disabled(!hasPromptText)
+        .disabled(!isEnabled)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.14)) {
                 isHoveringSubmitButton = hovering
@@ -399,34 +275,6 @@ public struct AgentPopupView: View {
         .help("Settings (⌘,)")
         .accessibilityLabel("Settings")
         .accessibilityIdentifier("spotlight-settings-button")
-    }
-
-    private var backgroundPillButton: some View {
-        Button {
-            dismissPopup()
-        } label: {
-            Text("Background")
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(theme.isDark ? Color(red: 0.961, green: 0.961, blue: 0.969) : theme.textPrimary)
-                .padding(.horizontal, 11)
-                .frame(height: 26)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            theme.isDark
-                            ? (isHoveringBackgroundButton ? Color.white.opacity(0.20) : Color.white.opacity(0.13))
-                            : (isHoveringBackgroundButton ? theme.elevatedHoverBackground : theme.inactivePillBackground)
-                        )
-                )
-        }
-        .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeInOut(duration: 0.14)) {
-                isHoveringBackgroundButton = hovering
-            }
-        }
-        .help("Continue in background (Esc)")
-        .accessibilityIdentifier("spotlight-background-button")
     }
 
     // MARK: - Backend Status Strip
@@ -548,15 +396,6 @@ public struct AgentPopupView: View {
         }
     }
 
-    private func clearSession() {
-        agentRunner.clear()
-        promptText = ""
-        lastSubmittedGoal = ""
-        isApprovalExpanded = false
-        isErrorExpanded = false
-        isPromptFocused = true
-    }
-
     /// Dismisses the Spotlight bar without cancelling an active background Morph task.
     private func dismissPopup() {
         if let controller = MorphController.shared {
@@ -571,13 +410,6 @@ public struct AgentPopupView: View {
     private var activeContent: some View {
         let hasAnswer = !(agentRunner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         return VStack(spacing: 0) {
-            if !agentRunner.steps.isEmpty && (agentRunner.isRunning || !hasAnswer) {
-                stepReceiptsRow
-                if agentRunner.pendingApproval != nil || agentRunner.errorMessage != nil || shouldShowMiniBrowserBar || hasAnswer {
-                    Divider().overlay(theme.hairlineSubtle)
-                }
-            }
-
             if let approval = agentRunner.pendingApproval {
                 inlineApprovalRow(approval)
                 if agentRunner.errorMessage != nil || shouldShowMiniBrowserBar || hasAnswer {
@@ -608,66 +440,6 @@ public struct AgentPopupView: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .top)
-    }
-
-    private var stepReceiptsRow: some View {
-        let recentSteps = Array(agentRunner.steps.suffix(3))
-        return VStack(alignment: .leading, spacing: 4) {
-            ForEach(recentSteps) { step in
-                HStack(spacing: 8) {
-                    stepStatusIcon(step.status)
-                    Text(AgentToolRegistry.humanReadableLabel(for: step.toolName))
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(theme.textPrimary)
-                        .lineLimit(1)
-
-                    if !step.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(step.summary)
-                            .font(.system(size: 11.5))
-                            .foregroundColor(theme.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    if let ms = step.durationMs, ms > 0 {
-                        Text(ms >= 1000 ? String(format: "%.1fs", Double(ms) / 1000.0) : "\(ms)ms")
-                            .font(.system(size: 10.5))
-                            .monospacedDigit()
-                            .foregroundColor(theme.textTertiary)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, theme.rowVerticalPadding)
-        .accessibilityIdentifier("spotlight-step-receipts")
-    }
-
-    @ViewBuilder
-    private func stepStatusIcon(_ status: AgentStepStatus) -> some View {
-        switch status {
-        case .running:
-            ProgressView()
-                .controlSize(.mini)
-                .frame(width: 12, height: 12)
-        case .succeeded:
-            Image(systemName: "checkmark")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundColor(theme.textSecondary)
-                .frame(width: 12, height: 12)
-        case .failed, .denied:
-            Image(systemName: "xmark")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundColor(theme.semanticError)
-                .frame(width: 12, height: 12)
-        case .pendingApproval:
-            Image(systemName: "exclamationmark.shield")
-                .font(.system(size: 9.5, weight: .semibold))
-                .foregroundColor(theme.semanticWarning)
-                .frame(width: 12, height: 12)
-        }
     }
 
     private var shouldShowMiniBrowserBar: Bool {
@@ -904,7 +676,7 @@ public struct AgentPopupView: View {
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .frame(height: 208)
+                .frame(minHeight: 110, maxHeight: 208)
                 .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                 .overlay(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)

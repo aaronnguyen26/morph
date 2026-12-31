@@ -18,6 +18,7 @@ public final class NotchPanel: NSPanel {
     /// this is set so animated height changes never drift the persisted anchor.
     public private(set) var isProgrammaticallyUpdatingFrame: Bool = false
     private var frameUpdateGeneration: Int = 0
+    private var activeTargetFrame: NSRect?
 
     /// Movement (points) before a press in a drag zone becomes a drag.
     public static let dragThreshold: CGFloat = 4
@@ -178,7 +179,7 @@ public final class NotchPanel: NSPanel {
         let anchorFrame = screenFrame ?? visible
         let rawX = floor(anchorFrame.midX - (width / 2))
         let x = min(max(rawX, visible.minX), max(visible.minX, visible.maxX - width))
-        let topGap: CGFloat = 18
+        let topGap = min(max(18, floor(visible.height * 0.213)), max(18, visible.height - height - 16))
         let y = max(visible.minY + 16, floor(visible.maxY - height - topGap))
         return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
     }
@@ -218,10 +219,14 @@ public final class NotchPanel: NSPanel {
     /// Places the Spotlight bar at an explicit frame (already resolved and clamped by
     /// the controller). Animates the move/resize while the bar is visible.
     public func setSpotlightFrame(_ frame: NSRect, animate: Bool = false) {
+        if isProgrammaticallyUpdatingFrame && activeTargetFrame == frame {
+            return
+        }
         guard self.frame != frame else { return }
         frameUpdateGeneration += 1
         let generation = frameUpdateGeneration
         isProgrammaticallyUpdatingFrame = true
+        activeTargetFrame = frame
 
         if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
             NSAnimationContext.runAnimationGroup({ context in
@@ -233,12 +238,14 @@ public final class NotchPanel: NSPanel {
                 Task { @MainActor [weak self] in
                     guard let self, self.frameUpdateGeneration == generation else { return }
                     self.isProgrammaticallyUpdatingFrame = false
+                    self.activeTargetFrame = nil
                 }
             })
         } else {
             self.setFrame(frame, display: true)
             if self.frameUpdateGeneration == generation {
                 self.isProgrammaticallyUpdatingFrame = false
+                self.activeTargetFrame = nil
             }
         }
     }

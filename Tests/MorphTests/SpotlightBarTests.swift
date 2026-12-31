@@ -480,9 +480,9 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertEqual(frame.height, 44, accuracy: 1)
         // Horizontally centered: (1920 - 460) / 2 = 730.
         XCTAssertEqual(frame.minX, 730, accuracy: 2)
-        // Dynamic Notch Island: anchored 18pt below visible.maxY (1080 - 44 - 18 = 1018).
-        XCTAssertEqual(frame.minY, 1018, accuracy: 2)
-        XCTAssertEqual(frame.maxY, 1062, accuracy: 2)
+        // Dynamic Notch Island: anchored ~21.3% below visible.maxY (1080 - 44 - 230 = 806).
+        XCTAssertEqual(frame.minY, 806, accuracy: 2)
+        XCTAssertEqual(frame.maxY, 850, accuracy: 2)
     }
 
     func testDefaultSpotlightFrameCentersOnScreenFrameMidXWithMenuBarAndDock() {
@@ -497,9 +497,9 @@ final class SpotlightBarTests: XCTestCase {
         )
         // Centered on screenFrame.midX (756 - 230 = 526), not shifted right by the left Dock.
         XCTAssertEqual(frame.minX, 526, accuracy: 1)
-        // Anchored 18pt below visible.maxY (944 - 44 - 18 = 882).
-        XCTAssertEqual(frame.minY, 882, accuracy: 1)
-        XCTAssertEqual(frame.maxY, 926, accuracy: 1)
+        // Anchored ~21.3% below visible.maxY (944 - 44 - 201 = 699, maxY = 743).
+        XCTAssertEqual(frame.minY, 699, accuracy: 1)
+        XCTAssertEqual(frame.maxY, 743, accuracy: 1)
     }
 
     func testAnchorFrameIsClampedToVisible() {
@@ -1011,8 +1011,9 @@ final class SpotlightBarTests: XCTestCase {
             height: MorphController.agentPopupCompactHeight
         )
         // Centered on secondaryScreen: 1512 + (2560 - 460) / 2 = 2562, NOT clamped to 1512.
+        // Anchored ~21.3% below secondaryVisible.maxY (1415 - floor(1415 * 0.213) = 1114).
         XCTAssertEqual(secondaryResolution.frame.minX, 2562, accuracy: 1)
-        XCTAssertEqual(secondaryResolution.frame.maxY, 1397, accuracy: 1)
+        XCTAssertEqual(secondaryResolution.frame.maxY, 1114, accuracy: 1)
         XCTAssertNotNil(secondaryResolution.updatedAnchor)
     }
 
@@ -1197,5 +1198,43 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertEqual(model.agentRunner.currentPhaseLabel, "Thinking")
         XCTAssertFalse(model.isAgentPopupIdle)
         XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+    }
+
+    func testHostingViewDisablesWindowResizingAndPanelFrameStaysStableDuringSteps() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            model.agentRunner.clear()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        XCTAssertEqual(controller.hostingView.sizingOptions, [])
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        controller.presentAgentPopup()
+        let initialTop = controller.panel.frame.maxY
+
+        model.agentRunner.isRunning = true
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        let runningFrame = controller.panel.frame
+        XCTAssertEqual(runningFrame.maxY, initialTop, accuracy: 0.5)
+        XCTAssertEqual(runningFrame.height, MorphController.agentPopupBrowserExpandedHeight, accuracy: 0.5)
+
+        for i in 1...4 {
+            model.agentRunner.steps.append(
+                AgentStepReceipt(stepNumber: i, toolName: "noca_click", argumentsSummary: "item_\(i)", status: .succeeded)
+            )
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            XCTAssertEqual(controller.panel.frame, runningFrame)
+        }
     }
 }
