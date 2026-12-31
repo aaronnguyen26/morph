@@ -78,12 +78,19 @@ public struct AgentPopupView: View {
             isApprovalExpanded = false
         }
         .onChange(of: agentRunner.isRunning) { _, isRunning in
-            // Refresh the virtual-computer preview continuously while the
-            // agent works (or awaits sign-in) and Spotlight is visible.
-            sandboxBrowser.setLivePreviewEnabled((isRunning || agentRunner.isAwaitingSignIn) && model.isCommandBarPresented)
+            sandboxBrowser.setLivePreviewEnabled(
+                ((isRunning && model.hasVirtualComputerPreview) || agentRunner.isAwaitingSignIn) && model.isCommandBarPresented
+            )
         }
         .onChange(of: agentRunner.isAwaitingSignIn) { _, isAwaiting in
-            sandboxBrowser.setLivePreviewEnabled((agentRunner.isRunning || isAwaiting) && model.isCommandBarPresented)
+            sandboxBrowser.setLivePreviewEnabled(
+                ((agentRunner.isRunning && model.hasVirtualComputerPreview) || isAwaiting) && model.isCommandBarPresented
+            )
+        }
+        .onChange(of: model.hasVirtualComputerPreview) { _, hasPreview in
+            sandboxBrowser.setLivePreviewEnabled(
+                ((agentRunner.isRunning && hasPreview) || agentRunner.isAwaitingSignIn) && model.isCommandBarPresented
+            )
         }
         .onExitCommand {
             if let controller = MorphController.shared {
@@ -105,7 +112,7 @@ public struct AgentPopupView: View {
             } else if agentRunner.backendState.isReady {
                 agentRunner.touchLauncherActivity()
             }
-            sandboxBrowser.setLivePreviewEnabled(agentRunner.isRunning || agentRunner.isAwaitingSignIn)
+            sandboxBrowser.setLivePreviewEnabled((agentRunner.isRunning && model.hasVirtualComputerPreview) || agentRunner.isAwaitingSignIn)
             focusTask?.cancel()
             focusTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 50_000_000)
@@ -435,6 +442,8 @@ public struct AgentPopupView: View {
                 if hasAnswer {
                     Divider().overlay(theme.hairlineSubtle)
                 }
+            } else if model.shouldShowDirectAnswerRunningRow {
+                directAnswerRunningRow
             }
 
             if let answer = agentRunner.finalAnswer,
@@ -452,39 +461,27 @@ public struct AgentPopupView: View {
         model.hasVirtualComputerPreview
     }
 
+    private var directAnswerRunningRow: some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .frame(width: 14, height: 14)
+
+            Text(model.liveActivityElapsedText.isEmpty ? "Thinking..." : model.liveActivityElapsedText)
+                .font(.system(size: 12, weight: .medium))
+                .monospacedDigit()
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
+
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 38)
+        .accessibilityIdentifier("spotlight-direct-answer-running")
+    }
+
     private var miniBrowserCard: some View {
         let displayURL = sandboxBrowser.displayURLString
-        let cleanHost: String? = {
-            guard !sandboxBrowser.isShowingHomeScreen,
-                  let raw = sandboxBrowser.currentURL,
-                  let host = URL(string: raw)?.host?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !host.isEmpty else {
-                return nil
-            }
-            return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }()
-
-        let titleText: String = {
-            if !sandboxBrowser.isShowingHomeScreen,
-               let title = sandboxBrowser.pageTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !title.isEmpty,
-               title != "Morph Virtual Computer" {
-                return title
-            }
-            if let cleanHost {
-                return cleanHost
-            }
-            return "Virtual Computer"
-        }()
-
-        let subtitleDomain: String? = {
-            guard let cleanHost,
-                  cleanHost.caseInsensitiveCompare(titleText) != .orderedSame else {
-                return nil
-            }
-            return cleanHost
-        }()
-
         let isPausedForSignIn = agentRunner.isAwaitingSignIn
             || sandboxBrowser.needsUserSignIn
             || sandboxBrowser.isSignInHandoffPending
@@ -503,7 +500,6 @@ public struct AgentPopupView: View {
             return ""
         }()
 
-        let isLiveActive = sandboxBrowser.isLivePreviewActive || sandboxBrowser.isBusy || (agentRunner.isRunning && !isPausedForSignIn)
         let hasPreviewFrame = (sandboxBrowser.lastSnapshotImage != nil && !sandboxBrowser.isShowingHomeScreen)
             || agentRunner.isRunning
             || sandboxBrowser.isBusy
@@ -511,79 +507,23 @@ public struct AgentPopupView: View {
             || sandboxBrowser.isVirtualComputerVisible
 
         return VStack(alignment: .leading, spacing: 8) {
-            // Clean Dots / Claude Duet header: live status indicator + page title/domain + prominent Eye toggle + collapse chevron.
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    if sandboxBrowser.isBusy && !isPausedForSignIn {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .frame(width: 10, height: 10)
-                    } else {
-                        Circle()
-                            .fill(isLiveActive ? theme.textPrimary : theme.textTertiary)
-                            .frame(width: 6, height: 6)
-                    }
-
-                    Text(titleText)
+            if !model.isBrowserPreviewExpanded {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(theme.textPrimary)
+                        .frame(width: 6, height: 6)
+                    Text("Virtual Computer")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(theme.textPrimary)
-                        .lineLimit(1)
-
-                    if let subtitleDomain {
-                        Text(subtitleDomain)
-                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
-                            .foregroundColor(theme.textTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
+                    Spacer()
                 }
-
-                Spacer(minLength: 8)
-
-                Button {
+                .frame(height: 26)
+                .contentShape(Rectangle())
+                .onTapGesture {
                     sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
-                } label: {
-                    Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(sandboxBrowser.isVirtualComputerVisible ? theme.activePillText : theme.textSecondary)
-                        .frame(width: 22, height: 22)
-                        .background(
-                            Circle()
-                                .fill(sandboxBrowser.isVirtualComputerVisible ? theme.activePillBackground : theme.inactivePillBackground)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(sandboxBrowser.isVirtualComputerVisible
-                      ? "Minimize Virtual Computer"
-                      : "Expand Virtual Computer")
-                .accessibilityLabel(sandboxBrowser.isVirtualComputerVisible
-                                    ? "Minimize Virtual Computer"
-                                    : "Expand Virtual Computer")
-                .accessibilityIdentifier("miniComputerEyeButton")
-
-                if hasPreviewFrame {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            model.isBrowserPreviewExpanded.toggle()
-                        }
-                    } label: {
-                        Image(systemName: model.isBrowserPreviewExpanded ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(theme.textSecondary)
-                            .frame(width: 22, height: 22)
-                            .background(
-                                Circle()
-                                    .fill(theme.inactivePillBackground)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .help(model.isBrowserPreviewExpanded ? "Collapse Virtual Computer preview" : "Expand Virtual Computer preview")
                 }
             }
-            .frame(height: 24)
 
-            // Framed 16:10 live miniature Virtual Computer screen viewport.
-            // Only hovering and clicking the Eye symbol opens the larger Virtual Computer window.
             if model.isBrowserPreviewExpanded && hasPreviewFrame {
                 ZStack {
                     theme.canvasSecondary
@@ -649,37 +589,6 @@ public struct AgentPopupView: View {
                             }
                         }
                     }
-
-                    if isHoveringMiniComputer {
-                        Button {
-                            sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: sandboxBrowser.isVirtualComputerVisible ? "eye.fill" : "eye")
-                                    .font(.system(size: 12, weight: .semibold))
-                                Text(sandboxBrowser.isVirtualComputerVisible ? "Minimize" : "Expand")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                            }
-                            .foregroundColor(theme.activePillText)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(theme.activePillBackground.opacity(0.92))
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(theme.hairlineBorder, lineWidth: 1)
-                            )
-                            .shadow(color: theme.windowShadow.opacity(0.35), radius: 8, y: 3)
-                        }
-                        .buttonStyle(.plain)
-                        .help(sandboxBrowser.isVirtualComputerVisible
-                              ? "Minimize Virtual Computer"
-                              : "Expand Virtual Computer")
-                        .accessibilityIdentifier("miniComputerHoverEyeButton")
-                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
-                    }
                 }
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 110, maxHeight: 208)
@@ -688,10 +597,9 @@ public struct AgentPopupView: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(theme.hairlineBorder, lineWidth: 1)
                 )
-                .onHover { hovering in
-                    withAnimation(.easeInOut(duration: 0.14)) {
-                        isHoveringMiniComputer = hovering
-                    }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    sandboxBrowser.setVirtualComputerVisible(!sandboxBrowser.isVirtualComputerVisible)
                 }
                 .accessibilityIdentifier("miniComputerViewport")
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))

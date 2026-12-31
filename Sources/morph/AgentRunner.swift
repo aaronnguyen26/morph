@@ -85,6 +85,108 @@ public struct AgentApprovalRequest: Identifiable, Sendable, Equatable {
 
 // MARK: - Model Router
 
+public enum TaskExecutionMode: String, Codable, Equatable, Sendable {
+    case directAnswer
+    case backgroundVirtualComputer
+    case virtualComputer
+}
+
+public enum TaskClassifier: Sendable {
+    private static let explicitVirtualComputerUIPhrases: [String] = [
+        "virtual computer",
+        "virtual browser",
+        "virtual terminal",
+        "virtual clipboard",
+        "~/.morph/node",
+        "morph node",
+        "open the browser",
+        "open browser",
+        "in the browser",
+        "in browser",
+        "web browser",
+        "open website",
+        "open the website",
+        "open site",
+        "open the site",
+        "open url",
+        "visit the site",
+        "visit the website",
+        "visit the page",
+        "navigate to ",
+        "go to the website",
+        "go to the site",
+        "go to the page",
+        "fill out the form",
+        "submit the form",
+        "log in to",
+        "login to",
+        "sign in to",
+        "browser snapshot",
+        "sandbox terminal",
+        "sandbox file",
+        "isolated terminal",
+        "isolated workspace"
+    ]
+
+    private static let backgroundVirtualComputerPhrases: [String] = [
+        "search the web",
+        "search online",
+        "look up online",
+        "web search",
+        "search google",
+        "google for",
+        "on the web",
+        "webpage",
+        "web page",
+        "website",
+        "web app",
+        "top ai news",
+        "latest news",
+        "current news"
+    ]
+
+    private static let interactiveWebActionPattern = "^\\s*(open|visit|browse|navigate|go to)\\b[^\\n]*(https?://|www\\.|localhost:\\d+|\\b[a-z0-9-]+\\.(com|org|net|io|dev|ai|edu|gov|co|app|xyz)(?:/|\\b))"
+
+    private static let backgroundWebServicePattern = "\\b(check|open|read|send|search|compose|reply|summarize)\\b[^.?!\\n]{0,30}\\b(gmail|youtube|wikipedia|github|reddit|hacker news|amazon|google docs|google sheets|google drive)\\b"
+
+    private static let backgroundResearchPattern = "^\\s*(research|scrape)\\s+"
+
+    private static let urlOrDomainPattern = "(https?://|www\\.|localhost:\\d+|\\b[a-z0-9-]+\\.(com|org|net|io|dev|ai|edu|gov|co|app|xyz)(?:/|\\b))"
+
+    public static func classify(goal: String) -> TaskExecutionMode {
+        let trimmed = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .directAnswer }
+        let lower = trimmed.lowercased()
+
+        if explicitVirtualComputerUIPhrases.contains(where: { lower.contains($0) }) {
+            return .virtualComputer
+        }
+
+        if lower.range(of: interactiveWebActionPattern, options: .regularExpression) != nil {
+            return .virtualComputer
+        }
+
+        if lower.range(of: "^\\s*browse\\s+\\S+", options: .regularExpression) != nil {
+            return .virtualComputer
+        }
+
+        if backgroundVirtualComputerPhrases.contains(where: { lower.contains($0) }) {
+            return .backgroundVirtualComputer
+        }
+
+        if lower.range(of: urlOrDomainPattern, options: .regularExpression) != nil {
+            return .backgroundVirtualComputer
+        }
+
+        if lower.range(of: backgroundWebServicePattern, options: .regularExpression) != nil
+            || lower.range(of: backgroundResearchPattern, options: .regularExpression) != nil {
+            return .backgroundVirtualComputer
+        }
+
+        return .directAnswer
+    }
+}
+
 public enum ModelRouter: Sendable {
     /// Selects the preferred local model, prioritizing configured Muse models first.
     public static func selectModel(
@@ -231,6 +333,7 @@ public final class AgentRunner: ObservableObject {
     @Published public var isOllamaReachable: Bool = false
     @Published public var isRunning: Bool = false
     @Published public var isAwaitingSignIn: Bool = false
+    @Published public var taskExecutionMode: TaskExecutionMode = .directAnswer
     @Published public private(set) var runStartedAt: Date?
     @Published public private(set) var currentPhaseLabel: String = ""
     @Published public private(set) var lastDurationSeconds: TimeInterval?
@@ -534,6 +637,11 @@ public final class AgentRunner: ObservableObject {
         runStartedAt = Date()
         lastDurationSeconds = nil
         currentPhaseLabel = "Thinking"
+        let classifiedMode = TaskClassifier.classify(goal: trimmedGoal)
+        taskExecutionMode = classifiedMode
+        if classifiedMode != .virtualComputer {
+            MorphSandboxBrowser.shared.clearPreview()
+        }
         isRunning = true
         touchLauncherActivity()
 
@@ -566,6 +674,7 @@ public final class AgentRunner: ObservableObject {
         errorMessage = nil
         pendingApproval = nil
         isAwaitingSignIn = false
+        taskExecutionMode = .directAnswer
         guiInteractionYieldAttempts = 0
         runStartedAt = nil
         lastDurationSeconds = nil
@@ -829,8 +938,24 @@ public final class AgentRunner: ObservableObject {
             tools.append(Self.dispatchSubtasksTool)
         }
         let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
+        let activeMode = isCurrentRootRun() ? taskExecutionMode : TaskClassifier.classify(goal: goal)
         let basePrompt = Self.systemPrompt(allowUserDesktop: allowUserDesktop)
-        let initialUserContent = memoryContext.map { "[Context from memory]\n\($0)\n\nUser request: \(goal)" } ?? goal
+        let modeLine: String = {
+            switch activeMode {
+            case .directAnswer:
+                return "[Task mode: Direct Answer — answer directly in the Answer section without Virtual Computer tools unless strictly required]"
+            case .backgroundVirtualComputer:
+                return "[Task mode: Background Lookup — gather the needed information and present the result concisely in the Answer section]"
+            case .virtualComputer:
+                return "[Task mode: Virtual Computer — use Virtual Computer tools as needed and summarize observed results in the Answer section]"
+            }
+        }()
+        let initialUserContent: String = {
+            if let memoryContext {
+                return "[Context from memory]\n\(memoryContext)\n\(modeLine)\n\nUser request: \(goal)"
+            }
+            return "\(modeLine)\n\nUser request: \(goal)"
+        }()
         var messages: [OllamaChatMessage] = [
             OllamaChatMessage(role: "system", content: basePrompt),
             OllamaChatMessage(role: "user", content: initialUserContent)
@@ -1223,11 +1348,7 @@ public final class AgentRunner: ObservableObject {
                     }
                 } else {
                     if isCurrentRootRun() {
-                        if Self.isVerificationTool(toolName: toolName, arguments: args) {
-                            currentPhaseLabel = "Verifying"
-                        } else {
-                            currentPhaseLabel = "Using Virtual Computer"
-                        }
+                        currentPhaseLabel = Self.phaseLabel(forToolName: toolName, arguments: args)
                     }
                     if Self.isGUIInteractionTool(toolName, arguments: args) {
                         guiInteractionYieldAttempts += 1
@@ -2003,8 +2124,43 @@ public final class AgentRunner: ObservableObject {
         }
     }
 
+    public static func isVirtualComputerTool(_ toolName: String) -> Bool {
+        AgentToolRegistry.nocaVirtualComputerToolNames.contains(toolName)
+            || AgentToolRegistry.legacySandboxBrowserToolNames.contains(toolName)
+    }
+
+    public static func phaseLabel(forToolName toolName: String, arguments: [String: JSONValue] = [:]) -> String {
+        if isVerificationTool(toolName: toolName, arguments: arguments) {
+            return "Verifying"
+        }
+        if isVirtualComputerTool(toolName) {
+            return "Using Virtual Computer"
+        }
+        if toolName == "brain_recall" || toolName == "brain_list" {
+            return "Searching Memory"
+        }
+        if toolName.hasPrefix("brain_") {
+            return "Updating Memory"
+        }
+        if toolName == "run_shell" {
+            return "Running Command"
+        }
+        if toolName == "read_screen_vision" || toolName == "get_screen_context" {
+            return "Reading Screen"
+        }
+        if toolName == "delegate_subtask" || toolName == "dispatch_subtasks" {
+            return "Running Subtask"
+        }
+        return "Working"
+    }
+
     public static func systemPrompt(allowUserDesktop: Bool = false) -> String {
         let nocaEnabled = NOCAStore.shared.snapshotConfig().enabled
+        let modeGuidance = """
+        Task classification & output mode:
+        - Direct Answer tasks (technical Q&A, code, math, reasoning, writing, Second Brain, or non-GUI local CLI via `run_shell`): answer directly and technically in your final response (the Answer section) WITHOUT calling Virtual Computer tools (`noca_*` / `browser_*`).
+        - Virtual Computer tasks (live web browsing, web apps, or isolated `~/.morph/node` terminal/file execution): Virtual Computer tools remain available whenever genuinely required; verify mutations once and summarize observed results concisely in the Answer section.
+        """
         if allowUserDesktop {
             let virtualComputerLine = nocaEnabled
                 ? "- **Virtual Computer tasks** (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`): use for web browsing, research, Gmail in the sandbox, or isolated tasks inside Morph's mini-computer (`~/.morph/node`)."
@@ -2013,6 +2169,8 @@ public final class AgentRunner: ObservableObject {
             You are Morph, an autonomous local macOS assistant running locally on your Mac with full control over both the user's Mac and your private Virtual Computer.
 
             Choose the right surface autonomously for each task—NEVER say you cannot launch a Mac app, access local files, or control the user's Mac:
+
+            \(modeGuidance)
             - **Host Mac tasks**:
               - Launch or focus any Mac application (e.g., Polar, Safari, Finder, Terminal, Notes) using `open_app`.
               - Open URLs in a named real browser using `open_url` (or interact with the main browser via `read_browser_page`, `main_browser_click`, `main_browser_type`).
@@ -2050,6 +2208,8 @@ public final class AgentRunner: ObservableObject {
         You are Morph, an autonomous local macOS agent running locally on your Mac.
         ALL browser, UI, mouse, and typing actions happen ONLY inside your isolated Virtual Computer (`MorphSandboxBrowser` + `~/.morph/node`).
         NEVER touch the user's real screen, move the mouse, type on the host desktop, open apps like Polar/Safari/Mail.app, or access the host clipboard.
+
+        \(modeGuidance)
 
         Tool routing:
         \(virtualWorkflow)

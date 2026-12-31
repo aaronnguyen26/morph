@@ -705,8 +705,19 @@ final class SpotlightBarTests: XCTestCase {
         // Idle: 44pt
         XCTAssertEqual(controller.currentAgentPopupHeight, 44)
 
-        // Running (even before first snapshot arrives): shows compact mini-computer height (no 416pt empty void)
+        // Running direct-answer task: shows compact direct-answer status strip without Virtual Computer preview
+        model.agentRunner.taskExecutionMode = .directAnswer
         model.agentRunner.isRunning = true
+        XCTAssertFalse(model.isAgentPopupIdle)
+        XCTAssertFalse(model.hasVirtualComputerPreview)
+        XCTAssertTrue(model.shouldShowDirectAnswerRunningRow)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupCompactHeight + MorphController.agentPopupDirectRunningHeight
+        )
+
+        // Running Virtual Computer task (even before first snapshot arrives): shows compact mini-computer height (no 416pt empty void)
+        model.agentRunner.taskExecutionMode = .virtualComputer
         XCTAssertFalse(model.isAgentPopupIdle)
         XCTAssertTrue(model.hasVirtualComputerPreview)
         XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
@@ -774,6 +785,7 @@ final class SpotlightBarTests: XCTestCase {
 
         // Start a run while Spotlight is presented, then send to background.
         controller.presentAgentPopup()
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         XCTAssertFalse(model.hasUnreadCompletion)
@@ -1059,8 +1071,11 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(model.liveActivityElapsedText.hasPrefix("Thinking · "))
         XCTAssertFalse(model.isAgentPopupIdle)
         XCTAssertFalse(controller.isAgentPopupIdle)
-        XCTAssertTrue(controller.hasVirtualComputerPreview)
-        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupCompactHeight + MorphController.agentPopupDirectRunningHeight
+        )
 
         model.agentRunner.clear()
         XCTAssertFalse(model.agentRunner.isRunning)
@@ -1088,6 +1103,7 @@ final class SpotlightBarTests: XCTestCase {
             baseURL: MuseBackend.defaultBaseURL.absoluteString
         )
         controller.presentAgentPopup()
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
 
         let stepsToRun = [
@@ -1137,6 +1153,7 @@ final class SpotlightBarTests: XCTestCase {
             baseURL: MuseBackend.defaultBaseURL.absoluteString
         )
         controller.presentAgentPopup()
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
         model.agentRunner.isAwaitingSignIn = true
 
@@ -1202,7 +1219,11 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(model.agentRunner.isRunning)
         XCTAssertEqual(model.agentRunner.currentPhaseLabel, "Thinking")
         XCTAssertFalse(model.isAgentPopupIdle)
-        XCTAssertEqual(controller.currentAgentPopupHeight, MorphController.agentPopupBrowserExpandedHeight)
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupCompactHeight + MorphController.agentPopupDirectRunningHeight
+        )
     }
 
     func testHostingViewDisablesWindowResizingAndPanelFrameStaysStableDuringSteps() {
@@ -1228,6 +1249,7 @@ final class SpotlightBarTests: XCTestCase {
         controller.presentAgentPopup()
         let initialTop = controller.panel.frame.maxY
 
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
         let runningFrame = controller.panel.frame
@@ -1254,6 +1276,7 @@ final class SpotlightBarTests: XCTestCase {
 
         ShortcutManager.shared.configure(model: model, controller: controller)
         controller.presentAgentPopup()
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
 
         let esc = makeKeyEvent(keyCode: UInt16(kVK_Escape), modifiers: [], characters: "\u{1B}")
@@ -1366,6 +1389,7 @@ final class SpotlightBarTests: XCTestCase {
         }
 
         controller.presentAgentPopup()
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.03))
         XCTAssertFalse(controller.isAgentPopupOpen)
@@ -1457,6 +1481,7 @@ final class SpotlightBarTests: XCTestCase {
         )
 
         // 2. Running task with Virtual Computer underneath same Dynamic Island (rock-solid 304pt)
+        model.agentRunner.taskExecutionMode = .virtualComputer
         model.agentRunner.isRunning = true
         let initialTop = controller.panel.frame.maxY
         try? await Task.sleep(nanoseconds: 30_000_000)
@@ -1517,5 +1542,117 @@ final class SpotlightBarTests: XCTestCase {
 
         XCTAssertTrue(ShortcutManager.shared.handleLocalKeyDown(esc, keyWindow: controller.panel))
         XCTAssertFalse(controller.isAgentPopupOpen)
+    }
+
+    // MARK: - Task Classification & Direct-Answer Routing
+
+    func testTaskClassifierRoutesTechnicalAndDirectQueriesToDirectAnswer() {
+        let directQueries = [
+            "What is the time complexity of quicksort?",
+            "Explain how Swift actors prevent data races",
+            "Write a Python function to parse JSONL",
+            "Compare REST vs GraphQL",
+            "Run git status in my repo",
+            "Remember that my local API port is 8080",
+            "Draft a technical RFC for caching",
+            "Summarize the CAP theorem"
+        ]
+        for query in directQueries {
+            XCTAssertEqual(
+                TaskClassifier.classify(goal: query),
+                .directAnswer,
+                "Expected directAnswer for: \(query)"
+            )
+        }
+    }
+
+    func testTaskClassifierRoutesWebAndVirtualComputerQueriesToVirtualComputer() {
+        let virtualComputerQueries = [
+            "Open https://example.com and summarize it",
+            "Open the virtual computer",
+            "Navigate to localhost:3000",
+            "Fill out the form on example.org",
+            "Browse github.com/apple/swift"
+        ]
+        for query in virtualComputerQueries {
+            XCTAssertEqual(
+                TaskClassifier.classify(goal: query),
+                .virtualComputer,
+                "Expected virtualComputer for: \(query)"
+            )
+        }
+
+        let backgroundQueries = [
+            "Check my Gmail inbox",
+            "Research top AI news today",
+            "Summarize https://example.com",
+            "Search the web for Swift 6 concurrency changes"
+        ]
+        for query in backgroundQueries {
+            XCTAssertEqual(
+                TaskClassifier.classify(goal: query),
+                .backgroundVirtualComputer,
+                "Expected backgroundVirtualComputer for: \(query)"
+            )
+        }
+    }
+
+    func testDirectAnswerRunHidesVirtualComputerUnlessEscalated() {
+        MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+        MorphSandboxBrowser.shared.clearPreview()
+
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            model.agentRunner.clear()
+            MorphSandboxBrowser.shared.setVirtualComputerVisible(false)
+            MorphSandboxBrowser.shared.clearPreview()
+            controller.teardown()
+        }
+
+        model.agentRunner.backendState = .ready(
+            backendName: "Muse",
+            modelDisplayName: "Muse Glimmer",
+            baseURL: MuseBackend.defaultBaseURL.absoluteString
+        )
+        controller.presentAgentPopup()
+
+        _ = model.agentRunner.submit(goal: "Check my Gmail inbox")
+        XCTAssertEqual(model.agentRunner.taskExecutionMode, .backgroundVirtualComputer)
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+        XCTAssertTrue(model.shouldShowDirectAnswerRunningRow)
+        XCTAssertEqual(
+            controller.currentAgentPopupHeight,
+            MorphController.agentPopupCompactHeight + MorphController.agentPopupDirectRunningHeight
+        )
+
+        // Background noca_open steps must NOT pop up the Virtual Computer UI unless sign-in is required
+        model.agentRunner.steps.append(
+            AgentStepReceipt(stepNumber: 1, toolName: "noca_open", argumentsSummary: "https://mail.google.com", status: .succeeded)
+        )
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+
+        // Once finished, only the notch + Answer are shown (no Virtual Computer card)
+        model.agentRunner.finalAnswer = "You have 1 new security alert email."
+        model.agentRunner.isRunning = false
+        XCTAssertFalse(controller.hasVirtualComputerPreview)
+        XCTAssertFalse(model.shouldShowDirectAnswerRunningRow)
+
+        // If sign-in IS required, Virtual Computer UI appears so the user can authenticate
+        model.agentRunner.isAwaitingSignIn = true
+        XCTAssertTrue(controller.hasVirtualComputerPreview)
+    }
+
+    func testPhaseLabelsAndSystemPromptReflectTaskExecutionMode() {
+        XCTAssertEqual(AgentRunner.phaseLabel(forToolName: "run_shell"), "Running Command")
+        XCTAssertEqual(AgentRunner.phaseLabel(forToolName: "brain_recall"), "Searching Memory")
+        XCTAssertEqual(AgentRunner.phaseLabel(forToolName: "brain_remember"), "Updating Memory")
+        XCTAssertEqual(AgentRunner.phaseLabel(forToolName: "read_screen_vision"), "Verifying")
+        XCTAssertEqual(AgentRunner.phaseLabel(forToolName: "noca_open"), "Using Virtual Computer")
+
+        let prompt = AgentRunner.systemPrompt(allowUserDesktop: false)
+        XCTAssertTrue(prompt.contains("Direct Answer tasks"))
+        XCTAssertTrue(prompt.contains("Answer section"))
+        XCTAssertTrue(prompt.contains("Virtual Computer tools remain available"))
     }
 }

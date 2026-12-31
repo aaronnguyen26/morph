@@ -167,16 +167,23 @@ public final class NotchModel: ObservableObject {
         isSignInHandoffPending: Bool,
         isInteractiveWindowPresented: Bool,
         isAwaitingSignIn: Bool = false,
-        isRunning: Bool = false
+        isRunning: Bool = false,
+        taskExecutionMode: TaskExecutionMode = .virtualComputer
     ) -> Bool {
-        if isRunning || isBusy || needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented || isAwaitingSignIn {
+        if needsUserSignIn || isSignInHandoffPending || isInteractiveWindowPresented || isAwaitingSignIn {
             return true
         }
-        if lastSnapshotImage != nil && !isShowingHomeScreen {
+        guard taskExecutionMode == .virtualComputer else {
+            return false
+        }
+        if isRunning || isBusy {
             return true
         }
         let hasVirtualComputerStep = steps.contains {
-            $0.toolName.hasPrefix("noca_") || $0.toolName.hasPrefix("browser_")
+            AgentRunner.isVirtualComputerTool($0.toolName)
+        }
+        if lastSnapshotImage != nil && !isShowingHomeScreen {
+            return true
         }
         if hasVirtualComputerStep,
            !isShowingHomeScreen,
@@ -188,7 +195,6 @@ public final class NotchModel: ObservableObject {
         return false
     }
 
-    /// Shared Virtual Computer preview state for Spotlight layout and rendering.
     public var hasVirtualComputerPreview: Bool {
         let sandbox = MorphSandboxBrowser.shared
         return Self.hasVirtualComputerPreview(
@@ -201,8 +207,15 @@ public final class NotchModel: ObservableObject {
             isSignInHandoffPending: sandbox.isSignInHandoffPending,
             isInteractiveWindowPresented: sandbox.isInteractiveWindowPresented,
             isAwaitingSignIn: agentRunner.isAwaitingSignIn,
-            isRunning: agentRunner.isRunning
+            isRunning: agentRunner.isRunning,
+            taskExecutionMode: agentRunner.taskExecutionMode
         )
+    }
+
+    public var shouldShowDirectAnswerRunningRow: Bool {
+        agentRunner.isRunning
+            && !hasVirtualComputerPreview
+            && (agentRunner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
     }
 
     public var agentPopupHeight: CGFloat {

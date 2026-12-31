@@ -137,7 +137,7 @@ if grep -qF 'public static let agentPopupWidth: CGFloat = 460' "Sources/morph/Mo
    && grep -qF 'func setVirtualComputerVisible(_ visible: Bool)' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'func setLivePreviewEnabled(_ enabled: Bool)' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'sandboxBrowser.setLivePreviewEnabled' "Sources/morph/AgentPopupView.swift" \
-   && grep -qF '"eye"' "Sources/morph/AgentPopupView.swift" \
+   && grep -qF 'miniComputerViewport' "Sources/morph/AgentPopupView.swift" \
    && grep -qF 'public var enabled: Bool = true' "Sources/morph/NOCA.swift" \
    && grep -qF '"Morph Virtual Computer"' "Sources/morph/MorphSandboxBrowser.swift" \
    && grep -qF 'func beginSignInHandoff()' "Sources/morph/MorphSandboxBrowser.swift" \

@@ -12,12 +12,13 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public static let agentPopupCollapsedHeight: CGFloat = 44
     public static let agentPopupOfflineBannerHeight: CGFloat = 40
     public static let agentPopupErrorCompactHeight: CGFloat = 126
-    public static let agentPopupMiniComputerCardHeight: CGFloat = 260
+    public static let agentPopupMiniComputerCardHeight: CGFloat = 228
     public static let agentPopupMiniComputerCollapsedHeight: CGFloat = 46
     public static let agentPopupSignInBannerHeight: CGFloat = 44
     public static let agentPopupExpandedHeight: CGFloat = 416
     public static let agentPopupBrowserCollapsedHeight: CGFloat = 90
-    public static let agentPopupBrowserExpandedHeight: CGFloat = 304
+    public static let agentPopupBrowserExpandedHeight: CGFloat = 272
+    public static let agentPopupDirectRunningHeight: CGFloat = 38
     public static let agentPopupMaxWithPreviewHeight: CGFloat = 622
 
     public let model: NotchModel
@@ -103,6 +104,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
             if isPausedForSignIn {
                 height += Self.agentPopupSignInBannerHeight
             }
+        } else if model.shouldShowDirectAnswerRunningRow {
+            height += Self.agentPopupDirectRunningHeight
         }
 
         if !trimmedAnswer.isEmpty {
