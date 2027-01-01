@@ -8,6 +8,7 @@ public struct ConnectorsSettingsView: View {
     @ObservedObject private var theme = MorphTheme.shared
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
     @ObservedObject private var notificationManager = MorphNotificationManager.shared
+    @ObservedObject private var profileStore = MorphProfileStore.shared
     @ObservedObject private var agentRunner: AgentRunner
     @AppStorage("morph.autoHideOnSubmit") private var autoHideOnSubmit: Bool = false
     @AppStorage("morph.completionNotificationsEnabled") private var completionNotificationsEnabled: Bool = true
@@ -20,6 +21,7 @@ public struct ConnectorsSettingsView: View {
     public var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 16) {
+                profileSection
                 morphStatusSection
                 virtualComputerSection
                 appearanceSection
@@ -63,6 +65,258 @@ public struct ConnectorsSettingsView: View {
                     .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
             )
         }
+    }
+
+    // MARK: - 0. Profile Section
+
+    private var profileSection: some View {
+        let signedInAccounts = profileStore.accounts.filter(\.isSignedIn)
+        return settingsSection(title: "Profile") {
+            if signedInAccounts.isEmpty {
+                googleSignInPromptRow
+            } else {
+                ForEach(Array(signedInAccounts.enumerated()), id: \.element.id) { index, account in
+                    if index > 0 {
+                        Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+                    }
+                    profileAccountRow(account, totalCount: signedInAccounts.count)
+                }
+
+                Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+
+                HStack(spacing: 10) {
+                    Image(systemName: "plus.circle")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 20)
+
+                    Text("Add another Google account")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        profileStore.beginGoogleBrowserSignIn()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("Add Account")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(theme.inactivePillBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("settings-profile-add-account")
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+            }
+
+            if profileStore.isSigningInInBrowser {
+                Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 20)
+                    Text("Complete Google Sign-In in your browser tab — Morph will update automatically.")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("Cancel") {
+                        profileStore.cancelPendingBrowserSignIn()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+            }
+
+            if let error = profileStore.lastErrorMessage, !error.isEmpty {
+                Divider().overlay(theme.hairlineSubtle).padding(.leading, 44)
+                Text(error)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.semanticWarning)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+            }
+        }
+    }
+
+    private func profileAccountRow(_ account: MorphProfileAccount, totalCount: Int) -> some View {
+        let isActive = profileStore.activeAccount?.id == account.id
+        let primaryLabel = (account.displayName?.isEmpty == false) ? account.displayName! : account.email
+
+        return HStack(spacing: 10) {
+            ZStack {
+                Circle()
+                    .fill(isActive ? theme.activePillBackground : theme.inactivePillBackground)
+                    .frame(width: 26, height: 26)
+                Text(String(primaryLabel.prefix(1)).uppercased())
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(isActive ? theme.activePillText : theme.textPrimary)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(primaryLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if isActive && totalCount > 1 {
+                        Text("Active")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(theme.badgeText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.badgeBackground)
+                            )
+                    }
+                }
+
+                Text(account.displayName?.isEmpty == false ? "\(account.email) · Google" : "Signed in · Google")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                profileStore.setActiveAccount(account.id)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                if !isActive && totalCount > 1 {
+                    Button("Use") {
+                        profileStore.setActiveAccount(account.id)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                    )
+                }
+
+                Button {
+                    profileStore.openBrowserForAccount(account.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Open")
+                            .font(.system(size: 11.5, weight: .medium))
+                        Image(systemName: "arrow.up.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.inactivePillBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .help("Open Google account in browser")
+                .accessibilityIdentifier("settings-profile-open-browser")
+
+                Button {
+                    profileStore.removeAccount(account.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(theme.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(theme.inactivePillBackground)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help("Sign out & remove account")
+                .accessibilityLabel("Remove account")
+                .accessibilityIdentifier("settings-profile-remove-account")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    private var googleSignInPromptRow: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "person.crop.circle.badge.plus")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .frame(width: 20)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Connect Google Account")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.textPrimary)
+                Text("Open your browser to sign in so Morph can run tasks on your behalf")
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                profileStore.beginGoogleBrowserSignIn()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "globe")
+                        .font(.system(size: 11, weight: .medium))
+                    Text("Sign in with Google")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundColor(theme.activePillText)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(theme.activePillBackground)
+                )
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("settings-profile-signin-button")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
     }
 
     // MARK: - 1. Morph Status Section
@@ -346,37 +600,18 @@ public struct ConnectorsSettingsView: View {
 
     @ViewBuilder
     private var notificationActionButton: some View {
-        HStack(spacing: 6) {
-            if notificationManager.authorizationStatus == .denied {
-                Button("System Settings") {
-                    notificationManager.openSystemNotificationSettings()
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundColor(theme.textSecondary)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(theme.inactivePillBackground)
-                )
-            }
-
-            Button("Test") {
-                notificationManager.sendTestNotification()
+        if notificationManager.authorizationStatus == .denied {
+            Button("System Settings") {
+                notificationManager.openSystemNotificationSettings()
             }
             .buttonStyle(.plain)
             .font(.system(size: 11.5, weight: .medium))
-            .foregroundColor(theme.textPrimary)
-            .padding(.horizontal, 10)
+            .foregroundColor(theme.textSecondary)
+            .padding(.horizontal, 9)
             .padding(.vertical, 4)
             .background(
                 Capsule(style: .continuous)
-                    .fill(theme.cardBackgroundElevated)
-            )
-            .overlay(
-                Capsule(style: .continuous)
-                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                    .fill(theme.inactivePillBackground)
             )
             .accessibilityIdentifier("settings-notifications-action")
         }

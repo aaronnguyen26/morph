@@ -522,9 +522,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     public func presentConnectorsSettings() {
-        if isAgentPopupOpen {
+        let wasPopupOpen = isAgentPopupOpen
+        if wasPopupOpen {
             shouldRestoreSpotlightAfterSettings = true
-            dismissAgentPopup(restorePreviousApp: false)
         }
 
         let window: NSWindow
@@ -543,6 +543,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
             newWindow.isOpaque = false
             newWindow.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.01)
             newWindow.titlebarAppearsTransparent = true
+            newWindow.level = .floating
+            newWindow.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             newWindow.appearance = NSAppearance(named: MorphTheme.shared.isDark ? .darkAqua : .aqua)
             newWindow.delegate = self
 
@@ -569,6 +571,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
             window = newWindow
         }
 
+        window.level = .floating
+        window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
         window.appearance = NSAppearance(named: MorphTheme.shared.isDark ? .darkAqua : .aqua)
 
         if let screen = targetScreen() {
@@ -582,8 +586,14 @@ public final class MorphController: NSObject, NSWindowDelegate {
         }
 
         if !MorphEnvironment.isTestingEnvironment {
+            NSRunningApplication.current.activate(options: [.activateAllWindows])
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
+            window.orderFrontRegardless()
+        }
+
+        if wasPopupOpen {
+            dismissAgentPopup(restorePreviousApp: false)
         }
     }
 
