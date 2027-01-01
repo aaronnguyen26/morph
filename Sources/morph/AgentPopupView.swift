@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import Charts
 
 /// Pure macOS Spotlight-style floating command bar (`⌘J`) for Morph.
 public struct AgentPopupView: View {
@@ -22,6 +23,8 @@ public struct AgentPopupView: View {
     @State private var previousModeBeforeSheet: MorphIslandMode = .idle
     @State private var copyResetTask: Task<Void, Never>?
     @State private var focusTask: Task<Void, Never>?
+    @State private var pendingAttachments: [MorphPendingAttachment] = []
+    @StateObject private var voiceInput = MorphVoiceInputController()
     @FocusState private var isPromptFocused: Bool
 
     public init(
@@ -165,9 +168,10 @@ public struct AgentPopupView: View {
                     previousModeBeforeSheet = model.islandMode
                     model.islandMode = .createBot
                 }
-                .padding(.top, 46)
-                .padding(.leading, model.islandMode == .conversation ? 70 : 10)
-                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                .padding(.bottom, 56)
+                .padding(.trailing, 54)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .bottomTrailing)))
             }
         }
         .background(popupBackground)
@@ -244,6 +248,9 @@ public struct AgentPopupView: View {
                 isPromptFocused = true
             }
         } else {
+            if voiceInput.isRecording {
+                voiceInput.stopRecording()
+            }
             focusTask?.cancel()
             focusTask = nil
             copyResetTask?.cancel()
@@ -327,85 +334,75 @@ public struct AgentPopupView: View {
     }
 
     private var conversationHeaderBar: some View {
-        let activeBot = model.conversationStore.activeBot
         let title = model.conversationStore.activeConversation?.title ?? "New Chat"
 
-        return HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Button {
-                    dismissPopup()
-                } label: {
-                    Circle()
-                        .fill(Color(red: 1.0, green: 0.37, blue: 0.34))
-                        .frame(width: 11, height: 11)
-                }
-                .buttonStyle(.plain)
-                .help("Close")
-
-                Button {
-                    MorphController.shared?.resetToCompactDynamicIsland()
-                } label: {
-                    Circle()
-                        .fill(Color(red: 0.99, green: 0.74, blue: 0.18))
-                        .frame(width: 11, height: 11)
-                }
-                .buttonStyle(.plain)
-                .help("Collapse to Island")
-
-                Button {
-                    previousModeBeforeSheet = .conversation
-                    model.isBotSwitcherPresented = false
-                    model.islandMode = .settings
-                } label: {
-                    Circle()
-                        .fill(Color(red: 0.15, green: 0.79, blue: 0.25))
-                        .frame(width: 11, height: 11)
-                }
-                .buttonStyle(.plain)
-                .help("Settings")
-            }
-            .padding(.leading, 4)
-
-            BotSwitcherPillButton(
-                bot: activeBot,
-                isExpanded: model.isBotSwitcherPresented,
-                showAvatar: false
-            ) {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    model.isBotSwitcherPresented.toggle()
-                }
-            }
-
-            Spacer(minLength: 4)
-
+        return ZStack {
             Text(title)
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(theme.textPrimary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+                .frame(maxWidth: 340)
 
-            Spacer(minLength: 4)
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
+                    Button {
+                        dismissPopup()
+                    } label: {
+                        Circle()
+                            .fill(Color(red: 1.0, green: 0.37, blue: 0.34))
+                            .frame(width: 11, height: 11)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Close")
 
-            HStack(spacing: 6) {
-                IslandCircleIconButton(
-                    systemName: "plus",
-                    accessibilityLabelText: "New Chat",
-                    identifier: "conversation-new-chat-button"
-                ) {
-                    startNewChat()
+                    Button {
+                        MorphController.shared?.resetToCompactDynamicIsland()
+                    } label: {
+                        Circle()
+                            .fill(Color(red: 0.99, green: 0.74, blue: 0.18))
+                            .frame(width: 11, height: 11)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Collapse to Island")
+
+                    Button {
+                        previousModeBeforeSheet = .conversation
+                        model.isBotSwitcherPresented = false
+                        model.islandMode = .settings
+                    } label: {
+                        Circle()
+                            .fill(Color(red: 0.15, green: 0.79, blue: 0.25))
+                            .frame(width: 11, height: 11)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Settings")
                 }
-                .help("New Chat")
+                .padding(.leading, 4)
 
-                IslandCircleIconButton(
-                    systemName: "clock.arrow.circlepath",
-                    accessibilityLabelText: "Conversations",
-                    identifier: "conversation-history-button"
-                ) {
-                    previousModeBeforeSheet = .conversation
-                    model.isBotSwitcherPresented = false
-                    model.islandMode = .history
+                Spacer()
+
+                HStack(spacing: 6) {
+                    IslandCircleIconButton(
+                        systemName: "plus",
+                        accessibilityLabelText: "New Chat",
+                        identifier: "conversation-new-chat-button"
+                    ) {
+                        startNewChat()
+                    }
+                    .help("New Chat")
+
+                    IslandCircleIconButton(
+                        systemName: "clock.arrow.circlepath",
+                        accessibilityLabelText: "Conversations",
+                        identifier: "conversation-history-button"
+                    ) {
+                        previousModeBeforeSheet = .conversation
+                        model.isBotSwitcherPresented = false
+                        model.islandMode = .history
+                    }
+                    .help("Conversations")
                 }
-                .help("Conversations")
             }
         }
         .padding(.leading, 12)
@@ -583,31 +580,74 @@ public struct AgentPopupView: View {
     // MARK: - Actions
 
     private func submitPrompt() {
+        if voiceInput.isRecording {
+            voiceInput.stopRecording()
+        }
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
+        guard (!trimmed.isEmpty || !pendingAttachments.isEmpty), !agentRunner.isRunning else { return }
         submitConversationMessage(trimmed)
     }
 
     private func submitConversationMessage(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
+        let currentAttachments = pendingAttachments
+        guard (!trimmed.isEmpty || !currentAttachments.isEmpty), !agentRunner.isRunning else { return }
 
-        let (resolvedBot, cleanPrompt) = model.conversationStore.resolveMentionedBotAndPrompt(from: trimmed)
+        let displayPrompt = trimmed.isEmpty
+            ? (currentAttachments.count == 1 ? "Analyze \(currentAttachments[0].fileName)" : "Analyze \(currentAttachments.count) attached files")
+            : trimmed
+        let (resolvedBot, cleanPrompt) = model.conversationStore.resolveMentionedBotAndPrompt(from: displayPrompt)
         model.conversationStore.selectBot(resolvedBot.id)
-        let contextualGoal = model.conversationStore.buildContextualGoal(for: cleanPrompt, bot: resolvedBot)
-        model.conversationStore.appendUserTurn(cleanPrompt, botID: resolvedBot.id)
+
+        let attachmentContext = MorphAttachmentProcessor.formatAttachmentsPromptContext(currentAttachments)
+        let goalPrompt = attachmentContext.isEmpty ? cleanPrompt : "\(cleanPrompt)\n\n\(attachmentContext)"
+        let contextualGoal = model.conversationStore.buildContextualGoal(for: goalPrompt, bot: resolvedBot)
+
+        model.conversationStore.appendUserTurn(
+            cleanPrompt,
+            botID: resolvedBot.id,
+            attachments: currentAttachments.map(\.chatAttachment)
+        )
         model.isBotSwitcherPresented = false
         model.activeMentionQuery = nil
         model.islandMode = .conversation
         lastSubmittedGoal = contextualGoal
         promptText = ""
+        pendingAttachments.removeAll()
         _ = agentRunner.submit(goal: contextualGoal)
         if UserDefaults.standard.bool(forKey: "morph.autoHideOnSubmit") {
             dismissPopup()
         }
     }
 
+    private func openAttachmentPicker() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "Attach"
+        panel.message = "Choose documents, code files, PDFs, or images to attach to Morph"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK {
+            attachFiles(urls: panel.urls)
+        }
+    }
+
+    private func attachFiles(urls: [URL]) {
+        for url in urls {
+            let loaded = MorphAttachmentProcessor.loadAttachment(from: url)
+            if !pendingAttachments.contains(where: { $0.url.standardizedFileURL == loaded.url.standardizedFileURL }) {
+                pendingAttachments.append(loaded)
+            }
+        }
+        isPromptFocused = true
+    }
+
     private func startNewChat() {
+        if voiceInput.isRecording {
+            voiceInput.stopRecording()
+        }
+        pendingAttachments.removeAll()
         agentRunner.clear()
         MorphSandboxBrowser.shared.clearPreview()
         model.conversationStore.startNewConversation()
@@ -664,7 +704,7 @@ public struct AgentPopupView: View {
         let turns = model.conversationStore.activeConversation?.turns ?? []
         let activeBot = model.conversationStore.activeBot
         let latestReplies = turns.last?.role == .assistant ? (turns.last?.quickReplies ?? []) : []
-        let hasPromptText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasPromptText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingAttachments.isEmpty
 
         return VStack(spacing: 0) {
             ScrollViewReader { proxy in
@@ -754,6 +794,83 @@ public struct AgentPopupView: View {
                 }
             }
 
+            if !pendingAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pendingAttachments) { item in
+                            HStack(spacing: 6) {
+                                Image(systemName: attachmentIconName(for: item.kind))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(theme.textSecondary)
+                                Text(item.fileName)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(theme.textPrimary)
+                                    .lineLimit(1)
+                                Text(MorphAttachmentProcessor.formattedByteCount(item.fileSizeBytes))
+                                    .font(.system(size: 10))
+                                    .foregroundColor(theme.textTertiary)
+                                Button {
+                                    pendingAttachments.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(theme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove attachment")
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                }
+            }
+
+            if let voiceError = voiceInput.statusError, !voiceError.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.slash")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(theme.semanticWarning)
+                    Text(voiceError)
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        voiceInput.statusError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            } else if voiceInput.isRecording {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(theme.semanticError)
+                        .frame(width: 6, height: 6)
+                    Text("Listening… speak your prompt")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            }
+
             HStack(spacing: 8) {
                 HighlightedMentionField(
                     text: $promptText,
@@ -770,13 +887,43 @@ public struct AgentPopupView: View {
                 .focused($isPromptFocused)
                 .accessibilityIdentifier("conversation-reply-field")
 
-                Image(systemName: "paperclip")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(theme.textTertiary)
+                BotSwitcherPillButton(
+                    bot: activeBot,
+                    isExpanded: model.isBotSwitcherPresented,
+                    showAvatar: false
+                ) {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        model.isBotSwitcherPresented.toggle()
+                    }
+                }
 
-                Image(systemName: "mic")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(theme.textTertiary)
+                Button {
+                    openAttachmentPicker()
+                } label: {
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(pendingAttachments.isEmpty ? theme.textTertiary : theme.textPrimary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Attach file or image")
+                .accessibilityIdentifier("conversation-attach-button")
+
+                Button {
+                    voiceInput.toggleRecording(currentText: promptText) { updated in
+                        promptText = updated
+                    }
+                } label: {
+                    Image(systemName: voiceInput.isRecording ? "mic.fill" : "mic")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(voiceInput.isRecording ? theme.semanticError : theme.textTertiary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(voiceInput.isRecording ? "Stop voice input" : "Voice input")
+                .accessibilityIdentifier("conversation-mic-button")
 
                 if agentRunner.isRunning {
                     Button {
@@ -829,20 +976,48 @@ public struct AgentPopupView: View {
         if turn.role == .user {
             HStack {
                 Spacer(minLength: 48)
-                Text(turn.text)
-                    .font(.system(size: 13))
-                    .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(theme.cardBackgroundElevated)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                    )
-                    .textSelection(.enabled)
+                VStack(alignment: .trailing, spacing: 6) {
+                    if !turn.attachments.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(turn.attachments) { attachment in
+                                HStack(spacing: 5) {
+                                    Image(systemName: attachmentIconName(for: attachment.kind))
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(theme.textSecondary)
+                                    Text(attachment.fileName)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(theme.textPrimary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(theme.cardBackgroundSubtle)
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                                )
+                            }
+                        }
+                    }
+
+                    Text(turn.text)
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .fill(theme.cardBackgroundElevated)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                        )
+                        .textSelection(.enabled)
+                }
             }
         } else {
             let activeBot = model.conversationStore.activeBot
@@ -881,10 +1056,8 @@ public struct AgentPopupView: View {
                         .buttonStyle(.plain)
                     }
 
-                    Text(turn.text)
-                        .font(.system(size: 13.5))
-                        .foregroundColor(theme.textPrimary)
-                        .lineSpacing(3.5)
+                    MarkdownAnswerView(markdown: turn.text, theme: theme)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
 
                     Button {
@@ -1260,6 +1433,15 @@ public struct AgentPopupView: View {
 
     // MARK: - Error Row
 
+    private func attachmentIconName(for kind: MorphChatAttachment.Kind) -> String {
+        switch kind {
+        case .image: return "photo"
+        case .pdf: return "doc.richtext"
+        case .text: return "doc.text"
+        case .other: return "doc"
+        }
+    }
+
     private func inlineErrorRow(_ message: String) -> some View {
         HStack(alignment: .top, spacing: 8) {
             Button {
@@ -1424,37 +1606,446 @@ public struct AgentPopupView: View {
 
 // MARK: - Block Markdown Renderer
 
+public enum MarkdownFormatting {
+    public struct ChartPoint: Equatable, Codable, Sendable {
+        public let label: String
+        public let value: Double
+
+        public init(label: String, value: Double) {
+            self.label = label
+            self.value = value
+        }
+    }
+
+    public struct ChartSeries: Equatable, Codable, Sendable {
+        public let name: String
+        public let points: [ChartPoint]
+
+        public init(name: String, points: [ChartPoint]) {
+            self.name = name
+            self.points = points
+        }
+    }
+
+    public enum ChartType: String, Equatable, Codable, Sendable {
+        case bar
+        case line
+        case area
+        case pie
+        case donut
+    }
+
+    public struct ChartSpec: Equatable, Codable, Sendable {
+        public let type: ChartType
+        public let title: String?
+        public let xLabel: String?
+        public let yLabel: String?
+        public let unit: String?
+        public let data: [ChartPoint]?
+        public let series: [ChartSeries]?
+
+        public init(
+            type: ChartType,
+            title: String? = nil,
+            xLabel: String? = nil,
+            yLabel: String? = nil,
+            unit: String? = nil,
+            data: [ChartPoint]? = nil,
+            series: [ChartSeries]? = nil
+        ) {
+            self.type = type
+            self.title = title
+            self.xLabel = xLabel
+            self.yLabel = yLabel
+            self.unit = unit
+            self.data = data
+            self.series = series
+        }
+
+        public var resolvedSeries: [ChartSeries] {
+            if let series, !series.isEmpty {
+                let nonEmpty = series.filter { !$0.points.isEmpty }
+                if !nonEmpty.isEmpty {
+                    return nonEmpty
+                }
+            }
+            if let data, !data.isEmpty {
+                return [ChartSeries(name: title ?? "Value", points: data)]
+            }
+            return []
+        }
+    }
+
+    public enum Block: Equatable {
+        case heading(level: Int, text: String)
+        case bullet(indent: Int, text: String)
+        case numbered(indent: Int, prefix: String, text: String)
+        case blockquote(String)
+        case code(String)
+        case chart(ChartSpec)
+        case image(alt: String, source: String)
+        case table(headers: [String], rows: [[String]])
+        case divider
+        case paragraph(String)
+    }
+
+    public static func parseBlocks(_ input: String) -> [Block] {
+        let lines = input.components(separatedBy: .newlines)
+        var blocks: [Block] = []
+        var paragraphBuffer: [String] = []
+        var codeBuffer: [String] = []
+        var inCodeBlock = false
+        var isChartFence = false
+        var index = 0
+
+        func flushParagraph() {
+            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !joined.isEmpty {
+                blocks.append(.paragraph(joined))
+            }
+            paragraphBuffer.removeAll()
+        }
+
+        func flushCodeBlock() {
+            let rawCode = codeBuffer.joined(separator: "\n")
+            if isChartFence, let spec = decodeChartSpec(from: rawCode) {
+                blocks.append(.chart(spec))
+            } else {
+                blocks.append(.code(rawCode))
+            }
+            codeBuffer.removeAll()
+            inCodeBlock = false
+            isChartFence = false
+        }
+
+        while index < lines.count {
+            let line = lines[index]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+
+            if trimmed.hasPrefix("```") {
+                if inCodeBlock {
+                    flushCodeBlock()
+                } else {
+                    flushParagraph()
+                    inCodeBlock = true
+                    isChartFence = isChartFenceHeader(trimmed)
+                }
+                index += 1
+                continue
+            }
+
+            if inCodeBlock {
+                codeBuffer.append(line)
+                index += 1
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushParagraph()
+                index += 1
+                continue
+            }
+
+            if isHorizontalRule(trimmed) {
+                flushParagraph()
+                blocks.append(.divider)
+                index += 1
+                continue
+            }
+
+            if let image = parseImage(trimmed) {
+                flushParagraph()
+                blocks.append(image)
+                index += 1
+                continue
+            }
+
+            if let heading = parseHeading(trimmed) {
+                flushParagraph()
+                blocks.append(heading)
+                index += 1
+                continue
+            }
+
+            if index + 1 < lines.count,
+               let headers = parseTableRow(trimmed),
+               isTableSeparator(lines[index + 1].trimmingCharacters(in: .whitespaces), expectedColumns: headers.count) {
+                flushParagraph()
+                index += 2
+                var rows: [[String]] = []
+                while index < lines.count {
+                    let rowTrimmed = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard let cells = parseTableRow(rowTrimmed) else { break }
+                    var normalized = Array(cells.prefix(headers.count))
+                    while normalized.count < headers.count {
+                        normalized.append("")
+                    }
+                    rows.append(normalized)
+                    index += 1
+                }
+                blocks.append(.table(headers: headers, rows: rows))
+                continue
+            }
+
+            if trimmed.hasPrefix(">") {
+                flushParagraph()
+                var quoteLines: [String] = []
+                while index < lines.count {
+                    let qTrimmed = lines[index].trimmingCharacters(in: .whitespaces)
+                    guard qTrimmed.hasPrefix(">") else { break }
+                    var stripped = String(qTrimmed.dropFirst())
+                    if stripped.hasPrefix(" ") {
+                        stripped = String(stripped.dropFirst())
+                    }
+                    quoteLines.append(stripped)
+                    index += 1
+                }
+                let joinedQuote = quoteLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !joinedQuote.isEmpty {
+                    blocks.append(.blockquote(joinedQuote))
+                }
+                continue
+            }
+
+            let indent = leadingIndentLevel(line)
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("• ") {
+                flushParagraph()
+                let body = String(trimmed.dropFirst(2))
+                if let img = parseImage(body.trimmingCharacters(in: .whitespaces)) {
+                    blocks.append(img)
+                } else {
+                    blocks.append(.bullet(indent: indent, text: body))
+                }
+                index += 1
+                continue
+            }
+
+            if let numbered = parseNumberedListItem(trimmed, indent: indent) {
+                flushParagraph()
+                if case let .numbered(_, _, body) = numbered,
+                   let img = parseImage(body.trimmingCharacters(in: .whitespaces)) {
+                    blocks.append(img)
+                } else {
+                    blocks.append(numbered)
+                }
+                index += 1
+                continue
+            }
+
+            paragraphBuffer.append(line)
+            index += 1
+        }
+
+        if inCodeBlock && !codeBuffer.isEmpty {
+            blocks.append(.code(codeBuffer.joined(separator: "\n")))
+        }
+        flushParagraph()
+        return blocks
+    }
+
+    public static func plainText(from markdown: String) -> String {
+        var resultLines: [String] = []
+        var inChartBlock = false
+        var chartBuffer: [String] = []
+
+        for line in markdown.components(separatedBy: .newlines) {
+            var trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("```") {
+                if inChartBlock {
+                    if let spec = decodeChartSpec(from: chartBuffer.joined(separator: "\n")),
+                       let title = spec.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !title.isEmpty {
+                        resultLines.append(title)
+                    }
+                    chartBuffer.removeAll()
+                    inChartBlock = false
+                } else if isChartFenceHeader(trimmed) {
+                    inChartBlock = true
+                }
+                continue
+            }
+            if inChartBlock {
+                chartBuffer.append(line)
+                continue
+            }
+            if trimmed.isEmpty || isHorizontalRule(trimmed) || isTableSeparator(trimmed, expectedColumns: nil) {
+                continue
+            }
+            if let heading = parseHeading(trimmed), case let .heading(_, text) = heading {
+                trimmed = text
+            } else if trimmed.hasPrefix(">") {
+                trimmed = String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") || trimmed.hasPrefix("• ") {
+                trimmed = String(trimmed.dropFirst(2))
+            } else if trimmed.hasPrefix("|") && trimmed.hasSuffix("|"), let cells = parseTableRow(trimmed) {
+                trimmed = cells.joined(separator: " · ")
+            }
+            trimmed = stripInlineMarkdown(trimmed)
+            if !trimmed.isEmpty {
+                resultLines.append(trimmed)
+            }
+        }
+        return resultLines
+            .joined(separator: " ")
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    private static func leadingIndentLevel(_ line: String) -> Int {
+        var spaces = 0
+        for ch in line {
+            if ch == " " {
+                spaces += 1
+            } else if ch == "\t" {
+                spaces += 2
+            } else {
+                break
+            }
+        }
+        return min(spaces / 2, 3)
+    }
+
+    private static func parseHeading(_ trimmed: String) -> Block? {
+        var level = 0
+        for ch in trimmed {
+            if ch == "#" {
+                level += 1
+            } else {
+                break
+            }
+        }
+        guard (1...6).contains(level) else { return nil }
+        let afterHashes = trimmed.dropFirst(level)
+        guard afterHashes.first == " " else { return nil }
+        let text = String(afterHashes.dropFirst()).trimmingCharacters(in: .whitespaces)
+        guard !text.isEmpty else { return nil }
+        return .heading(level: level, text: text)
+    }
+
+    private static func isHorizontalRule(_ trimmed: String) -> Bool {
+        let compact = trimmed.replacingOccurrences(of: " ", with: "")
+        guard compact.count >= 3 else { return false }
+        return compact.allSatisfy { $0 == "-" }
+            || compact.allSatisfy { $0 == "*" }
+            || compact.allSatisfy { $0 == "_" }
+    }
+
+    private static func parseNumberedListItem(_ trimmed: String, indent: Int) -> Block? {
+        for sep in [". ", ") "] {
+            if let range = trimmed.range(of: sep),
+               range.lowerBound > trimmed.startIndex,
+               trimmed[..<range.lowerBound].allSatisfy(\.isNumber) {
+                let prefix = String(trimmed[..<range.upperBound]).trimmingCharacters(in: .whitespaces)
+                let body = String(trimmed[range.upperBound...])
+                return .numbered(indent: indent, prefix: prefix, text: body)
+            }
+        }
+        return nil
+    }
+
+    private static func parseTableRow(_ trimmed: String) -> [String]? {
+        guard trimmed.contains("|") else { return nil }
+        var body = trimmed
+        if body.hasPrefix("|") { body.removeFirst() }
+        if body.hasSuffix("|") { body.removeLast() }
+        let cells = body.components(separatedBy: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        guard cells.count >= 2 else { return nil }
+        return cells
+    }
+
+    private static func isTableSeparator(_ trimmed: String, expectedColumns: Int?) -> Bool {
+        guard let cells = parseTableRow(trimmed) else { return false }
+        if let expectedColumns, cells.count != expectedColumns {
+            return false
+        }
+        return cells.allSatisfy { cell in
+            let stripped = cell.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "")
+            return stripped.isEmpty && cell.contains("-")
+        }
+    }
+
+    private static func isChartFenceHeader(_ trimmed: String) -> Bool {
+        guard trimmed.hasPrefix("```") else { return false }
+        let lang = String(trimmed.dropFirst(3))
+            .trimmingCharacters(in: .whitespaces)
+            .lowercased()
+        return lang == "chart" || lang == "graph"
+    }
+
+    private static func decodeChartSpec(from raw: String) -> ChartSpec? {
+        guard let data = raw.data(using: .utf8),
+              let spec = try? JSONDecoder().decode(ChartSpec.self, from: data),
+              !spec.resolvedSeries.isEmpty else {
+            return nil
+        }
+        return spec
+    }
+
+    private static func parseImage(_ trimmed: String) -> Block? {
+        let pattern = #"^!\[([^\]]*)\]\(([^\)]+)\)$"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(
+                  in: trimmed,
+                  range: NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+              ),
+              let altRange = Range(match.range(at: 1), in: trimmed),
+              let sourceRange = Range(match.range(at: 2), in: trimmed) else {
+            return nil
+        }
+        let alt = String(trimmed[altRange]).trimmingCharacters(in: .whitespaces)
+        let source = String(trimmed[sourceRange]).trimmingCharacters(in: .whitespaces)
+        guard !source.isEmpty else { return nil }
+        return .image(alt: alt, source: source)
+    }
+
+    private static func stripInlineMarkdown(_ text: String) -> String {
+        var result = text
+        result = result.replacingOccurrences(
+            of: #"!\[([^\]]*)\]\([^\)]+\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        result = result.replacingOccurrences(
+            of: #"\[([^\]]+)\]\([^\)]+\)"#,
+            with: "$1",
+            options: .regularExpression
+        )
+        for token in ["***", "___", "**", "__", "~~", "`"] {
+            result = result.replacingOccurrences(of: token, with: "")
+        }
+        result = result.replacingOccurrences(
+            of: #"(^|[\s(])\*([^\*\n]+)\*([\s.,;:!?)]|$)"#,
+            with: "$1$2$3",
+            options: .regularExpression
+        )
+        return result
+    }
+}
+
 private struct MarkdownAnswerView: View {
     let markdown: String
     @ObservedObject var theme: MorphTheme
 
-    private enum Block {
-        case heading(level: Int, text: String)
-        case bullet(text: String)
-        case numbered(prefix: String, text: String)
-        case code(String)
-        case paragraph(String)
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
-            ForEach(Array(parseBlocks(markdown).enumerated()), id: \.offset) { _, block in
+            ForEach(Array(MarkdownFormatting.parseBlocks(markdown).enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
         }
     }
 
     @ViewBuilder
-    private func blockView(_ block: Block) -> some View {
+    private func blockView(_ block: MarkdownFormatting.Block) -> some View {
         switch block {
         case let .heading(level, text):
             inlineText(text)
                 .font(.system(size: level <= 1 ? 15 : (level == 2 ? 14 : 13.5), weight: .semibold))
                 .foregroundColor(theme.textPrimary)
                 .padding(.top, 2)
-        case let .bullet(text):
+        case let .bullet(indent, text):
             HStack(alignment: .top, spacing: 8) {
-                Text("•")
+                Text(indent > 0 ? "◦" : "•")
                     .font(.system(size: 13.5, weight: .medium))
                     .foregroundColor(theme.textSecondary)
                 inlineText(text)
@@ -1463,7 +2054,8 @@ private struct MarkdownAnswerView: View {
                     .foregroundColor(theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        case let .numbered(prefix, text):
+            .padding(.leading, CGFloat(indent) * 14)
+        case let .numbered(indent, prefix, text):
             HStack(alignment: .top, spacing: 6) {
                 Text(prefix)
                     .font(.system(size: 13, weight: .medium))
@@ -1475,6 +2067,19 @@ private struct MarkdownAnswerView: View {
                     .foregroundColor(theme.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            .padding(.leading, CGFloat(indent) * 14)
+        case let .blockquote(text):
+            HStack(alignment: .top, spacing: 10) {
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(theme.hairlineBorder)
+                    .frame(width: 2)
+                inlineText(text)
+                    .font(.system(size: 13, weight: .regular))
+                    .lineSpacing(3.5)
+                    .foregroundColor(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 2)
         case let .code(code):
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(code)
@@ -1489,6 +2094,47 @@ private struct MarkdownAnswerView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
             )
+        case let .chart(spec):
+            MarkdownChartView(spec: spec, theme: theme)
+        case let .image(alt, source):
+            MarkdownImageView(alt: alt, source: source, theme: theme)
+        case let .table(headers, rows):
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 8) {
+                    ForEach(Array(headers.enumerated()), id: \.offset) { _, header in
+                        inlineText(header)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(theme.textPrimary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(theme.surfaceInset)
+
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    Divider().overlay(theme.hairlineSubtle)
+                    HStack(alignment: .top, spacing: 8) {
+                        ForEach(Array(row.enumerated()), id: \.offset) { _, cell in
+                            inlineText(cell)
+                                .font(.system(size: 12.5, weight: .regular))
+                                .foregroundColor(theme.textPrimary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+        case .divider:
+            Divider()
+                .overlay(theme.hairlineSubtle)
+                .padding(.vertical, 2)
         case let .paragraph(text):
             inlineText(text)
                 .font(.system(size: 13.5, weight: .regular))
@@ -1505,77 +2151,423 @@ private struct MarkdownAnswerView: View {
         ) {
             return Text(attributed)
         }
-        return Text(raw)
+        return Text(MarkdownFormatting.plainText(from: raw))
+    }
+}
+
+struct MarkdownChartView: View {
+    let spec: MarkdownFormatting.ChartSpec
+    @ObservedObject var theme: MorphTheme
+    var chartHeight: CGFloat = 176
+    var isInteractive: Bool = true
+    @State private var isHovered = false
+
+    private let palette: [Color] = [
+        .blue,
+        .teal,
+        .orange,
+        .green,
+        .pink,
+        .cyan
+    ]
+
+    private var series: [MarkdownFormatting.ChartSeries] {
+        spec.resolvedSeries
     }
 
-    private func parseBlocks(_ input: String) -> [Block] {
-        let lines = input.components(separatedBy: .newlines)
-        var blocks: [Block] = []
-        var paragraphBuffer: [String] = []
-        var codeBuffer: [String] = []
-        var inCodeBlock = false
-
-        func flushParagraph() {
-            let joined = paragraphBuffer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !joined.isEmpty {
-                blocks.append(.paragraph(joined))
-            }
-            paragraphBuffer.removeAll()
+    private var xTitle: String {
+        if let xLabel = spec.xLabel, !xLabel.isEmpty {
+            return xLabel
         }
+        return "Category"
+    }
 
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
-                if inCodeBlock {
-                    blocks.append(.code(codeBuffer.joined(separator: "\n")))
-                    codeBuffer.removeAll()
-                    inCodeBlock = false
-                } else {
-                    flushParagraph()
-                    inCodeBlock = true
+    private var yTitle: String {
+        if let yLabel = spec.yLabel, !yLabel.isEmpty {
+            return yLabel
+        }
+        if let unit = spec.unit, !unit.isEmpty {
+            return unit
+        }
+        return "Value"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if hasHeader {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if let title = spec.title, !title.isEmpty {
+                        Text(title)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(theme.textPrimary)
+                    }
+                    Spacer(minLength: 0)
+                    if let unit = spec.unit, !unit.isEmpty {
+                        Text(unit)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                    }
                 }
-                continue
             }
 
-            if inCodeBlock {
-                codeBuffer.append(line)
-                continue
+            chartBody
+                .frame(height: chartHeight)
+        }
+        .padding(12)
+        .background(theme.surfaceInset)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+        )
+        .overlay(alignment: .topTrailing) {
+            if isInteractive && isHovered {
+                expandBadge
+                    .padding(8)
             }
-
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if isInteractive {
+                isHovered = hovering
             }
+        }
+        .onTapGesture {
+            if isInteractive {
+                MorphVisualPreviewController.shared.showChart(spec)
+            }
+        }
+    }
 
-            if trimmed.hasPrefix("### ") {
-                flushParagraph()
-                blocks.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
-            } else if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                blocks.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
-            } else if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                blocks.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("• ") {
-                flushParagraph()
-                blocks.append(.bullet(text: String(trimmed.dropFirst(2))))
-            } else if let dotRange = trimmed.range(of: ". "),
-                      dotRange.lowerBound > trimmed.startIndex,
-                      trimmed[..<dotRange.lowerBound].allSatisfy(\.isNumber) {
-                flushParagraph()
-                let prefix = String(trimmed[..<dotRange.upperBound]).trimmingCharacters(in: .whitespaces)
-                let body = String(trimmed[dotRange.upperBound...])
-                blocks.append(.numbered(prefix: prefix, text: body))
+    private var expandBadge: some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(theme.canvasBackground.opacity(0.86))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+    }
+
+    private var hasHeader: Bool {
+        (spec.title?.isEmpty == false) || (spec.unit?.isEmpty == false)
+    }
+
+    @ViewBuilder
+    private var chartBody: some View {
+        switch spec.type {
+        case .bar:
+            cartesianChart {
+                ForEach(series, id: \.name) { currentSeries in
+                    ForEach(Array(currentSeries.points.enumerated()), id: \.offset) { _, point in
+                        if series.count > 1 {
+                            BarMark(
+                                x: .value(xTitle, point.label),
+                                y: .value(yTitle, point.value)
+                            )
+                            .foregroundStyle(by: .value("Series", currentSeries.name))
+                            .position(by: .value("Series", currentSeries.name))
+                            .cornerRadius(3)
+                        } else {
+                            BarMark(
+                                x: .value(xTitle, point.label),
+                                y: .value(yTitle, point.value)
+                            )
+                            .foregroundStyle(palette[0])
+                            .cornerRadius(4)
+                        }
+                    }
+                }
+            }
+        case .line:
+            cartesianChart {
+                ForEach(series, id: \.name) { currentSeries in
+                    ForEach(Array(currentSeries.points.enumerated()), id: \.offset) { _, point in
+                        LineMark(
+                            x: .value(xTitle, point.label),
+                            y: .value(yTitle, point.value)
+                        )
+                        .foregroundStyle(by: .value("Series", currentSeries.name))
+                        .interpolationMethod(.catmullRom)
+
+                        PointMark(
+                            x: .value(xTitle, point.label),
+                            y: .value(yTitle, point.value)
+                        )
+                        .foregroundStyle(by: .value("Series", currentSeries.name))
+                    }
+                }
+            }
+        case .area:
+            cartesianChart {
+                ForEach(series, id: \.name) { currentSeries in
+                    ForEach(Array(currentSeries.points.enumerated()), id: \.offset) { _, point in
+                        AreaMark(
+                            x: .value(xTitle, point.label),
+                            y: .value(yTitle, point.value)
+                        )
+                        .foregroundStyle(by: .value("Series", currentSeries.name))
+                        .opacity(0.22)
+                        .interpolationMethod(.catmullRom)
+
+                        LineMark(
+                            x: .value(xTitle, point.label),
+                            y: .value(yTitle, point.value)
+                        )
+                        .foregroundStyle(by: .value("Series", currentSeries.name))
+                        .interpolationMethod(.catmullRom)
+                    }
+                }
+            }
+        case .pie, .donut:
+            let points = series.first?.points ?? []
+            Chart(Array(points.enumerated()), id: \.offset) { _, point in
+                SectorMark(
+                    angle: .value(yTitle, max(0, point.value)),
+                    innerRadius: spec.type == .donut ? .ratio(0.55) : .ratio(0),
+                    angularInset: 1.5
+                )
+                .cornerRadius(3)
+                .foregroundStyle(by: .value(xTitle, point.label))
+            }
+            .chartForegroundStyleScale(range: palette)
+            .chartLegend(position: .trailing, alignment: .center, spacing: 8)
+        }
+    }
+
+    @ViewBuilder
+    private func cartesianChart<Content: ChartContent>(@ChartContentBuilder content: () -> Content) -> some View {
+        Chart {
+            content()
+        }
+        .chartForegroundStyleScale(range: palette)
+        .chartLegend(series.count > 1 ? .visible : .hidden)
+        .chartXAxis {
+            AxisMarks { _ in
+                AxisValueLabel()
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(theme.textSecondary)
+            }
+        }
+        .chartYAxis {
+            AxisMarks { _ in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                    .foregroundStyle(theme.hairlineSubtle)
+                AxisValueLabel()
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(theme.textSecondary)
+            }
+        }
+        .modifier(ChartAxisLabelsModifier(xLabel: spec.xLabel, yLabel: spec.yLabel, color: theme.textSecondary))
+    }
+}
+
+private struct ChartAxisLabelsModifier: ViewModifier {
+    let xLabel: String?
+    let yLabel: String?
+    let color: Color
+
+    func body(content: Content) -> some View {
+        content
+            .modifier(OptionalXAxisLabel(label: xLabel, color: color))
+            .modifier(OptionalYAxisLabel(label: yLabel, color: color))
+    }
+}
+
+private struct OptionalXAxisLabel: ViewModifier {
+    let label: String?
+    let color: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let label, !label.isEmpty {
+            content.chartXAxisLabel(alignment: .center) {
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(color)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+private struct OptionalYAxisLabel: ViewModifier {
+    let label: String?
+    let color: Color
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let label, !label.isEmpty {
+            content.chartYAxisLabel(position: .leading, alignment: .center) {
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(color)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+struct MarkdownImageView: View {
+    let alt: String
+    let source: String
+    @ObservedObject var theme: MorphTheme
+    var maxHeight: CGFloat = 240
+    var isInteractive: Bool = true
+    @State private var isHovered = false
+
+    private enum ImageSource {
+        case local(NSImage?)
+        case remote(URL)
+        case invalid
+    }
+
+    private var resolvedSource: ImageSource {
+        if source.hasPrefix("http://") || source.hasPrefix("https://"),
+           let url = URL(string: source) {
+            return .remote(url)
+        }
+        if source.hasPrefix("file://"),
+           let url = URL(string: source) {
+            return .local(NSImage(contentsOf: url))
+        }
+        if source.hasPrefix("~/") {
+            let expanded = (source as NSString).expandingTildeInPath
+            return .local(NSImage(contentsOfFile: expanded))
+        }
+        if source.hasPrefix("/") {
+            return .local(NSImage(contentsOfFile: source))
+        }
+        let homeNode = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".morph/node", isDirectory: true)
+        let directCandidate = homeNode.appendingPathComponent(source).path
+        if FileManager.default.fileExists(atPath: directCandidate) {
+            return .local(NSImage(contentsOfFile: directCandidate))
+        }
+        let workspaceCandidate = homeNode.appendingPathComponent("workspace", isDirectory: true)
+            .appendingPathComponent(source).path
+        if FileManager.default.fileExists(atPath: workspaceCandidate) {
+            return .local(NSImage(contentsOfFile: workspaceCandidate))
+        }
+        return .invalid
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            imageContent
+            if !alt.isEmpty {
+                Text(alt)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(theme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isInteractive && isHovered {
+                expandBadge
+                    .padding(8)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if isInteractive {
+                isHovered = hovering
+            }
+        }
+        .onTapGesture {
+            if isInteractive {
+                MorphVisualPreviewController.shared.showImage(alt: alt, source: source)
+            }
+        }
+    }
+
+    private var expandBadge: some View {
+        Image(systemName: "arrow.up.left.and.arrow.down.right")
+            .font(.system(size: 10.5, weight: .semibold))
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(theme.canvasBackground.opacity(0.86))
+            .clipShape(Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+    }
+
+    @ViewBuilder
+    private var imageContent: some View {
+        switch resolvedSource {
+        case let .local(nsImage):
+            if let nsImage {
+                styledImage(Image(nsImage: nsImage))
             } else {
-                paragraphBuffer.append(line)
+                fallbackView
             }
+        case let .remote(url):
+            AsyncImage(url: url) { phase in
+                switch phase {
+                case let .success(image):
+                    styledImage(image)
+                case .empty:
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 120)
+                        .background(theme.surfaceInset)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+                        )
+                case .failure:
+                    fallbackView
+                @unknown default:
+                    fallbackView
+                }
+            }
+        case .invalid:
+            fallbackView
         }
+    }
 
-        if inCodeBlock && !codeBuffer.isEmpty {
-            blocks.append(.code(codeBuffer.joined(separator: "\n")))
+    private func styledImage(_ image: Image) -> some View {
+        image
+            .resizable()
+            .aspectRatio(contentMode: .fit)
+            .frame(maxHeight: maxHeight)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+            )
+    }
+
+    private var fallbackView: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "photo")
+                .font(.system(size: 13))
+                .foregroundColor(theme.textSecondary)
+            Text(alt.isEmpty ? source : alt)
+                .font(.system(size: 12))
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
         }
-        flushParagraph()
-        return blocks
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(theme.surfaceInset)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.hairlineSubtle, lineWidth: 1)
+        )
     }
 }
 

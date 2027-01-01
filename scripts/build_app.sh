@@ -151,6 +151,8 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
     <string>Morph uses the camera for in-app Google Meet and Zoom video meetings.</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>Morph uses the microphone for in-app Google Meet and Zoom voice meetings.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Morph uses speech recognition to transcribe your voice prompts directly in the chat bar.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Morph captures screen content to read visible text and assist with on-screen workflows.</string>
 </dict>
