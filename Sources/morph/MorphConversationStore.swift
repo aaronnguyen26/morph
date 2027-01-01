@@ -1,0 +1,577 @@
+import SwiftUI
+import Combine
+
+public enum MorphBotAccent: String, Codable, CaseIterable, Sendable {
+    case pearl
+    case blue
+    case amber
+    case cyan
+    case coral
+
+    public var color: Color {
+        switch self {
+        case .pearl: return Color(red: 0.88, green: 0.90, blue: 0.95)
+        case .blue: return Color(red: 0.25, green: 0.56, blue: 0.98)
+        case .amber: return Color(red: 0.96, green: 0.68, blue: 0.24)
+        case .cyan: return Color(red: 0.24, green: 0.78, blue: 0.88)
+        case .coral: return Color(red: 0.96, green: 0.42, blue: 0.34)
+        }
+    }
+}
+
+public enum PlushBudStyle: String, Codable, CaseIterable, Sendable {
+    case cream
+    case denim
+    case honeyScarf
+    case mintBeanie
+    case peachSprout
+    case berryEarmuffs
+    case sunnyShades
+    case terracottaBeret
+    case cloudSleepy
+
+    public var label: String {
+        switch self {
+        case .cream: return "Cream"
+        case .denim: return "Denim"
+        case .honeyScarf: return "Scarf"
+        case .mintBeanie: return "Beanie"
+        case .peachSprout: return "Sprout"
+        case .berryEarmuffs: return "Earmuffs"
+        case .sunnyShades: return "Shades"
+        case .terracottaBeret: return "Beret"
+        case .cloudSleepy: return "Cloud"
+        }
+    }
+
+    public var defaultAccent: MorphBotAccent {
+        switch self {
+        case .cream: return .pearl
+        case .denim: return .blue
+        case .honeyScarf: return .amber
+        case .mintBeanie: return .cyan
+        case .peachSprout: return .coral
+        case .berryEarmuffs: return .coral
+        case .sunnyShades: return .amber
+        case .terracottaBeret: return .coral
+        case .cloudSleepy: return .blue
+        }
+    }
+}
+
+public enum MorphBotTool: String, Codable, CaseIterable, Identifiable, Sendable {
+    case mail = "Mail"
+    case calendar = "Calendar"
+    case browser = "Browser"
+    case files = "Files"
+    case terminal = "Terminal"
+
+    public var id: String { rawValue }
+}
+
+public struct MorphBot: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public var name: String
+    public var subtitle: String
+    public var iconName: String
+    public var accent: MorphBotAccent
+    public var budStyle: PlushBudStyle
+    public var instructions: String
+    public var tools: [MorphBotTool]
+    public var keepOngoingConversation: Bool
+    public var isBuiltIn: Bool
+
+    public var mentionHandle: String {
+        name.replacingOccurrences(of: " ", with: "")
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        subtitle: String = "Custom agent",
+        iconName: String = "sparkles",
+        accent: MorphBotAccent = .coral,
+        budStyle: PlushBudStyle? = nil,
+        instructions: String = "",
+        tools: [MorphBotTool] = [.browser, .files],
+        keepOngoingConversation: Bool = true,
+        isBuiltIn: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.subtitle = subtitle
+        self.iconName = iconName
+        self.accent = accent
+        self.budStyle = budStyle ?? Self.defaultStyle(for: id, accent: accent)
+        self.instructions = instructions
+        self.tools = tools
+        self.keepOngoingConversation = keepOngoingConversation
+        self.isBuiltIn = isBuiltIn
+    }
+
+    private static func defaultStyle(for id: String, accent: MorphBotAccent) -> PlushBudStyle {
+        switch id {
+        case "morph": return .cream
+        case "researcher": return .denim
+        case "writer": return .honeyScarf
+        case "coder": return .mintBeanie
+        default:
+            switch accent {
+            case .pearl: return .cream
+            case .blue: return .denim
+            case .amber: return .honeyScarf
+            case .cyan: return .mintBeanie
+            case .coral: return .peachSprout
+            }
+        }
+    }
+}
+
+public struct MorphChatTurn: Identifiable, Codable, Equatable, Sendable {
+    public enum Role: String, Codable, Sendable {
+        case user
+        case assistant
+    }
+
+    public let id: UUID
+    public let role: Role
+    public var text: String
+    public let timestamp: Date
+    public var stepSummary: String?
+    public var quickReplies: [String]
+
+    public init(
+        id: UUID = UUID(),
+        role: Role,
+        text: String,
+        timestamp: Date = Date(),
+        stepSummary: String? = nil,
+        quickReplies: [String] = []
+    ) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.timestamp = timestamp
+        self.stepSummary = stepSummary
+        self.quickReplies = quickReplies
+    }
+}
+
+public struct MorphConversation: Identifiable, Codable, Equatable, Sendable {
+    public let id: UUID
+    public var title: String
+    public var botID: String
+    public var turns: [MorphChatTurn]
+    public let createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        title: String = "New Chat",
+        botID: String,
+        turns: [MorphChatTurn] = [],
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.botID = botID
+        self.turns = turns
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    public var lastSnippet: String {
+        turns.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "No messages yet"
+    }
+}
+
+public enum MorphIslandMode: Equatable, Sendable {
+    case idle
+    case conversation
+    case history
+    case createBot
+    case settings
+}
+
+@MainActor
+public final class MorphConversationStore: ObservableObject {
+    public static let defaultBots: [MorphBot] = [
+        MorphBot(
+            id: "morph",
+            name: "Morph",
+            subtitle: "General assistant",
+            iconName: "sparkles",
+            accent: .pearl,
+            instructions: "",
+            tools: [.mail, .calendar, .browser, .files, .terminal],
+            keepOngoingConversation: true,
+            isBuiltIn: true
+        ),
+        MorphBot(
+            id: "researcher",
+            name: "Researcher",
+            subtitle: "Deep web & file search",
+            iconName: "magnifyingglass",
+            accent: .blue,
+            instructions: "Research thoroughly, cite concrete facts, and organize findings clearly.",
+            tools: [.browser, .files],
+            keepOngoingConversation: true,
+            isBuiltIn: true
+        ),
+        MorphBot(
+            id: "writer",
+            name: "Writer",
+            subtitle: "Emails & docs in your tone",
+            iconName: "pencil.line",
+            accent: .amber,
+            instructions: "Write crisp, natural prose with strong structure and zero filler.",
+            tools: [.mail, .files],
+            keepOngoingConversation: true,
+            isBuiltIn: true
+        ),
+        MorphBot(
+            id: "coder",
+            name: "Coder",
+            subtitle: "Swift & repo helper",
+            iconName: "terminal",
+            accent: .cyan,
+            instructions: "Give concise, production-ready code answers grounded in the workspace.",
+            tools: [.files, .terminal],
+            keepOngoingConversation: true,
+            isBuiltIn: true
+        )
+    ]
+
+    @Published public var bots: [MorphBot]
+    @Published public var selectedBotID: String
+    @Published public var conversations: [MorphConversation]
+    @Published public var activeConversationID: UUID?
+
+    private let storageDirectoryURL: URL?
+
+    public init(storageDirectoryURL: URL? = nil) {
+        if let storageDirectoryURL {
+            self.storageDirectoryURL = storageDirectoryURL
+        } else if !MorphEnvironment.isTestingEnvironment,
+                  let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            self.storageDirectoryURL = appSupport.appendingPathComponent("Morph", isDirectory: true)
+        } else {
+            self.storageDirectoryURL = nil
+        }
+
+        self.bots = Self.defaultBots
+        self.selectedBotID = "morph"
+        self.conversations = []
+        self.activeConversationID = nil
+
+        loadFromDisk()
+    }
+
+    public var activeBot: MorphBot {
+        bots.first(where: { $0.id == selectedBotID }) ?? bots[0]
+    }
+
+    public var activeConversation: MorphConversation? {
+        guard let activeConversationID else { return nil }
+        return conversations.first(where: { $0.id == activeConversationID })
+    }
+
+    public func bot(for id: String) -> MorphBot {
+        bots.first(where: { $0.id == id }) ?? bots[0]
+    }
+
+    public func selectBot(_ id: String) {
+        guard bots.contains(where: { $0.id == id }) else { return }
+        selectedBotID = id
+        if let activeID = activeConversationID,
+           let index = conversations.firstIndex(where: { $0.id == activeID }),
+           conversations[index].turns.isEmpty {
+            conversations[index].botID = id
+        }
+    }
+
+    @discardableResult
+    public func startNewConversation(botID: String? = nil) -> MorphConversation {
+        let resolvedBotID = botID ?? selectedBotID
+        selectedBotID = resolvedBotID
+        let conversation = MorphConversation(title: "New Chat", botID: resolvedBotID)
+        conversations.insert(conversation, at: 0)
+        activeConversationID = conversation.id
+        saveToDisk()
+        return conversation
+    }
+
+    public func selectConversation(_ id: UUID) {
+        guard let conversation = conversations.first(where: { $0.id == id }) else { return }
+        activeConversationID = id
+        selectedBotID = conversation.botID
+    }
+
+    @discardableResult
+    public func appendUserTurn(_ text: String, botID: String? = nil) -> MorphConversation {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetBotID = botID ?? selectedBotID
+
+        let index: Int
+        if let activeID = activeConversationID,
+           let existingIndex = conversations.firstIndex(where: { $0.id == activeID }) {
+            index = existingIndex
+        } else {
+            let created = MorphConversation(title: Self.deriveTitle(from: trimmed), botID: targetBotID)
+            conversations.insert(created, at: 0)
+            activeConversationID = created.id
+            index = 0
+        }
+
+        if conversations[index].turns.isEmpty || conversations[index].title == "New Chat" {
+            conversations[index].title = Self.deriveTitle(from: trimmed)
+        }
+        conversations[index].botID = targetBotID
+        conversations[index].turns.append(MorphChatTurn(role: .user, text: trimmed))
+        conversations[index].updatedAt = Date()
+
+        let updated = conversations.remove(at: index)
+        conversations.insert(updated, at: 0)
+        saveToDisk()
+        return updated
+    }
+
+    public func appendAssistantTurn(_ text: String, stepSummary: String? = nil) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        guard let activeID = activeConversationID,
+              let index = conversations.firstIndex(where: { $0.id == activeID }) else {
+            return
+        }
+
+        let lastTurn = conversations[index].turns.last
+        if lastTurn?.role == .assistant && lastTurn?.text == trimmed {
+            return
+        }
+
+        let replies = Self.suggestedFollowUps(for: trimmed, bot: bot(for: conversations[index].botID))
+        conversations[index].turns.append(
+            MorphChatTurn(
+                role: .assistant,
+                text: trimmed,
+                stepSummary: stepSummary,
+                quickReplies: replies
+            )
+        )
+        conversations[index].updatedAt = Date()
+        saveToDisk()
+    }
+
+    @discardableResult
+    public func createBot(
+        name: String,
+        subtitle: String = "Custom agent",
+        instructions: String,
+        iconName: String = "envelope.badge",
+        accent: MorphBotAccent = .coral,
+        budStyle: PlushBudStyle = .peachSprout,
+        tools: [MorphBotTool],
+        keepOngoingConversation: Bool
+    ) -> MorphBot {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedName = trimmedName.isEmpty ? "Custom Bot" : trimmedName
+        let bot = MorphBot(
+            name: resolvedName,
+            subtitle: subtitle,
+            iconName: iconName,
+            accent: accent,
+            budStyle: budStyle,
+            instructions: instructions.trimmingCharacters(in: .whitespacesAndNewlines),
+            tools: tools,
+            keepOngoingConversation: keepOngoingConversation,
+            isBuiltIn: false
+        )
+        bots.append(bot)
+        selectedBotID = bot.id
+        saveToDisk()
+        return bot
+    }
+
+    public func mentionQuery(in text: String) -> String? {
+        guard let atIndex = text.lastIndex(of: "@") else { return nil }
+        if atIndex > text.startIndex {
+            let prev = text[text.index(before: atIndex)]
+            if !prev.isWhitespace { return nil }
+        }
+        let afterAt = String(text[text.index(after: atIndex)...])
+        if afterAt.contains(where: { $0.isWhitespace }) {
+            return nil
+        }
+        return afterAt
+    }
+
+    public func botsMatchingMention(_ query: String) -> [MorphBot] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return bots }
+        return bots.filter {
+            $0.name.lowercased().contains(trimmed)
+                || $0.mentionHandle.lowercased().contains(trimmed)
+        }
+    }
+
+    public func applyingMention(_ bot: MorphBot, to text: String) -> String {
+        let token = "@\(bot.mentionHandle) "
+        guard let atIndex = text.lastIndex(of: "@") else {
+            return token + text
+        }
+        let prefix = String(text[..<atIndex])
+        return prefix + token
+    }
+
+    public func resolveMentionedBotAndPrompt(from text: String) -> (bot: MorphBot, cleanPrompt: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for bot in bots {
+            let handle = "@\(bot.mentionHandle)"
+            if let range = trimmed.range(of: handle, options: [.caseInsensitive]) {
+                let afterMatch = range.upperBound
+                let isBoundary = afterMatch == trimmed.endIndex || trimmed[afterMatch].isWhitespace
+                if isBoundary {
+                    var stripped = trimmed
+                    stripped.removeSubrange(range)
+                    let clean = stripped
+                        .replacingOccurrences(of: "  ", with: " ")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    return (bot, clean.isEmpty ? trimmed : clean)
+                }
+            }
+        }
+        return (activeBot, trimmed)
+    }
+
+    public func buildContextualGoal(for prompt: String, bot: MorphBot? = nil) -> String {
+        let active = bot ?? activeBot
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else { return "" }
+
+        var parts: [String] = []
+        if !active.instructions.isEmpty {
+            parts.append("Agent role (\(active.name)): \(active.instructions)")
+        }
+
+        if active.keepOngoingConversation,
+           let conversation = activeConversation,
+           !conversation.turns.isEmpty {
+            let recentTurns = conversation.turns.suffix(6).map { turn in
+                let label = turn.role == .user ? "User" : active.name
+                return "\(label): \(turn.text)"
+            }
+            if !recentTurns.isEmpty {
+                parts.append("Conversation so far:\n" + recentTurns.joined(separator: "\n"))
+            }
+        }
+
+        if parts.isEmpty {
+            return trimmedPrompt
+        }
+        parts.append("Current request: \(trimmedPrompt)")
+        return parts.joined(separator: "\n\n")
+    }
+
+    public func groupedConversations(
+        matching query: String,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (today: [MorphConversation], yesterday: [MorphConversation], earlier: [MorphConversation]) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = conversations
+            .filter { !$0.turns.isEmpty }
+            .filter { conv in
+                guard !trimmed.isEmpty else { return true }
+                if conv.title.lowercased().contains(trimmed) { return true }
+                return conv.turns.contains { $0.text.lowercased().contains(trimmed) }
+            }
+            .sorted { $0.updatedAt > $1.updatedAt }
+
+        var today: [MorphConversation] = []
+        var yesterday: [MorphConversation] = []
+        var earlier: [MorphConversation] = []
+
+        for conv in filtered {
+            if calendar.isDate(conv.updatedAt, inSameDayAs: now) {
+                today.append(conv)
+            } else if let yday = calendar.date(byAdding: .day, value: -1, to: now),
+                      calendar.isDate(conv.updatedAt, inSameDayAs: yday) {
+                yesterday.append(conv)
+            } else {
+                earlier.append(conv)
+            }
+        }
+        return (today, yesterday, earlier)
+    }
+
+    public static func deriveTitle(from prompt: String) -> String {
+        let cleaned = prompt
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "New Chat" }
+        let words = cleaned.split(separator: " ").prefix(5)
+        let title = words.joined(separator: " ")
+        return cleaned.split(separator: " ").count > 5 ? "\(title)…" : title
+    }
+
+    public static func suggestedFollowUps(for answer: String, bot: MorphBot) -> [String] {
+        switch bot.id {
+        case "writer":
+            return ["Make it shorter", "More formal", "Turn into bullets"]
+        case "coder":
+            return ["Explain this", "Add tests", "Simplify"]
+        case "researcher":
+            return ["Summarize key points", "Compare options", "Dig deeper"]
+        default:
+            if answer.count > 220 {
+                return ["Make it shorter", "Next steps", "Turn into bullets"]
+            }
+            return ["Tell me more", "Next steps", "Make it shorter"]
+        }
+    }
+
+    public static func relativeTimestamp(for date: Date, now: Date = Date()) -> String {
+        let seconds = max(0, Int(now.timeIntervalSince(date)))
+        if seconds < 60 { return "Just now" }
+        if seconds < 3600 { return "\(seconds / 60)m ago" }
+        if seconds < 86400 { return "\(seconds / 3600)h ago" }
+        if seconds < 172800 { return "Yesterday" }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMM d"
+        return formatter.string(from: date)
+    }
+
+    // MARK: - Persistence
+
+    private func loadFromDisk() {
+        guard let dir = storageDirectoryURL else { return }
+        let botsURL = dir.appendingPathComponent("bots.json")
+        let convsURL = dir.appendingPathComponent("conversations.json")
+
+        if let data = try? Data(contentsOf: botsURL),
+           let decoded = try? JSONDecoder().decode([MorphBot].self, from: data),
+           !decoded.isEmpty {
+            bots = decoded
+        }
+        if let data = try? Data(contentsOf: convsURL),
+           let decoded = try? JSONDecoder().decode([MorphConversation].self, from: data) {
+            conversations = decoded
+        }
+    }
+
+    private func saveToDisk() {
+        guard let dir = storageDirectoryURL else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let botsURL = dir.appendingPathComponent("bots.json")
+        let convsURL = dir.appendingPathComponent("conversations.json")
+
+        if let data = try? JSONEncoder().encode(bots) {
+            try? data.write(to: botsURL, options: .atomic)
+        }
+        if let data = try? JSONEncoder().encode(conversations) {
+            try? data.write(to: convsURL, options: .atomic)
+        }
+    }
+}

@@ -8,6 +8,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public private(set) static weak var shared: MorphController?
 
     public static let agentPopupWidth: CGFloat = 460
+    public static let agentPopupConversationWidth: CGFloat = 680
     public static let agentPopupCompactHeight: CGFloat = 44
     public static let agentPopupCollapsedHeight: CGFloat = 44
     public static let agentPopupOfflineBannerHeight: CGFloat = 40
@@ -16,6 +17,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public static let agentPopupMiniComputerCollapsedHeight: CGFloat = 46
     public static let agentPopupSignInBannerHeight: CGFloat = 44
     public static let agentPopupExpandedHeight: CGFloat = 416
+    public static let agentPopupSheetHeight: CGFloat = 456
+    public static let agentPopupBotSwitcherHeight: CGFloat = 328
     public static let agentPopupBrowserCollapsedHeight: CGFloat = 90
     public static let agentPopupBrowserExpandedHeight: CGFloat = 272
     public static let agentPopupDirectRunningHeight: CGFloat = 38
@@ -68,14 +71,34 @@ public final class MorphController: NSObject, NSWindowDelegate {
         hasVirtualComputerPreview
     }
 
+    public var currentAgentPopupWidth: CGFloat {
+        switch model.islandMode {
+        case .conversation, .history, .createBot, .settings:
+            return Self.agentPopupConversationWidth
+        case .idle:
+            return Self.agentPopupWidth
+        }
+    }
+
     public var currentAgentPopupHeight: CGFloat {
         let offlineExtra: CGFloat = model.shouldShowOfflineBanner ? Self.agentPopupOfflineBannerHeight : 0
+
+        if model.islandMode == .history || model.islandMode == .createBot || model.islandMode == .settings {
+            return Self.agentPopupSheetHeight + offlineExtra
+        }
+
+        if (model.isBotSwitcherPresented || model.activeMentionQuery != nil) && isAgentPopupIdle {
+            return Self.agentPopupBotSwitcherHeight + offlineExtra
+        }
+
         guard !isAgentPopupIdle else {
             return Self.agentPopupCompactHeight + offlineExtra
         }
+
         let runner = model.agentRunner
         let trimmedAnswer = (runner.finalAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let isErrorOnly = !runner.isRunning
+        let isErrorOnly = model.islandMode == .idle
+            && !runner.isRunning
             && !runner.isAwaitingSignIn
             && trimmedAnswer.isEmpty
             && runner.pendingApproval == nil
@@ -104,11 +127,18 @@ public final class MorphController: NSObject, NSWindowDelegate {
             if isPausedForSignIn {
                 height += Self.agentPopupSignInBannerHeight
             }
-        } else if model.shouldShowDirectAnswerRunningRow {
+        } else if model.shouldShowDirectAnswerRunningRow && model.islandMode == .idle {
             height += Self.agentPopupDirectRunningHeight
         }
 
-        if !trimmedAnswer.isEmpty {
+        if model.islandMode == .conversation {
+            let turnCount = model.conversationStore.activeConversation?.turns.count ?? 0
+            let baseThreadHeight: CGFloat = turnCount <= 1 ? 240 : min(340, CGFloat(turnCount) * 86 + 110)
+            height += baseThreadHeight
+            if model.isBotSwitcherPresented {
+                height = max(height, Self.agentPopupBotSwitcherHeight + offlineExtra)
+            }
+        } else if !trimmedAnswer.isEmpty {
             let lines = trimmedAnswer.split(separator: "\n", omittingEmptySubsequences: false)
             let wrappedLines = lines.reduce(0) { partial, line in
                 partial + max(1, Int(ceil(Double(line.count) / 62.0)))
@@ -122,7 +152,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
 
         let maxAllowed = (hasVirtualComputerPreview
             ? Self.agentPopupMaxWithPreviewHeight
-            : Self.agentPopupExpandedHeight) + offlineExtra
+            : (model.islandMode == .conversation ? Self.agentPopupSheetHeight : Self.agentPopupExpandedHeight)) + offlineExtra
         return min(maxAllowed, max(Self.agentPopupCompactHeight, height))
     }
 
@@ -199,6 +229,10 @@ public final class MorphController: NSObject, NSWindowDelegate {
         Publishers.MergeMany([
             model.$isCommandBarPresented.map { _ in () }.eraseToAnyPublisher(),
             model.$isBrowserPreviewExpanded.map { _ in () }.eraseToAnyPublisher(),
+            model.$islandMode.map { _ in () }.eraseToAnyPublisher(),
+            model.$isBotSwitcherPresented.map { _ in () }.eraseToAnyPublisher(),
+            model.$activeMentionQuery.map { _ in () }.eraseToAnyPublisher(),
+            model.conversationStore.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$steps.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$pendingApproval.map { _ in () }.eraseToAnyPublisher(),
             model.agentRunner.$finalAnswer.map { _ in () }.eraseToAnyPublisher(),
@@ -413,15 +447,21 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private func resolvedSpotlightFrame() -> NSRect? {
         let screen = currentTargetScreen ?? targetScreen()
         guard let screen else { return nil }
+        let width = currentAgentPopupWidth
+        let widthDelta = width - Self.agentPopupWidth
+        let adjustedAnchor = model.spotlightAnchorValue.map {
+            SpotlightAnchor(x: $0.x - widthDelta / 2, top: $0.top)
+        }
         let resolution = Self.resolvedSpotlightFrame(
-            anchor: model.spotlightAnchorValue,
+            anchor: adjustedAnchor,
             visible: screen.visibleFrame,
             screenFrame: screen.frame,
-            width: Self.agentPopupWidth,
+            width: width,
             height: currentAgentPopupHeight
         )
-        if let updatedAnchor = resolution.updatedAnchor {
-            model.setSpotlightAnchor(updatedAnchor)
+        if model.spotlightAnchorValue == nil, let updatedAnchor = resolution.updatedAnchor {
+            let baseAnchor = SpotlightAnchor(x: updatedAnchor.x + widthDelta / 2, top: updatedAnchor.top)
+            model.setSpotlightAnchor(baseAnchor)
         }
         return resolution.frame
     }
@@ -483,7 +523,13 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     public func handleEscapeKey() {
-        if model.agentRunner.isRunning {
+        if model.activeMentionQuery != nil {
+            model.activeMentionQuery = nil
+        } else if model.isBotSwitcherPresented {
+            model.isBotSwitcherPresented = false
+        } else if model.islandMode == .history || model.islandMode == .createBot || model.islandMode == .settings {
+            model.islandMode = model.conversationStore.activeConversation != nil ? .conversation : .idle
+        } else if model.agentRunner.isRunning {
             model.agentRunner.cancel()
         } else if !isAgentPopupIdle || hasVirtualComputerPreview {
             resetToCompactDynamicIsland()
@@ -497,6 +543,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
         MorphSandboxBrowser.shared.clearPreview()
         model.hasUnreadCompletion = false
         model.isBrowserPreviewExpanded = true
+        model.isBotSwitcherPresented = false
+        model.activeMentionQuery = nil
+        model.islandMode = .idle
         syncPanelLayout()
     }
 

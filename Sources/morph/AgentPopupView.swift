@@ -17,6 +17,9 @@ public struct AgentPopupView: View {
     @State private var isApprovalExpanded: Bool = false
     @State private var isErrorExpanded: Bool = false
     @State private var copiedAnswer: Bool = false
+    @State private var copiedTurnID: UUID?
+    @State private var expandedStepTurnIDs: Set<UUID> = []
+    @State private var previousModeBeforeSheet: MorphIslandMode = .idle
     @State private var copyResetTask: Task<Void, Never>?
     @State private var focusTask: Task<Void, Never>?
     @FocusState private var isPromptFocused: Bool
@@ -38,38 +41,151 @@ public struct AgentPopupView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            commandBar
-                .frame(height: MorphController.agentPopupCompactHeight)
+        ZStack(alignment: .topLeading) {
+            VStack(spacing: 0) {
+                switch model.islandMode {
+                case .history:
+                    FluidHistoryView(
+                        model: model,
+                        onBack: {
+                            model.islandMode = previousModeBeforeSheet
+                        },
+                        onNewChat: {
+                            startNewChat()
+                        },
+                        onSelectConversation: { conv in
+                            model.conversationStore.selectConversation(conv.id)
+                            agentRunner.clear()
+                            model.islandMode = .conversation
+                            isPromptFocused = true
+                        }
+                    )
+                case .createBot:
+                    FluidCreateBotView(
+                        model: model,
+                        onBack: {
+                            model.islandMode = previousModeBeforeSheet
+                        },
+                        onClose: {
+                            dismissPopup()
+                        },
+                        onCreated: { _ in
+                            model.conversationStore.startNewConversation()
+                            agentRunner.clear()
+                            model.islandMode = .conversation
+                            isPromptFocused = true
+                        }
+                    )
+                case .settings:
+                    FluidSettingsView(
+                        model: model,
+                        agentRunner: agentRunner,
+                        onBack: {
+                            model.islandMode = previousModeBeforeSheet
+                        },
+                        onClose: {
+                            dismissPopup()
+                        }
+                    )
+                case .conversation:
+                    conversationHeaderBar
+                        .frame(height: MorphController.agentPopupCompactHeight)
 
-            if model.shouldShowOfflineBanner {
-                Divider()
-                    .overlay(theme.hairlineSubtle)
+                    if model.shouldShowOfflineBanner {
+                        Divider()
+                            .overlay(theme.hairlineSubtle)
 
-                backendStatusStrip
-                    .frame(height: MorphController.agentPopupOfflineBannerHeight)
+                        backendStatusStrip
+                            .frame(height: MorphController.agentPopupOfflineBannerHeight)
+                    }
+
+                    Divider()
+                        .overlay(theme.hairlineSubtle)
+
+                    conversationThreadBody
+                case .idle:
+                    commandBar
+                        .frame(height: MorphController.agentPopupCompactHeight)
+
+                    if model.shouldShowOfflineBanner {
+                        Divider()
+                            .overlay(theme.hairlineSubtle)
+
+                        backendStatusStrip
+                            .frame(height: MorphController.agentPopupOfflineBannerHeight)
+                    }
+
+                    if !isIdle {
+                        Divider()
+                            .overlay(theme.hairlineSubtle)
+
+                        activeContent
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+            if let mentionQuery = model.activeMentionQuery,
+               model.islandMode == .idle || model.islandMode == .conversation {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        model.activeMentionQuery = nil
+                    }
+
+                MentionBotPopover(
+                    bots: model.conversationStore.botsMatchingMention(mentionQuery),
+                    onSelectBot: { bot in
+                        promptText = model.conversationStore.applyingMention(bot, to: promptText)
+                        model.conversationStore.selectBot(bot.id)
+                        model.activeMentionQuery = nil
+                        isPromptFocused = true
+                    },
+                    onCreateNewBot: {
+                        model.activeMentionQuery = nil
+                        previousModeBeforeSheet = model.islandMode
+                        model.islandMode = .createBot
+                    }
+                )
+                .padding(.top, model.islandMode == .idle ? 48 : 46)
+                .padding(.leading, 14)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
             }
 
-            if !isIdle {
-                Divider()
-                    .overlay(theme.hairlineSubtle)
+            if model.isBotSwitcherPresented {
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.easeInOut(duration: 0.14)) {
+                            model.isBotSwitcherPresented = false
+                        }
+                    }
 
-                activeContent
+                BotSwitcherPopover(model: model) {
+                    previousModeBeforeSheet = model.islandMode
+                    model.islandMode = .createBot
+                }
+                .padding(.top, 46)
+                .padding(.leading, model.islandMode == .conversation ? 70 : 10)
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(popupBackground)
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
         )
-        .overlay(
-            quickWorkflowShortcuts
-        )
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .preferredColorScheme(theme.mode == .system ? nil : (theme.isDark ? .dark : .light))
         .onAppear {
             handlePresentationChange(isPresented: model.isCommandBarPresented)
+        }
+        .onChange(of: promptText) { _, newValue in
+            if model.islandMode == .idle || model.islandMode == .conversation {
+                model.activeMentionQuery = model.conversationStore.mentionQuery(in: newValue)
+            } else {
+                model.activeMentionQuery = nil
+            }
         }
         .onChange(of: model.isCommandBarPresented) { _, isPresented in
             handlePresentationChange(isPresented: isPresented)
@@ -81,6 +197,14 @@ public struct AgentPopupView: View {
             sandboxBrowser.setLivePreviewEnabled(
                 ((isRunning && model.hasVirtualComputerPreview) || agentRunner.isAwaitingSignIn) && model.isCommandBarPresented
             )
+            if !isRunning {
+                recordCompletedAssistantTurnIfNeeded()
+            }
+        }
+        .onChange(of: agentRunner.finalAnswer) { _, _ in
+            if !agentRunner.isRunning {
+                recordCompletedAssistantTurnIfNeeded()
+            }
         }
         .onChange(of: agentRunner.isAwaitingSignIn) { _, isAwaiting in
             sandboxBrowser.setLivePreviewEnabled(
@@ -142,32 +266,6 @@ public struct AgentPopupView: View {
         }
     }
 
-    @ViewBuilder
-    private var quickWorkflowShortcuts: some View {
-        if isIdle {
-            HStack(spacing: 0) {
-                ForEach(Array(NotchModel.defaultQuickWorkflows.enumerated()), id: \.element.id) { index, workflow in
-                    if let key = KeyEquivalent(String(index + 1).first ?? "1") as KeyEquivalent? {
-                        Button("") {
-                            selectQuickWorkflow(workflow)
-                        }
-                        .keyboardShortcut(key, modifiers: .command)
-                        .opacity(0)
-                        .frame(width: 0, height: 0)
-                        .allowsHitTesting(false)
-                    }
-                }
-            }
-            .frame(width: 0, height: 0)
-            .clipped()
-        }
-    }
-
-    private func selectQuickWorkflow(_ workflow: QuickWorkflow) {
-        promptText = model.applyQuickWorkflow(workflow)
-        isPromptFocused = true
-    }
-
     // MARK: - Command Bar
 
     private var commandBar: some View {
@@ -176,44 +274,142 @@ public struct AgentPopupView: View {
 
     private var promptCommandBar: some View {
         let hasPromptText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let primaryTextColor = theme.isDark
-            ? Color(red: 0.961, green: 0.961, blue: 0.969)
-            : theme.textPrimary
 
-        return HStack(spacing: 0) {
+        return HStack(spacing: 8) {
             if let leadingIcon = statusLeadingIcon {
                 leadingIcon
-                    .padding(.trailing, 10)
             }
 
-            TextField(
-                "",
+            HighlightedMentionField(
                 text: $promptText,
-                prompt: Text(isIdle ? "Ask Morph..." : "Ask Morph to do anything...")
-                    .foregroundColor(theme.textTertiary)
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 14.5, weight: .regular))
-            .foregroundColor(primaryTextColor)
-            .focused($isPromptFocused)
-            .frame(maxWidth: .infinity)
-            .accessibilityIdentifier("spotlight-prompt-field")
-            .onSubmit {
+                placeholder: "Ask anything... or @bot",
+                bots: model.conversationStore.bots,
+                fontSize: 14,
+                isDark: theme.isDark
+            ) {
                 if !agentRunner.isRunning {
                     submitPrompt()
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: 24)
+            .focused($isPromptFocused)
+            .accessibilityIdentifier("spotlight-prompt-field")
 
             HStack(spacing: 6) {
-                submitButton(hasPromptText: hasPromptText)
+                IslandCircleIconButton(
+                    systemName: "plus",
+                    accessibilityLabelText: "New Chat",
+                    identifier: "spotlight-new-chat-button"
+                ) {
+                    startNewChat()
+                }
+                .help("New Chat")
+
+                IslandCircleIconButton(
+                    systemName: "clock.arrow.circlepath",
+                    accessibilityLabelText: "Conversations",
+                    identifier: "spotlight-history-button"
+                ) {
+                    previousModeBeforeSheet = model.islandMode
+                    model.isBotSwitcherPresented = false
+                    model.activeMentionQuery = nil
+                    model.islandMode = .history
+                }
+                .help("Conversations")
+
                 settingsButton
+                submitButton(hasPromptText: hasPromptText)
             }
-            .padding(.leading, 8)
         }
         .padding(.leading, 18)
         .padding(.trailing, 8)
-        // Drag the bar by its chrome: this sits behind the text field and
-        // buttons, so only empty padding / non-interactive chrome start a drag.
+        .background(SpotlightDragHandle())
+    }
+
+    private var conversationHeaderBar: some View {
+        let activeBot = model.conversationStore.activeBot
+        let title = model.conversationStore.activeConversation?.title ?? "New Chat"
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 7) {
+                Button {
+                    dismissPopup()
+                } label: {
+                    Circle()
+                        .fill(Color(red: 1.0, green: 0.37, blue: 0.34))
+                        .frame(width: 11, height: 11)
+                }
+                .buttonStyle(.plain)
+                .help("Close")
+
+                Button {
+                    MorphController.shared?.resetToCompactDynamicIsland()
+                } label: {
+                    Circle()
+                        .fill(Color(red: 0.99, green: 0.74, blue: 0.18))
+                        .frame(width: 11, height: 11)
+                }
+                .buttonStyle(.plain)
+                .help("Collapse to Island")
+
+                Button {
+                    previousModeBeforeSheet = .conversation
+                    model.isBotSwitcherPresented = false
+                    model.islandMode = .settings
+                } label: {
+                    Circle()
+                        .fill(Color(red: 0.15, green: 0.79, blue: 0.25))
+                        .frame(width: 11, height: 11)
+                }
+                .buttonStyle(.plain)
+                .help("Settings")
+            }
+            .padding(.leading, 4)
+
+            BotSwitcherPillButton(
+                bot: activeBot,
+                isExpanded: model.isBotSwitcherPresented,
+                showAvatar: false
+            ) {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    model.isBotSwitcherPresented.toggle()
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(theme.textPrimary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 6) {
+                IslandCircleIconButton(
+                    systemName: "plus",
+                    accessibilityLabelText: "New Chat",
+                    identifier: "conversation-new-chat-button"
+                ) {
+                    startNewChat()
+                }
+                .help("New Chat")
+
+                IslandCircleIconButton(
+                    systemName: "clock.arrow.circlepath",
+                    accessibilityLabelText: "Conversations",
+                    identifier: "conversation-history-button"
+                ) {
+                    previousModeBeforeSheet = .conversation
+                    model.isBotSwitcherPresented = false
+                    model.islandMode = .history
+                }
+                .help("Conversations")
+            }
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 10)
         .background(SpotlightDragHandle())
     }
 
@@ -260,7 +456,9 @@ public struct AgentPopupView: View {
 
     private var settingsButton: some View {
         Button {
-            MorphController.shared?.presentConnectorsSettings()
+            previousModeBeforeSheet = model.islandMode
+            model.isBotSwitcherPresented = false
+            model.islandMode = .settings
         } label: {
             Image(systemName: "gearshape")
                 .font(.system(size: 12, weight: .medium))
@@ -387,11 +585,53 @@ public struct AgentPopupView: View {
     private func submitPrompt() {
         let trimmed = promptText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
-        lastSubmittedGoal = trimmed
-        _ = agentRunner.submit(goal: trimmed)
+        submitConversationMessage(trimmed)
+    }
+
+    private func submitConversationMessage(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !agentRunner.isRunning else { return }
+
+        let (resolvedBot, cleanPrompt) = model.conversationStore.resolveMentionedBotAndPrompt(from: trimmed)
+        model.conversationStore.selectBot(resolvedBot.id)
+        let contextualGoal = model.conversationStore.buildContextualGoal(for: cleanPrompt, bot: resolvedBot)
+        model.conversationStore.appendUserTurn(cleanPrompt, botID: resolvedBot.id)
+        model.isBotSwitcherPresented = false
+        model.activeMentionQuery = nil
+        model.islandMode = .conversation
+        lastSubmittedGoal = contextualGoal
+        promptText = ""
+        _ = agentRunner.submit(goal: contextualGoal)
         if UserDefaults.standard.bool(forKey: "morph.autoHideOnSubmit") {
             dismissPopup()
         }
+    }
+
+    private func startNewChat() {
+        agentRunner.clear()
+        MorphSandboxBrowser.shared.clearPreview()
+        model.conversationStore.startNewConversation()
+        model.isBotSwitcherPresented = false
+        model.islandMode = .conversation
+        promptText = ""
+        isPromptFocused = true
+    }
+
+    private func recordCompletedAssistantTurnIfNeeded() {
+        guard model.islandMode == .conversation else { return }
+        guard let answer = agentRunner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !answer.isEmpty else {
+            return
+        }
+        let stepCount = agentRunner.steps.count
+        let summary: String?
+        if stepCount > 0 {
+            let durationText = agentRunner.lastDurationSeconds.map { String(format: "%.1fs", $0) }
+            summary = durationText.map { "Completed \(stepCount) steps · \($0)" } ?? "Completed \(stepCount) steps"
+        } else {
+            summary = nil
+        }
+        model.conversationStore.appendAssistantTurn(answer, stepSummary: summary)
     }
 
     private func retryFromError() {
@@ -415,6 +655,253 @@ public struct AgentPopupView: View {
             controller.dismissAgentPopup()
         } else {
             onClose()
+        }
+    }
+
+    // MARK: - Conversation Thread View (Concept 1)
+
+    private var conversationThreadBody: some View {
+        let turns = model.conversationStore.activeConversation?.turns ?? []
+        let activeBot = model.conversationStore.activeBot
+        let latestReplies = turns.last?.role == .assistant ? (turns.last?.quickReplies ?? []) : []
+        let hasPromptText = !promptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if turns.isEmpty && !agentRunner.isRunning && agentRunner.errorMessage == nil {
+                            VStack(spacing: 6) {
+                                BotAvatarBadge(bot: activeBot, size: 32)
+                                Text("Chat with \(activeBot.name)")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(theme.textPrimary)
+                                if !activeBot.subtitle.isEmpty {
+                                    Text(activeBot.subtitle)
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(theme.textSecondary)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
+                        }
+
+                        ForEach(turns) { turn in
+                            chatTurnRow(turn)
+                                .id(turn.id)
+                        }
+
+                        if let approval = agentRunner.pendingApproval {
+                            inlineApprovalRow(approval)
+                        }
+
+                        if let error = agentRunner.errorMessage, !error.isEmpty {
+                            inlineErrorRow(error)
+                        }
+
+                        if shouldShowMiniBrowserBar {
+                            miniBrowserCard
+                        } else if model.shouldShowDirectAnswerRunningRow {
+                            directAnswerRunningRow
+                        }
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id("thread-bottom")
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                }
+                .onChange(of: turns.count) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("thread-bottom", anchor: .bottom)
+                    }
+                }
+                .onChange(of: agentRunner.isRunning) { _, _ in
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        proxy.scrollTo("thread-bottom", anchor: .bottom)
+                    }
+                }
+            }
+
+            if !agentRunner.isRunning && !latestReplies.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(latestReplies, id: \.self) { reply in
+                            Button {
+                                submitConversationMessage(reply)
+                            } label: {
+                                Text(reply)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.textPrimary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule(style: .continuous)
+                                            .fill(theme.cardBackgroundSubtle)
+                                    )
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("quick-reply-chip")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                }
+            }
+
+            HStack(spacing: 8) {
+                HighlightedMentionField(
+                    text: $promptText,
+                    placeholder: "Message \(activeBot.name)... or @bot",
+                    bots: model.conversationStore.bots,
+                    fontSize: 13.5,
+                    isDark: theme.isDark
+                ) {
+                    if !agentRunner.isRunning {
+                        submitPrompt()
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: 22)
+                .focused($isPromptFocused)
+                .accessibilityIdentifier("conversation-reply-field")
+
+                Image(systemName: "paperclip")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.textTertiary)
+
+                Image(systemName: "mic")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(theme.textTertiary)
+
+                if agentRunner.isRunning {
+                    Button {
+                        agentRunner.cancel()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(theme.textPrimary)
+                            .frame(width: 26, height: 26)
+                            .background(Circle().fill(theme.cardBackgroundElevated))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("conversation-stop-button")
+                } else {
+                    Button {
+                        submitPrompt()
+                    } label: {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(hasPromptText ? (theme.isDark ? Color(red: 0.05, green: 0.05, blue: 0.07) : .white) : theme.textTertiary)
+                            .frame(width: 26, height: 26)
+                            .background(
+                                Circle()
+                                    .fill(hasPromptText ? (theme.isDark ? Color.white.opacity(0.92) : theme.activePillBackground) : theme.cardBackgroundElevated)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!hasPromptText)
+                    .accessibilityIdentifier("spotlight-submit-button")
+                }
+            }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(theme.cardBackgroundSubtle)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
+        }
+    }
+
+    @ViewBuilder
+    private func chatTurnRow(_ turn: MorphChatTurn) -> some View {
+        if turn.role == .user {
+            HStack {
+                Spacer(minLength: 48)
+                Text(turn.text)
+                    .font(.system(size: 13))
+                    .foregroundColor(theme.textPrimary)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(theme.cardBackgroundElevated)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                    )
+                    .textSelection(.enabled)
+            }
+        } else {
+            let activeBot = model.conversationStore.activeBot
+            HStack(alignment: .top, spacing: 10) {
+                BotAvatarBadge(bot: activeBot, size: 22)
+                    .padding(.top, 2)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    if let stepSummary = turn.stepSummary {
+                        let isExpanded = expandedStepTurnIDs.contains(turn.id)
+                        Button {
+                            if isExpanded {
+                                expandedStepTurnIDs.remove(turn.id)
+                            } else {
+                                expandedStepTurnIDs.insert(turn.id)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 9.5, weight: .bold))
+                                Text(stepSummary)
+                                    .font(.system(size: 11, weight: .medium))
+                            }
+                            .foregroundColor(theme.textSecondary)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Text(turn.text)
+                        .font(.system(size: 13.5))
+                        .foregroundColor(theme.textPrimary)
+                        .lineSpacing(3.5)
+                        .textSelection(.enabled)
+
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(turn.text, forType: .string)
+                        copiedTurnID = turn.id
+                        MorphHaptics.generic()
+                    } label: {
+                        Image(systemName: copiedTurnID == turn.id ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy reply")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

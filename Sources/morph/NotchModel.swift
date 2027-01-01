@@ -79,6 +79,10 @@ public final class NotchModel: ObservableObject {
     }
     @Published public var theme: MorphTheme = MorphTheme.shared
     @Published public var agentRunner: AgentRunner = AgentRunner(allowUserDesktop: false)
+    @Published public var conversationStore: MorphConversationStore = MorphConversationStore()
+    @Published public var islandMode: MorphIslandMode = .idle
+    @Published public var isBotSwitcherPresented: Bool = false
+    @Published public var activeMentionQuery: String? = nil
 
     private var cancellables = Set<AnyCancellable>()
 
@@ -100,6 +104,12 @@ public final class NotchModel: ObservableObject {
             .store(in: &cancellables)
 
         theme.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &cancellables)
+
+        conversationStore.objectWillChange
             .sink { [weak self] _ in
                 self?.objectWillChange.send()
             }
@@ -135,7 +145,8 @@ public final class NotchModel: ObservableObject {
     }
 
     public var isAgentPopupIdle: Bool {
-        agentRunner.steps.isEmpty
+        islandMode == .idle
+            && agentRunner.steps.isEmpty
             && agentRunner.pendingApproval == nil
             && agentRunner.finalAnswer == nil
             && (agentRunner.errorMessage?.isEmpty ?? true)
