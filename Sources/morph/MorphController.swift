@@ -51,6 +51,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
         setupObservers()
         setupClickOutsideMonitor()
         configureNotificationActivation()
+        if !MorphEnvironment.isTestingEnvironment {
+            configureScheduleExecutor()
+        }
     }
 
     public var isAgentPopupOpen: Bool {
@@ -300,6 +303,22 @@ public final class MorphController: NSObject, NSWindowDelegate {
                 }
             }
         }
+    }
+
+    private func configureScheduleExecutor() {
+        MorphScheduleStore.shared.startScheduler { [weak self] goal in
+            await self?.executeScheduledTask(goal: goal) ?? "Skipped: controller unavailable."
+        }
+    }
+
+    private func executeScheduledTask(goal: String) async -> String {
+        let runner = AgentRunner(allowUserDesktop: false)
+        if !model.agentRunner.selectedModel.isEmpty {
+            runner.selectedModel = model.agentRunner.selectedModel
+        }
+        let task = runner.submit(goal: goal)
+        await task.value
+        return runner.finalAnswer ?? runner.errorMessage ?? "Completed."
     }
 
     private func handleRunningTransition(isRunning: Bool) {

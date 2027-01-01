@@ -57,6 +57,10 @@ public final class MorphScheduleStore: ObservableObject {
 
     @Published public private(set) var items: [ScheduledItem] = []
 
+    public var hasActiveSchedules: Bool {
+        items.contains(where: \.isEnabled)
+    }
+
     public let storageURL: URL
     private var schedulerTask: Task<Void, Never>?
 
@@ -113,6 +117,53 @@ public final class MorphScheduleStore: ObservableObject {
         items.remove(at: index)
         persist()
         return true
+    }
+
+    public func setEnabled(_ isEnabled: Bool, id: UUID) {
+        guard let index = items.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        items[index].isEnabled = isEnabled
+        if isEnabled && items[index].nextRunAt < Date() {
+            items[index].nextRunAt = Date().addingTimeInterval(items[index].intervalSeconds ?? 60)
+        }
+        persist()
+    }
+
+    public static func relativeNextRunLabel(for date: Date, now: Date = Date()) -> String {
+        let delta = date.timeIntervalSince(now)
+        if delta <= 0 {
+            return "Due now"
+        }
+        if delta < 3600 {
+            let minutes = max(1, Int(delta / 60))
+            return "in \(minutes)m"
+        }
+        if delta < 86400 {
+            let hours = max(1, Int(delta / 3600))
+            return "in \(hours)h"
+        }
+        let days = max(1, Int(delta / 86400))
+        return "in \(days)d"
+    }
+
+    public static func intervalLabel(for seconds: TimeInterval?) -> String? {
+        guard let seconds, seconds > 0 else {
+            return nil
+        }
+        if seconds < 3600 {
+            let minutes = max(1, Int(seconds / 60))
+            return "Every \(minutes)m"
+        }
+        if seconds == 86400 {
+            return "Daily"
+        }
+        if seconds < 86400 {
+            let hours = max(1, Int(seconds / 3600))
+            return "Every \(hours)h"
+        }
+        let days = max(1, Int(seconds / 86400))
+        return "Every \(days)d"
     }
 
     public func listItems() -> [ScheduledItem] {

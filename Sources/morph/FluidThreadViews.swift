@@ -602,132 +602,532 @@ struct BotSwitcherPopover: View {
 }
 
 struct FluidHistoryView: View {
+    enum HubTab: String, CaseIterable {
+        case chats = "Chats"
+        case schedules = "Schedules"
+    }
+
+    private static let emeraldDot = Color(red: 0.28, green: 0.78, blue: 0.58)
+    private static let skyBlueDot = Color(red: 0.36, green: 0.68, blue: 0.96)
+    private static let schedulePresets: [(label: String, delay: TimeInterval, interval: TimeInterval?)] = [
+        ("1m", 60, nil),
+        ("15m", 900, nil),
+        ("1h", 3600, nil),
+        ("Every 4h", 14400, 14400),
+        ("Daily", 86400, 86400)
+    ]
+
     @ObservedObject var model: NotchModel
     @ObservedObject private var theme = MorphTheme.shared
+    @ObservedObject private var scheduleStore = MorphScheduleStore.shared
+    @State private var selectedTab: HubTab
     @State private var searchQuery: String = ""
     @State private var hoveredConversationID: UUID?
+    @State private var isCreatingSchedule: Bool = false
+    @State private var newScheduleTitle: String = ""
+    @State private var newScheduleKind: MorphScheduleStore.ScheduledItem.Kind = .task
+    @State private var newScheduleGoal: String = ""
+    @State private var newSchedulePresetIndex: Int = 1
 
     let onBack: () -> Void
     let onNewChat: () -> Void
     let onSelectConversation: (MorphConversation) -> Void
 
+    init(
+        model: NotchModel,
+        onBack: @escaping () -> Void,
+        onNewChat: @escaping () -> Void,
+        onSelectConversation: @escaping (MorphConversation) -> Void,
+        initialTab: HubTab = .chats
+    ) {
+        self.model = model
+        self.onBack = onBack
+        self.onNewChat = onNewChat
+        self.onSelectConversation = onSelectConversation
+        self._selectedTab = State(initialValue: initialTab)
+    }
+
     var body: some View {
-        let grouped = model.conversationStore.groupedConversations(matching: searchQuery)
-
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                IslandCircleIconButton(
-                    systemName: "chevron.left",
-                    accessibilityLabelText: "Back",
-                    identifier: "history-back-button",
-                    action: onBack
-                )
+            ZStack {
+                hubTabSegmentedPill
 
-                Text("Conversations")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundColor(theme.textPrimary)
+                HStack(spacing: 10) {
+                    IslandCircleIconButton(
+                        systemName: "chevron.left",
+                        accessibilityLabelText: "Back",
+                        identifier: "history-back-button",
+                        action: onBack
+                    )
 
-                Spacer()
+                    Spacer()
 
-                if !model.conversationStore.conversations.isEmpty {
-                    Button {
-                        model.conversationStore.clearAllConversations()
-                    } label: {
-                        Text("Clear")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
-                            .padding(.horizontal, 8)
+                    if selectedTab == .chats {
+                        if !model.conversationStore.conversations.isEmpty {
+                            Button {
+                                model.conversationStore.clearAllConversations()
+                            } label: {
+                                Text("Clear")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(theme.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 5)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("history-clear-all-button")
+                        }
+
+                        Button(action: onNewChat) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("New Chat")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundColor(theme.textPrimary)
+                            .padding(.horizontal, 10)
                             .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("history-new-chat-button")
+                    } else {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                isCreatingSchedule.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("New Schedule")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundColor(theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("schedules-new-button")
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("history-clear-all-button")
                 }
-
-                Button(action: onNewChat) {
-                    HStack(spacing: 4) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("New Chat")
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundColor(theme.textPrimary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(theme.cardBackgroundSubtle)
-                    )
-                    .overlay(
-                        Capsule(style: .continuous)
-                            .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("history-new-chat-button")
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
 
             Divider().overlay(theme.hairlineSubtle)
 
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(theme.textTertiary)
-                TextField(
-                    "",
-                    text: $searchQuery,
-                    prompt: Text("Search past chats...").foregroundColor(theme.textTertiary)
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-                .foregroundColor(theme.textPrimary)
-                .accessibilityIdentifier("history-search-field")
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(theme.cardBackgroundSubtle)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-            )
-            .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
-
-            if grouped.today.isEmpty && grouped.yesterday.isEmpty && grouped.earlier.isEmpty {
-                VStack(spacing: 6) {
-                    Spacer()
-                    Image(systemName: "bubble.left.and.bubble.right")
-                        .font(.system(size: 22, weight: .light))
-                        .foregroundColor(theme.textTertiary)
-                    Text(searchQuery.isEmpty ? "No conversations yet" : "No matching chats")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(theme.textSecondary)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if selectedTab == .chats {
+                chatsContent
             } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        if !grouped.today.isEmpty {
-                            historySection(title: "TODAY", items: grouped.today)
-                        }
-                        if !grouped.yesterday.isEmpty {
-                            historySection(title: "YESTERDAY", items: grouped.yesterday)
-                        }
-                        if !grouped.earlier.isEmpty {
-                            historySection(title: "EARLIER", items: grouped.earlier)
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                }
+                schedulesContent
             }
         }
+    }
+
+    private var hubTabSegmentedPill: some View {
+        HStack(spacing: 2) {
+            ForEach(HubTab.allCases, id: \.self) { tab in
+                let isSelected = selectedTab == tab
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) {
+                        selectedTab = tab
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Text(tab.rawValue)
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
+
+                        if tab == .schedules && scheduleStore.hasActiveSchedules {
+                            Circle()
+                                .fill(Self.emeraldDot)
+                                .frame(width: 5, height: 5)
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(isSelected ? theme.cardBackground : Color.clear)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(tab == .chats ? "hub-tab-chats" : "hub-tab-schedules")
+            }
+        }
+        .padding(2)
+        .background(
+            Capsule(style: .continuous)
+                .fill(theme.cardBackgroundSubtle)
+        )
+        .overlay(
+            Capsule(style: .continuous)
+                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+        )
+    }
+
+    @ViewBuilder
+    private var chatsContent: some View {
+        let grouped = model.conversationStore.groupedConversations(matching: searchQuery)
+
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(theme.textTertiary)
+            TextField(
+                "",
+                text: $searchQuery,
+                prompt: Text("Search past chats...").foregroundColor(theme.textTertiary)
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5))
+            .foregroundColor(theme.textPrimary)
+            .accessibilityIdentifier("history-search-field")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(theme.cardBackgroundSubtle)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+        )
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 6)
+
+        if grouped.today.isEmpty && grouped.yesterday.isEmpty && grouped.earlier.isEmpty {
+            VStack(spacing: 6) {
+                Spacer()
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundColor(theme.textTertiary)
+                Text(searchQuery.isEmpty ? "No conversations yet" : "No matching chats")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                Spacer()
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    if !grouped.today.isEmpty {
+                        historySection(title: "TODAY", items: grouped.today)
+                    }
+                    if !grouped.yesterday.isEmpty {
+                        historySection(title: "YESTERDAY", items: grouped.yesterday)
+                    }
+                    if !grouped.earlier.isEmpty {
+                        historySection(title: "EARLIER", items: grouped.earlier)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var schedulesContent: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                if isCreatingSchedule {
+                    newScheduleCard
+                }
+
+                if scheduleStore.items.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "clock.badge.checkmark")
+                            .font(.system(size: 22, weight: .light))
+                            .foregroundColor(theme.textTertiary)
+                        Text("No autonomous schedules yet")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, isCreatingSchedule ? 24 : 72)
+                } else {
+                    ForEach(scheduleStore.items) { item in
+                        scheduleRow(item)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var newScheduleCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField(
+                    "",
+                    text: $newScheduleTitle,
+                    prompt: Text("Title").foregroundColor(theme.textTertiary)
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(theme.textPrimary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(theme.cardBackgroundSubtle)
+                )
+
+                HStack(spacing: 2) {
+                    scheduleKindButton(label: "Task", kind: .task)
+                    scheduleKindButton(label: "Reminder", kind: .reminder)
+                }
+                .padding(2)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(theme.cardBackgroundSubtle)
+                )
+            }
+
+            TextField(
+                "",
+                text: $newScheduleGoal,
+                prompt: Text(newScheduleKind == .task ? "Goal for Morph to run..." : "Reminder message...")
+                    .foregroundColor(theme.textTertiary)
+            )
+            .textFieldStyle(.plain)
+            .font(.system(size: 12))
+            .foregroundColor(theme.textPrimary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(theme.cardBackgroundSubtle)
+            )
+
+            HStack(spacing: 6) {
+                ForEach(Array(Self.schedulePresets.enumerated()), id: \.offset) { index, preset in
+                    let isSelected = newSchedulePresetIndex == index
+                    Button {
+                        newSchedulePresetIndex = index
+                    } label: {
+                        Text(preset.label)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                            .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(isSelected ? theme.elevatedHoverBackground : theme.cardBackgroundSubtle)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
+                Spacer()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        resetScheduleDraft()
+                        isCreatingSchedule = false
+                    }
+                } label: {
+                    Text("Cancel")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    let safeIndex = Self.schedulePresets.indices.contains(newSchedulePresetIndex) ? newSchedulePresetIndex : 1
+                    let preset = Self.schedulePresets[safeIndex]
+                    scheduleStore.schedule(
+                        title: newScheduleTitle,
+                        kind: newScheduleKind,
+                        goalOrMessage: newScheduleGoal,
+                        delaySeconds: preset.delay,
+                        intervalSeconds: preset.interval
+                    )
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        resetScheduleDraft()
+                        isCreatingSchedule = false
+                    }
+                } label: {
+                    Text("Save")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.elevatedHoverBackground)
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("schedules-save-button")
+            }
+        }
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(theme.cardBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+        )
+    }
+
+    private func scheduleKindButton(label: String, kind: MorphScheduleStore.ScheduledItem.Kind) -> some View {
+        let isSelected = newScheduleKind == kind
+        return Button {
+            newScheduleKind = kind
+        } label: {
+            Text(label)
+                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(isSelected ? theme.cardBackground : Color.clear)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func scheduleRow(_ item: MorphScheduleStore.ScheduledItem) -> some View {
+        let dotColor: Color = {
+            guard item.isEnabled else { return theme.textTertiary.opacity(0.45) }
+            return item.kind == .task ? Self.emeraldDot : Self.skyBlueDot
+        }()
+        let kindLabel = item.kind == .task ? "Task" : "Reminder"
+        let intervalLabel = formattedInterval(item.intervalSeconds)
+        let nextRunLabel = formattedNextRun(for: item)
+
+        return HStack(spacing: 10) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.title)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(item.isEnabled ? theme.textPrimary : theme.textSecondary)
+                    .lineLimit(1)
+
+                Text("\(kindLabel)\(intervalLabel) · \(nextRunLabel)")
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundColor(theme.textSecondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                scheduleStore.setEnabled(!item.isEnabled, id: item.id)
+            } label: {
+                Image(systemName: item.isEnabled ? "pause.fill" : "play.fill")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("schedule-toggle-\(item.id.uuidString)")
+            .help(item.isEnabled ? "Pause schedule" : "Resume schedule")
+
+            Button {
+                scheduleStore.cancel(id: item.id)
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("schedule-delete-\(item.id.uuidString)")
+            .help("Delete schedule")
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(theme.cardBackgroundSubtle.opacity(0.65))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                .opacity(item.isEnabled ? 1 : 0.4)
+        )
+    }
+
+    private func resetScheduleDraft() {
+        newScheduleTitle = ""
+        newScheduleKind = .task
+        newScheduleGoal = ""
+        newSchedulePresetIndex = 1
+    }
+
+    private func formattedInterval(_ intervalSeconds: TimeInterval?) -> String {
+        guard let intervalSeconds, intervalSeconds > 0 else { return "" }
+        let totalMinutes = Int(intervalSeconds / 60)
+        if totalMinutes >= 1440, totalMinutes % 1440 == 0 {
+            let days = totalMinutes / 1440
+            return days == 1 ? " · Daily" : " · Every \(days)d"
+        }
+        if totalMinutes >= 60, totalMinutes % 60 == 0 {
+            return " · Every \(totalMinutes / 60)h"
+        }
+        return " · Every \(max(1, totalMinutes))m"
+    }
+
+    private func formattedNextRun(for item: MorphScheduleStore.ScheduledItem) -> String {
+        guard item.isEnabled else { return "Paused" }
+        let delta = item.nextRunAt.timeIntervalSinceNow
+        if delta <= 0 {
+            return "Due now"
+        }
+        if delta < 60 {
+            return "in \(max(1, Int(ceil(delta))))s"
+        }
+        let minutes = Int(ceil(delta / 60))
+        if minutes < 60 {
+            return "in \(minutes)m"
+        }
+        let hours = Int(delta / 3600)
+        if hours < 24 {
+            return "in \(hours)h"
+        }
+        let days = Int(delta / 86400)
+        return "in \(days)d"
     }
 
     private func historySection(title: String, items: [MorphConversation]) -> some View {

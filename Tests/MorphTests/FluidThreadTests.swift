@@ -326,6 +326,47 @@ final class FluidThreadTests: XCTestCase {
         model.islandMode = .history
         try capture(model: model, width: 680, height: 456, filename: "test_shot_7_history.png")
 
+        // 8b. Hub Schedules tab
+        let testScheduleStore = MorphScheduleStore.shared
+        let s1 = testScheduleStore.schedule(
+            title: "Morning Weather Brief",
+            kind: .task,
+            goalOrMessage: "Check LA weather and summarize",
+            delaySeconds: 3600,
+            intervalSeconds: 86400
+        )
+        let s2 = testScheduleStore.schedule(
+            title: "Submit Expense Report",
+            kind: .reminder,
+            goalOrMessage: "Remember to submit Q1 receipts",
+            delaySeconds: 900
+        )
+        let schedulesHub = ZStack {
+            Color(red: 0.06, green: 0.07, blue: 0.11)
+            FluidHistoryView(
+                model: model,
+                onBack: {},
+                onNewChat: {},
+                onSelectConversation: { _ in },
+                initialTab: .schedules
+            )
+            .frame(width: 680, height: 456)
+            .background(Color(red: 0.085, green: 0.088, blue: 0.10))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+        let hubHosting = NSHostingView(rootView: schedulesHub)
+        hubHosting.frame = NSRect(x: 0, y: 0, width: 680, height: 456)
+        hubHosting.appearance = NSAppearance(named: .darkAqua)
+        hubHosting.layoutSubtreeIfNeeded()
+        if let rep = hubHosting.bitmapImageRepForCachingDisplay(in: hubHosting.bounds) {
+            hubHosting.cacheDisplay(in: hubHosting.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: dirURL.appendingPathComponent("test_shot_16_hub_schedules.png"))
+            }
+        }
+        _ = testScheduleStore.cancel(id: s1.id)
+        _ = testScheduleStore.cancel(id: s2.id)
+
         // 9. Rich Markdown Weather Response in Conversation Thread
         model.conversationStore.startNewConversation()
         model.conversationStore.appendUserTurn("What is the weather in Los Angeles right now?")
@@ -1049,5 +1090,40 @@ final class FluidThreadTests: XCTestCase {
 
         let reloaded = MorphConversationStore(storageDirectoryURL: tempDir)
         XCTAssertEqual(reloaded.effortLevel, .high)
+    }
+
+    func testScheduleStoreHelpersToggleAndRelativeLabels() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-sched-ui-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let store = MorphScheduleStore(storageURL: tempURL)
+        XCTAssertFalse(store.hasActiveSchedules)
+
+        let item = store.schedule(
+            title: "Daily Brief",
+            kind: .task,
+            goalOrMessage: "Summarize weather",
+            delaySeconds: 1800,
+            intervalSeconds: 86400
+        )
+        XCTAssertTrue(store.hasActiveSchedules)
+
+        store.setEnabled(false, id: item.id)
+        XCTAssertFalse(store.hasActiveSchedules)
+
+        store.setEnabled(true, id: item.id)
+        XCTAssertTrue(store.hasActiveSchedules)
+
+        let now = Date()
+        XCTAssertEqual(MorphScheduleStore.relativeNextRunLabel(for: now.addingTimeInterval(-10), now: now), "Due now")
+        XCTAssertEqual(MorphScheduleStore.relativeNextRunLabel(for: now.addingTimeInterval(300), now: now), "in 5m")
+        XCTAssertEqual(MorphScheduleStore.relativeNextRunLabel(for: now.addingTimeInterval(7200), now: now), "in 2h")
+        XCTAssertEqual(MorphScheduleStore.relativeNextRunLabel(for: now.addingTimeInterval(172800), now: now), "in 2d")
+
+        XCTAssertNil(MorphScheduleStore.intervalLabel(for: nil))
+        XCTAssertEqual(MorphScheduleStore.intervalLabel(for: 900), "Every 15m")
+        XCTAssertEqual(MorphScheduleStore.intervalLabel(for: 14400), "Every 4h")
+        XCTAssertEqual(MorphScheduleStore.intervalLabel(for: 86400), "Daily")
     }
 }

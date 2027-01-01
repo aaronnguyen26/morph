@@ -8,6 +8,7 @@ public struct AgentPopupView: View {
     @ObservedObject var agentRunner: AgentRunner
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
     @ObservedObject private var theme = MorphTheme.shared
+    @ObservedObject private var scheduleStore = MorphScheduleStore.shared
     var onClose: () -> Void
 
     @State private var promptText: String = ""
@@ -314,6 +315,14 @@ public struct AgentPopupView: View {
                     model.activeMentionQuery = nil
                     model.islandMode = .history
                 }
+                .overlay(alignment: .topTrailing) {
+                    if scheduleStore.hasActiveSchedules {
+                        Circle()
+                            .fill(Color(red: 0.28, green: 0.78, blue: 0.58))
+                            .frame(width: 6, height: 6)
+                            .offset(x: -1, y: 1)
+                    }
+                }
                 .help("Conversations")
 
                 settingsButton
@@ -392,6 +401,14 @@ public struct AgentPopupView: View {
                         previousModeBeforeSheet = .conversation
                         model.isBotSwitcherPresented = false
                         model.islandMode = .history
+                    }
+                    .overlay(alignment: .topTrailing) {
+                        if scheduleStore.hasActiveSchedules {
+                            Circle()
+                                .fill(Color(red: 0.28, green: 0.78, blue: 0.58))
+                                .frame(width: 6, height: 6)
+                                .offset(x: -1, y: 1)
+                        }
                     }
                     .help("Conversations")
                 }
