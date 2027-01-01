@@ -2785,8 +2785,76 @@ public enum OSAutomationTools {
         }
     }
 
+    public static func webSearch(
+        query: String,
+        maxResults: Int = 5,
+        session: URLSession? = nil
+    ) async -> AgentToolResult {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AgentToolResult(success: false, output: "Search query cannot be empty.")
+        }
+
+        let cappedMax = max(1, min(maxResults, 10))
+        var components = URLComponents(string: "https://html.duckduckgo.com/html/")
+        components?.queryItems = [URLQueryItem(name: "q", value: trimmed)]
+        guard let url = components?.url else {
+            return AgentToolResult(success: false, output: "Failed to encode search query.")
+        }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.httpMethod = "GET"
+        request.setValue(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            forHTTPHeaderField: "User-Agent"
+        )
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+
+        let activeSession: URLSession
+        if let session {
+            activeSession = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.httpCookieStorage = nil
+            config.httpShouldSetCookies = false
+            config.timeoutIntervalForRequest = 12
+            config.timeoutIntervalForResource = 15
+            activeSession = URLSession(configuration: config)
+        }
+
+        do {
+            let (data, response) = try await activeSession.data(for: request)
+            guard let http = response as? HTTPURLResponse else {
+                return AgentToolResult(success: false, output: "Non-HTTP response from search provider.")
+            }
+            guard (200..<400).contains(http.statusCode) else {
+                return AgentToolResult(success: false, output: "Search request failed with HTTP \(http.statusCode).")
+            }
+            let html = String(decoding: data, as: UTF8.self)
+            let results = parseDuckDuckGoHTML(html, maxResults: cappedMax)
+            if results.isEmpty {
+                return AgentToolResult(success: true, output: "No search results found for \"\(trimmed)\".")
+            }
+            let formatted = results.enumerated().map { idx, item in
+                var lines = ["\(idx + 1). \(item.title)", "   URL: \(item.url)"]
+                if !item.snippet.isEmpty {
+                    lines.append("   \(item.snippet)")
+                }
+                return lines.joined(separator: "\n")
+            }.joined(separator: "\n\n")
+            return AgentToolResult(success: true, output: formatted)
+        } catch {
+            return AgentToolResult(success: false, output: "Web search failed: \(error.localizedDescription)")
+        }
+    }
+
     public static func nocaHttpFetch(
         urlString: String,
+        method: String = "GET",
+        headers: [String: String]? = nil,
+        body: String? = nil,
+        extractText: Bool = true,
         maxBytes: Int = 32_768,
         session: URLSession? = nil
     ) async -> AgentToolResult {
@@ -2797,13 +2865,30 @@ public enum OSAutomationTools {
             return AgentToolResult(success: false, output: "Invalid URL for noca_http_fetch (only http/https supported).")
         }
 
+        let normalizedMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE"]
+        guard allowedMethods.contains(normalizedMethod) else {
+            return AgentToolResult(
+                success: false,
+                output: "Unsupported HTTP method '\(method)' for noca_http_fetch. Allowed: GET, POST, PUT, PATCH, DELETE."
+            )
+        }
+
         let cappedBytes = max(1024, min(maxBytes, 262_144))
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
-        request.httpMethod = "GET"
+        request.httpMethod = normalizedMethod
         request.setValue("MorphVirtualComputer/1.0", forHTTPHeaderField: "User-Agent")
+        if let headers {
+            for (key, value) in headers where !VirtualTerminalPolicy.shouldStripEnvironmentKey(key) {
+                request.setValue(value, forHTTPHeaderField: key)
+            }
+        }
+        if let body, !body.isEmpty {
+            request.httpBody = Data(body.utf8)
+        }
         // Strip any secret-like headers if present.
-        if let headers = request.allHTTPHeaderFields {
-            for key in headers.keys where VirtualTerminalPolicy.shouldStripEnvironmentKey(key) {
+        if let allHeaders = request.allHTTPHeaderFields {
+            for key in allHeaders.keys where VirtualTerminalPolicy.shouldStripEnvironmentKey(key) {
                 request.setValue(nil, forHTTPHeaderField: key)
             }
         }
@@ -2828,13 +2913,323 @@ public enum OSAutomationTools {
             guard (200..<400).contains(http.statusCode) else {
                 return AgentToolResult(success: false, output: "HTTP \(http.statusCode) from \(trimmed).")
             }
+
+            let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+            let rawSliceForDetection = String(decoding: data.prefix(512), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let looksLikeHTML = contentType.contains("text/html")
+                || contentType.contains("application/xhtml+xml")
+                || rawSliceForDetection.hasPrefix("<!doctype html")
+                || rawSliceForDetection.hasPrefix("<html")
+
+            if extractText && looksLikeHTML {
+                let rawHTML = String(decoding: data.prefix(512_000), as: UTF8.self)
+                let extracted = stripHTMLToText(rawHTML)
+                let extractedData = Data(extracted.utf8)
+                let clipped = extractedData.prefix(cappedBytes)
+                let textBody = String(decoding: clipped, as: UTF8.self)
+                let suffix = extractedData.count > cappedBytes
+                    ? "\n... [truncated at \(cappedBytes) of \(extractedData.count) bytes]"
+                    : ""
+                return AgentToolResult(success: true, output: "HTTP \(http.statusCode) (\(url.absoluteString))\n\(textBody)\(suffix)")
+            }
+
             let slice = data.prefix(cappedBytes)
-            let body = String(decoding: slice, as: UTF8.self)
+            let responseBody = String(decoding: slice, as: UTF8.self)
             let suffix = data.count > cappedBytes ? "\n... [truncated at \(cappedBytes) of \(data.count) bytes]" : ""
-            return AgentToolResult(success: true, output: "HTTP \(http.statusCode) (\(url.absoluteString))\n\(body)\(suffix)")
+            return AgentToolResult(success: true, output: "HTTP \(http.statusCode) (\(url.absoluteString))\n\(responseBody)\(suffix)")
         } catch {
             return AgentToolResult(success: false, output: "HTTP fetch failed: \(error.localizedDescription)")
         }
+    }
+
+    public static func runPython(
+        code: String,
+        timeoutSeconds: Double = 30,
+        nodeHome: URL? = nil
+    ) async -> AgentToolResult {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return AgentToolResult(success: false, output: "Python code cannot be empty.")
+        }
+
+        let boundedTimeout = max(1.0, min(timeoutSeconds, 60.0))
+        let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome)
+
+        return await Task.detached(priority: .userInitiated) {
+            runPythonSync(code: code, boundedTimeout: boundedTimeout, nodePaths: nodePaths)
+        }.value
+    }
+
+    private static func runPythonSync(
+        code: String,
+        boundedTimeout: Double,
+        nodePaths: MorphNodePaths
+    ) -> AgentToolResult {
+        let workspaceURL = nodePaths.workspaceURL
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: workspaceURL, withIntermediateDirectories: true)
+        } catch {
+            return AgentToolResult(success: false, output: "Failed to prepare workspace directory: \(error.localizedDescription)")
+        }
+
+        let scriptURL = workspaceURL.appendingPathComponent(".morph_run_\(UUID().uuidString).py")
+        let trackedExtensions: Set<String> = ["png", "jpg", "jpeg", "csv", "json"]
+        let beforeTimestamps = snapshotWorkspaceArtifacts(in: workspaceURL, extensions: trackedExtensions, fileManager: fm)
+
+        do {
+            try code.write(to: scriptURL, atomically: true, encoding: .utf8)
+        } catch {
+            return AgentToolResult(success: false, output: "Failed to write temporary Python script: \(error.localizedDescription)")
+        }
+        defer {
+            try? fm.removeItem(at: scriptURL)
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        proc.arguments = ["python3", scriptURL.path]
+        proc.currentDirectoryURL = workspaceURL
+        proc.environment = VirtualTerminalPolicy.sanitizedEnvironment(for: nodePaths)
+
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        let semaphore = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            semaphore.signal()
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            return AgentToolResult(success: false, output: "Failed to launch python3: \(error.localizedDescription)")
+        }
+
+        let stdoutBuffer = DataBuffer()
+        let stderrBuffer = DataBuffer()
+        let readGroup = DispatchGroup()
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stdoutBuffer.set(outPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            stderrBuffer.set(errPipe.fileHandleForReading.readDataToEndOfFile())
+            readGroup.leave()
+        }
+
+        let waitResult = semaphore.wait(timeout: .now() + boundedTimeout)
+        if waitResult == .timedOut {
+            if proc.isRunning {
+                proc.terminate()
+            }
+            _ = readGroup.wait(timeout: .now() + 0.5)
+            let partialOut = String(data: stdoutBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let partialErr = String(data: stderrBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return AgentToolResult(
+                success: false,
+                output: "Python execution timed out after \(boundedTimeout)s.\nstdout: \(partialOut)\nstderr: \(partialErr)"
+            )
+        }
+
+        _ = readGroup.wait(timeout: .now() + 0.5)
+        let stdout = String(data: stdoutBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let stderr = String(data: stderrBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let exitCode = proc.terminationStatus
+
+        let afterTimestamps = snapshotWorkspaceArtifacts(in: workspaceURL, extensions: trackedExtensions, fileManager: fm)
+        let newFiles = afterTimestamps.compactMap { path, modDate -> URL? in
+            if let previous = beforeTimestamps[path], modDate <= previous {
+                return nil
+            }
+            return URL(fileURLWithPath: path)
+        }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+
+        var parts = ["exit_code: \(exitCode)"]
+        if !stdout.isEmpty {
+            parts.append("stdout:\n\(truncateOutput(stdout, limit: 8000))")
+        }
+        if !stderr.isEmpty {
+            parts.append("stderr:\n\(truncateOutput(stderr, limit: 4000))")
+        }
+        if !newFiles.isEmpty {
+            let fileLines = newFiles.map { $0.absoluteString }.joined(separator: "\n")
+            parts.append("created_files:\n\(fileLines)")
+        }
+        return AgentToolResult(success: exitCode == 0, output: parts.joined(separator: "\n"))
+    }
+
+    private struct WebSearchItem {
+        let title: String
+        let url: String
+        let snippet: String
+    }
+
+    private static func parseDuckDuckGoHTML(_ html: String, maxResults: Int) -> [WebSearchItem] {
+        guard let linkRegex = try? NSRegularExpression(
+            pattern: #"<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#,
+            options: [.caseInsensitive]
+        ) else {
+            return []
+        }
+        let snippetRegex = try? NSRegularExpression(
+            pattern: #"<(?:a|div|span)[^>]*class="[^"]*result__snippet[^"]*"[^>]*>([\s\S]*?)</(?:a|div|span)>"#,
+            options: [.caseInsensitive]
+        )
+
+        let nsHTML = html as NSString
+        let linkMatches = linkRegex.matches(in: html, range: NSRange(location: 0, length: nsHTML.length))
+        var results: [WebSearchItem] = []
+
+        for (index, match) in linkMatches.enumerated() {
+            if results.count >= maxResults { break }
+            guard match.numberOfRanges >= 3 else { continue }
+
+            let rawHref = decodeHTMLEntities(nsHTML.substring(with: match.range(at: 1)))
+            let resolvedURL = resolveDuckDuckGoURL(rawHref)
+            guard !resolvedURL.isEmpty,
+                  !resolvedURL.contains("duckduckgo.com/y.js"),
+                  !resolvedURL.contains("ad_domain=") else {
+                continue
+            }
+
+            let rawTitle = nsHTML.substring(with: match.range(at: 2))
+            let title = cleanInlineHTMLText(rawTitle)
+            guard !title.isEmpty else { continue }
+
+            let sliceStart = match.range.location + match.range.length
+            let sliceEnd = (index + 1 < linkMatches.count)
+                ? linkMatches[index + 1].range.location
+                : nsHTML.length
+            var snippet = ""
+            if sliceEnd > sliceStart, let snippetRegex {
+                let sliceRange = NSRange(location: sliceStart, length: sliceEnd - sliceStart)
+                if let snippetMatch = snippetRegex.firstMatch(in: html, range: sliceRange),
+                   snippetMatch.numberOfRanges >= 2 {
+                    snippet = cleanInlineHTMLText(nsHTML.substring(with: snippetMatch.range(at: 1)))
+                }
+            }
+
+            results.append(WebSearchItem(title: title, url: resolvedURL, snippet: snippet))
+        }
+        return results
+    }
+
+    private static func resolveDuckDuckGoURL(_ rawHref: String) -> String {
+        let trimmed = rawHref.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        let normalized: String
+        if trimmed.hasPrefix("//") {
+            normalized = "https:" + trimmed
+        } else if trimmed.hasPrefix("/") {
+            normalized = "https://duckduckgo.com" + trimmed
+        } else {
+            normalized = trimmed
+        }
+        if let components = URLComponents(string: normalized),
+           let uddg = components.queryItems?.first(where: { $0.name == "uddg" })?.value,
+           !uddg.isEmpty {
+            return uddg
+        }
+        return normalized
+    }
+
+    private static func cleanInlineHTMLText(_ raw: String) -> String {
+        let noTags = raw.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+        let decoded = decodeHTMLEntities(noTags)
+        return decoded
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func decodeHTMLEntities(_ text: String) -> String {
+        var result = text
+        let replacements: [(String, String)] = [
+            ("&amp;", "&"),
+            ("&lt;", "<"),
+            ("&gt;", ">"),
+            ("&quot;", "\""),
+            ("&#39;", "'"),
+            ("&apos;", "'"),
+            ("&nbsp;", " ")
+        ]
+        for (entity, value) in replacements {
+            result = result.replacingOccurrences(of: entity, with: value)
+        }
+        return result
+    }
+
+    private static func stripHTMLToText(_ html: String) -> String {
+        var text = html
+        let blockPatterns = [
+            #"(?is)<script\b[^>]*>[\s\S]*?</script>"#,
+            #"(?is)<style\b[^>]*>[\s\S]*?</style>"#,
+            #"(?is)<noscript\b[^>]*>[\s\S]*?</noscript>"#
+        ]
+        for pattern in blockPatterns {
+            text = text.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        text = text.replacingOccurrences(
+            of: #"(?i)<(?:br\s*/?|/p|/div|/li|/tr|/h[1-6])>"#,
+            with: "\n",
+            options: .regularExpression
+        )
+        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: " ", options: .regularExpression)
+        text = decodeHTMLEntities(text)
+        let lines = text
+            .components(separatedBy: .newlines)
+            .map {
+                $0.replacingOccurrences(of: #"[ \t]+"#, with: " ", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespaces)
+            }
+        var collapsed: [String] = []
+        var previousBlank = false
+        for line in lines {
+            if line.isEmpty {
+                if !previousBlank && !collapsed.isEmpty {
+                    collapsed.append("")
+                    previousBlank = true
+                }
+            } else {
+                collapsed.append(line)
+                previousBlank = false
+            }
+        }
+        while collapsed.last == "" {
+            collapsed.removeLast()
+        }
+        return collapsed.joined(separator: "\n")
+    }
+
+    private static func snapshotWorkspaceArtifacts(
+        in directory: URL,
+        extensions: Set<String>,
+        fileManager: FileManager
+    ) -> [String: Date] {
+        guard let items = try? fileManager.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return [:]
+        }
+        var result: [String: Date] = [:]
+        for url in items {
+            let ext = url.pathExtension.lowercased()
+            guard extensions.contains(ext) else { continue }
+            let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            result[url.standardizedFileURL.path] = values?.contentModificationDate ?? .distantPast
+        }
+        return result
     }
 
     public static func nocaScratchpad(
