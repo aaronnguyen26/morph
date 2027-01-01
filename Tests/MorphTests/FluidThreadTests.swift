@@ -367,6 +367,45 @@ final class FluidThreadTests: XCTestCase {
         _ = testScheduleStore.cancel(id: s1.id)
         _ = testScheduleStore.cancel(id: s2.id)
 
+        // 10. Parallel Sub-Agents Vertical Timeline (Option 1)
+        model.conversationStore.startNewConversation()
+        model.conversationStore.appendUserTurn("Compare NVDA vs AMD Q1–Q4 and plot a chart")
+        model.agentRunner.setActiveWorkersForTesting([
+            SubAgentProgress(
+                id: "w1",
+                role: "Web Researcher",
+                goal: "Fetch NVDA & AMD earnings",
+                status: .completed,
+                attempt: 1,
+                stepCount: 3,
+                lastStepSummary: "web_search · 4 sources",
+                waveIndex: 0
+            ),
+            SubAgentProgress(
+                id: "w2",
+                role: "Python Analyst",
+                goal: "Plot comparison chart",
+                status: .running,
+                attempt: 1,
+                stepCount: 2,
+                lastStepSummary: "run_python · plotting chart",
+                waveIndex: 0
+            ),
+            SubAgentProgress(
+                id: "w3",
+                role: "Fact Verifier",
+                goal: "Verify figures",
+                status: .queued,
+                attempt: 0,
+                stepCount: 0,
+                lastStepSummary: "",
+                waveIndex: 0
+            )
+        ])
+        model.islandMode = .conversation
+        try capture(model: model, width: 680, height: 456, filename: "test_shot_17_subagent_timeline.png")
+        model.agentRunner.setActiveWorkersForTesting([])
+
         // 9. Rich Markdown Weather Response in Conversation Thread
         model.conversationStore.startNewConversation()
         model.conversationStore.appendUserTurn("What is the weather in Los Angeles right now?")

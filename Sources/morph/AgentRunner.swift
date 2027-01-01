@@ -366,6 +366,10 @@ public final class AgentRunner: ObservableObject {
     @Published public var steps: [AgentStepReceipt] = []
     @Published public private(set) var planSteps: [AgentPlanStep] = []
     @Published public private(set) var activeWorkers: [SubAgentProgress] = []
+
+    internal func setActiveWorkersForTesting(_ workers: [SubAgentProgress]) {
+        activeWorkers = workers
+    }
     @Published public var pendingApproval: AgentApprovalRequest?
     @Published public var finalAnswer: String?
     @Published public var errorMessage: String?

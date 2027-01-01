@@ -750,7 +750,10 @@ public struct AgentPopupView: View {
 
                         if shouldShowMiniBrowserBar {
                             miniBrowserCard
-                        } else if model.shouldShowDirectAnswerRunningRow {
+                        }
+                        if !agentRunner.activeWorkers.isEmpty {
+                            subAgentTimelineRow(workers: agentRunner.activeWorkers)
+                        } else if !shouldShowMiniBrowserBar && model.shouldShowDirectAnswerRunningRow {
                             directAnswerRunningRow
                         }
 
@@ -1109,10 +1112,15 @@ public struct AgentPopupView: View {
 
             if shouldShowMiniBrowserBar {
                 miniBrowserCard
-                if hasAnswer {
+                if hasAnswer || !agentRunner.activeWorkers.isEmpty {
                     Divider().overlay(theme.hairlineSubtle)
                 }
-            } else if model.shouldShowDirectAnswerRunningRow {
+            }
+            if !agentRunner.activeWorkers.isEmpty {
+                subAgentTimelineRow(workers: agentRunner.activeWorkers)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            } else if !shouldShowMiniBrowserBar && model.shouldShowDirectAnswerRunningRow {
                 directAnswerRunningRow
             }
 
@@ -1129,6 +1137,97 @@ public struct AgentPopupView: View {
 
     private var shouldShowMiniBrowserBar: Bool {
         model.hasVirtualComputerPreview
+    }
+
+    private func subAgentTimelineRow(workers: [SubAgentProgress]) -> some View {
+        let activeBot = model.conversationStore.activeBot
+        return HStack(alignment: .top, spacing: 10) {
+            BotAvatarBadge(bot: activeBot, size: 22)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Working with \(workers.count) sub-agent\(workers.count == 1 ? "" : "s")")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(theme.textSecondary)
+
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(Array(workers.enumerated()), id: \.element.id) { index, worker in
+                        let isLast = index == workers.count - 1
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(spacing: 0) {
+                                Circle()
+                                    .fill(subAgentStatusColor(for: worker.status))
+                                    .frame(width: 8, height: 8)
+                                    .padding(.top, 4)
+
+                                if !isLast {
+                                    Rectangle()
+                                        .fill(theme.hairlineBorder)
+                                        .frame(width: 1.5, height: 22)
+                                }
+                            }
+
+                            HStack(spacing: 4) {
+                                Text(worker.role)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(theme.textPrimary)
+                                    .lineLimit(1)
+
+                                Text("— \(subAgentDetailText(for: worker))")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(theme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+
+                                Spacer(minLength: 8)
+
+                                Text(worker.stepCount > 0 ? "\(worker.stepCount) \(worker.stepCount == 1 ? "step" : "steps")" : "—")
+                                    .font(.system(size: 11))
+                                    .monospacedDigit()
+                                    .foregroundColor(theme.textTertiary)
+                            }
+                        }
+                        .accessibilityIdentifier("subagent-worker-\(worker.id)")
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("subagent-timeline-row")
+    }
+
+    private func subAgentStatusColor(for status: SubAgentStatus) -> Color {
+        switch status {
+        case .completed:
+            return Color(red: 0.28, green: 0.78, blue: 0.58)
+        case .running, .retrying:
+            return Color(red: 0.36, green: 0.65, blue: 0.98)
+        case .failed:
+            return theme.semanticError
+        case .queued, .skipped:
+            return theme.textTertiary.opacity(0.45)
+        }
+    }
+
+    private func subAgentDetailText(for worker: SubAgentProgress) -> String {
+        let trimmed = worker.lastStepSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        switch worker.status {
+        case .queued:
+            return "Waiting for Wave \(worker.waveIndex + 1)"
+        case .running:
+            return "Running…"
+        case .retrying:
+            return "Retrying (attempt \(max(1, worker.attempt)))…"
+        case .completed:
+            return "Completed"
+        case .failed:
+            return "Failed"
+        case .skipped:
+            return "Skipped"
+        }
     }
 
     private var directAnswerRunningRow: some View {
