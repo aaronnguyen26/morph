@@ -545,6 +545,7 @@ struct FluidHistoryView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject private var theme = MorphTheme.shared
     @State private var searchQuery: String = ""
+    @State private var hoveredConversationID: UUID?
 
     let onBack: () -> Void
     let onNewChat: () -> Void
@@ -567,6 +568,20 @@ struct FluidHistoryView: View {
                     .foregroundColor(theme.textPrimary)
 
                 Spacer()
+
+                if !model.conversationStore.conversations.isEmpty {
+                    Button {
+                        model.conversationStore.clearAllConversations()
+                    } label: {
+                        Text("Clear")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(theme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("history-clear-all-button")
+                }
 
                 Button(action: onNewChat) {
                     HStack(spacing: 4) {
@@ -666,40 +681,72 @@ struct FluidHistoryView: View {
             ForEach(items) { conv in
                 let bot = model.conversationStore.bot(for: conv.botID)
                 let isActive = conv.id == model.conversationStore.activeConversationID
-                Button {
-                    onSelectConversation(conv)
-                } label: {
-                    HStack(spacing: 10) {
-                        BotAvatarBadge(bot: bot, size: 26)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(conv.title)
-                                .font(.system(size: 12.5, weight: .medium))
-                                .foregroundColor(theme.textPrimary)
-                                .lineLimit(1)
-                            Text(conv.lastSnippet)
-                                .font(.system(size: 11, weight: .regular))
-                                .foregroundColor(theme.textSecondary)
-                                .lineLimit(1)
+                let isHovered = hoveredConversationID == conv.id
+                HStack(spacing: 10) {
+                    Button {
+                        onSelectConversation(conv)
+                    } label: {
+                        HStack(spacing: 10) {
+                            BotAvatarBadge(bot: bot, size: 26)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(conv.title)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundColor(theme.textPrimary)
+                                    .lineLimit(1)
+                                Text(conv.lastSnippet)
+                                    .font(.system(size: 11, weight: .regular))
+                                    .foregroundColor(theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
                         }
-                        Spacer(minLength: 8)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("history-item-\(conv.id.uuidString)")
+
+                    if isHovered {
+                        Button {
+                            model.conversationStore.deleteConversation(conv.id)
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(theme.textSecondary)
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("history-delete-\(conv.id.uuidString)")
+                        .help("Delete conversation")
+                    } else {
                         Text(MorphConversationStore.relativeTimestamp(for: conv.updatedAt))
                             .font(.system(size: 10.5, weight: .regular))
                             .foregroundColor(theme.textTertiary)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(isActive ? theme.cardBackground : theme.cardBackgroundSubtle.opacity(0.65))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                            .opacity(isActive ? 1 : 0)
-                    )
                 }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("history-item-\(conv.id.uuidString)")
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isActive ? theme.cardBackground : theme.cardBackgroundSubtle.opacity(0.65))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                        .opacity(isActive ? 1 : 0)
+                )
+                .onHover { hovering in
+                    if hovering {
+                        hoveredConversationID = conv.id
+                    } else if hoveredConversationID == conv.id {
+                        hoveredConversationID = nil
+                    }
+                }
+                .contextMenu {
+                    Button("Delete Conversation", role: .destructive) {
+                        model.conversationStore.deleteConversation(conv.id)
+                    }
+                }
             }
         }
     }

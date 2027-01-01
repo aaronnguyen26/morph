@@ -139,6 +139,17 @@ public struct MorphChatTurn: Identifiable, Codable, Equatable, Sendable {
     public let timestamp: Date
     public var stepSummary: String?
     public var quickReplies: [String]
+    public let attachments: [MorphChatAttachment]
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case role
+        case text
+        case timestamp
+        case stepSummary
+        case quickReplies
+        case attachments
+    }
 
     public init(
         id: UUID = UUID(),
@@ -146,7 +157,8 @@ public struct MorphChatTurn: Identifiable, Codable, Equatable, Sendable {
         text: String,
         timestamp: Date = Date(),
         stepSummary: String? = nil,
-        quickReplies: [String] = []
+        quickReplies: [String] = [],
+        attachments: [MorphChatAttachment] = []
     ) {
         self.id = id
         self.role = role
@@ -154,6 +166,18 @@ public struct MorphChatTurn: Identifiable, Codable, Equatable, Sendable {
         self.timestamp = timestamp
         self.stepSummary = stepSummary
         self.quickReplies = quickReplies
+        self.attachments = attachments
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        role = try container.decode(Role.self, forKey: .role)
+        text = try container.decode(String.self, forKey: .text)
+        timestamp = try container.decode(Date.self, forKey: .timestamp)
+        stepSummary = try container.decodeIfPresent(String.self, forKey: .stepSummary)
+        quickReplies = try container.decodeIfPresent([String].self, forKey: .quickReplies) ?? []
+        attachments = try container.decodeIfPresent([MorphChatAttachment].self, forKey: .attachments) ?? []
     }
 }
 
@@ -182,7 +206,9 @@ public struct MorphConversation: Identifiable, Codable, Equatable, Sendable {
     }
 
     public var lastSnippet: String {
-        turns.last?.text.trimmingCharacters(in: .whitespacesAndNewlines) ?? "No messages yet"
+        guard let raw = turns.last?.text else { return "No messages yet" }
+        let cleaned = MarkdownFormatting.plainText(from: raw)
+        return cleaned.isEmpty ? "No messages yet" : cleaned
     }
 }
 
@@ -309,7 +335,11 @@ public final class MorphConversationStore: ObservableObject {
     }
 
     @discardableResult
-    public func appendUserTurn(_ text: String, botID: String? = nil) -> MorphConversation {
+    public func appendUserTurn(
+        _ text: String,
+        botID: String? = nil,
+        attachments: [MorphChatAttachment] = []
+    ) -> MorphConversation {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetBotID = botID ?? selectedBotID
 
@@ -324,11 +354,11 @@ public final class MorphConversationStore: ObservableObject {
             index = 0
         }
 
-        if conversations[index].turns.isEmpty || conversations[index].title == "New Chat" {
+        if conversations[index].turns.isEmpty || conversations[index].title == "New Chat" || conversations[index].title.hasPrefix("@") {
             conversations[index].title = Self.deriveTitle(from: trimmed)
         }
         conversations[index].botID = targetBotID
-        conversations[index].turns.append(MorphChatTurn(role: .user, text: trimmed))
+        conversations[index].turns.append(MorphChatTurn(role: .user, text: trimmed, attachments: attachments))
         conversations[index].updatedAt = Date()
 
         let updated = conversations.remove(at: index)
@@ -360,7 +390,27 @@ public final class MorphConversationStore: ObservableObject {
                 quickReplies: replies
             )
         )
+        if conversations[index].title == "New Chat" || conversations[index].title.hasPrefix("@") {
+            conversations[index].title = Self.deriveTitle(
+                for: conversations[index].turns,
+                fallbackAssistantText: trimmed
+            )
+        }
         conversations[index].updatedAt = Date()
+        saveToDisk()
+    }
+
+    public func deleteConversation(_ id: UUID) {
+        conversations.removeAll { $0.id == id }
+        if activeConversationID == id {
+            activeConversationID = conversations.first?.id
+        }
+        saveToDisk()
+    }
+
+    public func clearAllConversations() {
+        conversations.removeAll()
+        activeConversationID = nil
         saveToDisk()
     }
 
@@ -507,13 +557,41 @@ public final class MorphConversationStore: ObservableObject {
     }
 
     public static func deriveTitle(from prompt: String) -> String {
-        let cleaned = prompt
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleaned.isEmpty else { return "New Chat" }
-        let words = cleaned.split(separator: " ").prefix(5)
-        let title = words.joined(separator: " ")
-        return cleaned.split(separator: " ").count > 5 ? "\(title)…" : title
+        var words = prompt.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        while let first = words.first, isLeadingMentionToken(first) {
+            words.removeFirst()
+        }
+        guard !words.isEmpty else { return "New Chat" }
+        var title = words.prefix(5).joined(separator: " ")
+        if let firstChar = title.first, firstChar.isLowercase {
+            title = firstChar.uppercased() + title.dropFirst()
+        }
+        return words.count > 5 ? "\(title)…" : title
+    }
+
+    private static func isLeadingMentionToken(_ token: String) -> Bool {
+        guard token.hasPrefix("@"), token.count > 1 else { return false }
+        return token.dropFirst().allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_") }
+    }
+
+    private static func deriveTitle(
+        for turns: [MorphChatTurn],
+        fallbackAssistantText: String? = nil
+    ) -> String {
+        if let firstUserText = turns.first(where: { $0.role == .user })?.text {
+            let derived = deriveTitle(from: firstUserText)
+            if derived != "New Chat" {
+                return derived
+            }
+        }
+        if let assistantText = fallbackAssistantText ?? turns.first(where: { $0.role == .assistant })?.text {
+            let firstLine = MarkdownFormatting.plainText(from: assistantText)
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .first(where: { !$0.isEmpty }) ?? ""
+            return deriveTitle(from: firstLine)
+        }
+        return "New Chat"
     }
 
     public static func suggestedFollowUps(for answer: String, bot: MorphBot) -> [String] {
@@ -558,6 +636,22 @@ public final class MorphConversationStore: ObservableObject {
         if let data = try? Data(contentsOf: convsURL),
            let decoded = try? JSONDecoder().decode([MorphConversation].self, from: data) {
             conversations = decoded
+            var didUpdateTitles = false
+            for index in conversations.indices {
+                let conv = conversations[index]
+                guard !conv.turns.isEmpty,
+                      conv.title.hasPrefix("@") || conv.title == "New Chat" else {
+                    continue
+                }
+                let updatedTitle = Self.deriveTitle(for: conv.turns)
+                if updatedTitle != conv.title {
+                    conversations[index].title = updatedTitle
+                    didUpdateTitles = true
+                }
+            }
+            if didUpdateTitles {
+                saveToDisk()
+            }
         }
     }
 
