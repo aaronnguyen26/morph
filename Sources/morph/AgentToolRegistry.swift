@@ -353,7 +353,8 @@ public enum AgentToolRegistry {
                         "enum": .array([.string("fact"), .string("preference"), .string("project_note")]),
                         "description": .string("Memory kind (default: fact).")
                     ]),
-                    "source": .object(["type": .string("string"), "description": .string("Optional source (default: agent).")])
+                    "source": .object(["type": .string("string"), "description": .string("Optional source (default: agent).")]),
+                    "append": .object(["type": .string("boolean"), "description": .string("Append to existing topic instead of overwriting (default: false).")])
                 ]),
                 "required": .array([.string("topic"), .string("content")])
             ])
@@ -365,6 +366,16 @@ public enum AgentToolRegistry {
                 "type": .string("object"),
                 "properties": .object([
                     "query": .object(["type": .string("string"), "description": .string("Search query.")]),
+                    "kind": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("fact"), .string("preference"), .string("project_note"), .string("episodic")]),
+                        "description": .string("Optional kind filter.")
+                    ]),
+                    "tags": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("Optional tag filters.")
+                    ]),
                     "limit": .object(["type": .string("integer"), "description": .string("Max results (default: 5).")])
                 ]),
                 "required": .array([.string("query")])
@@ -372,7 +383,7 @@ public enum AgentToolRegistry {
         ),
         ToolSpec(
             name: "brain_list",
-            description: "List recent Second Brain memories, optionally filtered by kind.",
+            description: "List recent Second Brain memories, optionally filtered by kind or tags.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
@@ -381,9 +392,53 @@ public enum AgentToolRegistry {
                         "enum": .array([.string("fact"), .string("preference"), .string("project_note"), .string("episodic")]),
                         "description": .string("Optional kind filter.")
                     ]),
+                    "tags": .object([
+                        "type": .string("array"),
+                        "items": .object(["type": .string("string")]),
+                        "description": .string("Optional tag filters.")
+                    ]),
                     "limit": .object(["type": .string("integer"), "description": .string("Max results (default: 20).")])
                 ]),
                 "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "schedule_task",
+            description: "Schedule an autonomous background task or reminder (one-shot or recurring) that notifies the user when due.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "title": .object(["type": .string("string"), "description": .string("Short title for the reminder or task.")]),
+                    "kind": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("reminder"), .string("task")]),
+                        "description": .string("Whether to show a reminder notification ('reminder') or autonomously execute a goal ('task').")
+                    ]),
+                    "goal_or_message": .object(["type": .string("string"), "description": .string("Reminder message or autonomous goal prompt.")]),
+                    "delay_seconds": .object(["type": .string("number"), "description": .string("Seconds from now until first run (minimum 5).")]),
+                    "interval_seconds": .object(["type": .string("number"), "description": .string("Optional repeat interval in seconds for recurring schedules.")])
+                ]),
+                "required": .array([.string("title"), .string("goal_or_message"), .string("delay_seconds")])
+            ])
+        ),
+        ToolSpec(
+            name: "list_schedules",
+            description: "List all active and completed autonomous background schedules and reminders.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([:]),
+                "required": .array([])
+            ])
+        ),
+        ToolSpec(
+            name: "cancel_schedule",
+            description: "Cancel and remove a scheduled task or reminder by UUID.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "id": .object(["type": .string("string"), "description": .string("Schedule UUID.")])
+                ]),
+                "required": .array([.string("id")])
             ])
         ),
         ToolSpec(
@@ -620,12 +675,48 @@ public enum AgentToolRegistry {
             ])
         ),
         ToolSpec(
+            name: "web_search",
+            description: "Search the web using DuckDuckGo and return top results with titles, URLs, and snippets.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "query": .object(["type": .string("string"), "description": .string("Search query string.")]),
+                    "max_results": .object(["type": .string("integer"), "description": .string("Maximum number of results to return (1-10, default: 5).")])
+                ]),
+                "required": .array([.string("query")])
+            ])
+        ),
+        ToolSpec(
+            name: "run_python",
+            description: "Execute Python 3 code in the isolated Virtual Computer workspace (~/.morph/node/workspace) and return stdout, stderr, and any newly created output/plot files.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "code": .object(["type": .string("string"), "description": .string("Python 3 source code to execute.")]),
+                    "timeout": .object(["type": .string("number"), "description": .string("Timeout in seconds (1-60, default: 30).")])
+                ]),
+                "required": .array([.string("code")])
+            ])
+        ),
+        ToolSpec(
             name: "noca_http_fetch",
-            description: "Perform a sandboxed read-only HTTP GET request without host credentials.",
+            description: "Perform a sandboxed HTTP request (GET, POST, PUT, PATCH, DELETE) without host credentials, optionally extracting readable text from HTML.",
             parameters: .object([
                 "type": .string("object"),
                 "properties": .object([
                     "url": .object(["type": .string("string"), "description": .string("HTTP or HTTPS URL to fetch.")]),
+                    "method": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("GET"), .string("POST"), .string("PUT"), .string("PATCH"), .string("DELETE")]),
+                        "description": .string("HTTP method (default: GET).")
+                    ]),
+                    "headers": .object([
+                        "type": .string("object"),
+                        "additionalProperties": .object(["type": .string("string")]),
+                        "description": .string("Optional HTTP request headers as key-value string pairs.")
+                    ]),
+                    "body": .object(["type": .string("string"), "description": .string("Optional request body string.")]),
+                    "extract_text": .object(["type": .string("boolean"), "description": .string("When true (default), extracts readable plain text from HTML responses.")]),
                     "maxBytes": .object(["type": .string("integer"), "description": .string("Maximum response bytes to return (default: 32768).")])
                 ]),
                 "required": .array([.string("url")])
@@ -904,6 +995,10 @@ public enum AgentToolRegistry {
             return "Extracting page data"
         case "noca_http_fetch":
             return "Fetching URL"
+        case "web_search":
+            return "Searching the web"
+        case "run_python":
+            return "Running Python"
         case "noca_scratchpad":
             return "Updating scratchpad"
         case "update_plan":
@@ -1229,7 +1324,8 @@ public enum AgentToolRegistry {
             let rawKind = stringArg(arguments, keys: ["kind"]) ?? "fact"
             let kind = BrainMemoryKind(rawValue: rawKind) ?? .fact
             let source = stringArg(arguments, keys: ["source"]) ?? "agent"
-            let entry = brainStore.remember(topic: topic, content: content, tags: tags, source: source, kind: kind)
+            let append = boolArg(arguments, keys: ["append"]) ?? false
+            let entry = brainStore.remember(topic: topic, content: content, tags: tags, source: source, kind: kind, append: append)
             return AgentToolResult(
                 success: true,
                 output: "Saved memory [\(entry.id.uuidString)] (\(entry.kind.rawValue)) '\(entry.topic)': \(entry.content)"
@@ -1239,8 +1335,11 @@ public enum AgentToolRegistry {
             guard let query = stringArg(arguments, keys: ["query", "q"]) else {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'query' for brain_recall.")
             }
+            let rawKind = stringArg(arguments, keys: ["kind"])
+            let kind = rawKind.flatMap { BrainMemoryKind(rawValue: $0) }
+            let tags = stringArrayArg(arguments, keys: ["tags"]) ?? []
             let limit = max(1, min(intArg(arguments, keys: ["limit"]) ?? 5, 25))
-            let matches = brainStore.recall(query: query, limit: limit)
+            let matches = brainStore.recall(query: query, limit: limit, kind: kind, tags: tags)
             if matches.isEmpty {
                 return AgentToolResult(success: true, output: "No matching memories found in Second Brain for '\(query)'.")
             }
@@ -1254,8 +1353,9 @@ public enum AgentToolRegistry {
         case "brain_list":
             let rawKind = stringArg(arguments, keys: ["kind"])
             let kind = rawKind.flatMap { BrainMemoryKind(rawValue: $0) }
+            let tags = stringArrayArg(arguments, keys: ["tags"]) ?? []
             let limit = max(1, min(intArg(arguments, keys: ["limit"]) ?? 20, 50))
-            let entries = brainStore.listMemories(kind: kind, limit: limit)
+            let entries = brainStore.list(kind: kind, tags: tags, limit: limit)
             if entries.isEmpty {
                 return AgentToolResult(success: true, output: "Second Brain has no stored memories.")
             }
@@ -1264,6 +1364,50 @@ public enum AgentToolRegistry {
                 return "- [\(e.id.uuidString)] (\(e.kind.rawValue)) \(e.topic): \(e.content)\(tagText)"
             }
             return AgentToolResult(success: true, output: lines.joined(separator: "\n"))
+
+        case "schedule_task":
+            guard let title = stringArg(arguments, keys: ["title"]),
+                  let goalOrMessage = stringArg(arguments, keys: ["goal_or_message", "goal", "message"]) else {
+                return AgentToolResult(success: false, output: "Missing required parameters ('title', 'goal_or_message') for schedule_task.")
+            }
+            let rawKind = (stringArg(arguments, keys: ["kind"]) ?? "reminder").lowercased()
+            let kind: MorphScheduleStore.ScheduledItem.Kind = rawKind == "task" ? .task : .reminder
+            let delay = max(5.0, doubleArg(arguments, keys: ["delay_seconds"]) ?? 60.0)
+            let interval = doubleArg(arguments, keys: ["interval_seconds"])
+            let item = await MorphScheduleStore.shared.schedule(
+                title: title,
+                kind: kind,
+                goalOrMessage: goalOrMessage,
+                delaySeconds: delay,
+                intervalSeconds: interval
+            )
+            let repeatDesc = item.intervalSeconds.map { " (repeats every \(Int($0))s)" } ?? ""
+            return AgentToolResult(
+                success: true,
+                output: "Scheduled \(item.kind.rawValue) [\(item.id.uuidString)] '\(item.title)' for \(ISO8601DateFormatter().string(from: item.nextRunAt))\(repeatDesc)."
+            )
+
+        case "list_schedules":
+            let items = await MorphScheduleStore.shared.listItems()
+            if items.isEmpty {
+                return AgentToolResult(success: true, output: "No scheduled tasks or reminders.")
+            }
+            let formatter = ISO8601DateFormatter()
+            let lines = items.map { item -> String in
+                let state = item.isEnabled ? "active" : "completed"
+                return "- [\(item.id.uuidString)] (\(item.kind.rawValue), \(state)) \(item.title) — next: \(formatter.string(from: item.nextRunAt))"
+            }
+            return AgentToolResult(success: true, output: lines.joined(separator: "\n"))
+
+        case "cancel_schedule":
+            guard let idString = stringArg(arguments, keys: ["id", "schedule_id"]),
+                  let uuid = UUID(uuidString: idString) else {
+                return AgentToolResult(success: false, output: "Invalid or missing UUID 'id' for cancel_schedule.")
+            }
+            if await MorphScheduleStore.shared.cancel(id: uuid) {
+                return AgentToolResult(success: true, output: "Cancelled schedule \(idString).")
+            }
+            return AgentToolResult(success: false, output: "No schedule found with id '\(idString)'.")
 
         case "brain_forget":
             guard let idString = stringArg(arguments, keys: ["id", "memory_id"]) else {
@@ -1481,12 +1625,37 @@ public enum AgentToolRegistry {
             let mode = stringArg(arguments, keys: ["mode"]) ?? "text"
             return await OSAutomationTools.nocaBrowserExtract(mode: mode, selector: stringArg(arguments, keys: ["selector"]))
 
+        case "web_search":
+            guard let query = stringArg(arguments, keys: ["query"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'query' for web_search.")
+            }
+            let maxResults = intArg(arguments, keys: ["max_results", "maxResults"]) ?? 5
+            return await OSAutomationTools.webSearch(query: query, maxResults: maxResults)
+
+        case "run_python":
+            guard let code = stringArg(arguments, keys: ["code"]) else {
+                return AgentToolResult(success: false, output: "Missing required string parameter 'code' for run_python.")
+            }
+            let timeout = doubleArg(arguments, keys: ["timeout", "timeout_seconds", "timeoutSeconds"]) ?? 30
+            return await OSAutomationTools.runPython(code: code, timeoutSeconds: timeout, nodeHome: nodeHome)
+
         case "noca_http_fetch":
             guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'url' for noca_http_fetch.")
             }
+            let method = stringArg(arguments, keys: ["method"]) ?? "GET"
+            let headers = stringDictionaryArg(arguments, keys: ["headers"])
+            let body = stringArg(arguments, keys: ["body"])
+            let extractText = boolArg(arguments, keys: ["extract_text", "extractText"]) ?? true
             let maxBytes = intArg(arguments, keys: ["maxBytes", "max_bytes"]) ?? 32_768
-            return await OSAutomationTools.nocaHttpFetch(urlString: url, maxBytes: maxBytes)
+            return await OSAutomationTools.nocaHttpFetch(
+                urlString: url,
+                method: method,
+                headers: headers,
+                body: body,
+                extractText: extractText,
+                maxBytes: maxBytes
+            )
 
         case "noca_scratchpad":
             guard let action = stringArg(arguments, keys: ["action"]) else {
@@ -1583,6 +1752,20 @@ public enum AgentToolRegistry {
             if let str = val.stringValue {
                 return str.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             }
+        }
+        return nil
+    }
+
+    private static func stringDictionaryArg(_ args: [String: JSONValue], keys: [String]) -> [String: String]? {
+        for key in keys {
+            guard let obj = args[key]?.objectValue else { continue }
+            var dict: [String: String] = [:]
+            for (k, v) in obj {
+                if let s = v.stringValue {
+                    dict[k] = s
+                }
+            }
+            return dict
         }
         return nil
     }

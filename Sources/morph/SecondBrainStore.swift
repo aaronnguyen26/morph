@@ -109,6 +109,7 @@ public final class SecondBrainStore: @unchecked Sendable {
         tags: [String] = [],
         source: String = "agent",
         kind: BrainMemoryKind = .fact,
+        append: Bool = false,
         now: Date = Date()
     ) -> BrainMemoryEntry {
         let cleanTopic = topic.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,7 +128,15 @@ public final class SecondBrainStore: @unchecked Sendable {
            }) {
             var existing = memories[existingIndex]
             existing.topic = resolvedTopic
-            existing.content = cleanContent
+            if append {
+                if existing.content.isEmpty {
+                    existing.content = cleanContent
+                } else if !cleanContent.isEmpty {
+                    existing.content = existing.content + "\n" + cleanContent
+                }
+            } else {
+                existing.content = cleanContent
+            }
             existing.tags = Self.normalizeTags(existing.tags + normalizedTags)
             existing.source = resolvedSource
             existing.kind = kind
@@ -195,18 +204,28 @@ public final class SecondBrainStore: @unchecked Sendable {
     }
 
     /// Searches and recalls relevant memories scored by keyword, tag, and recency.
-    public func recall(query: String, limit: Int = 5, now: Date = Date()) -> [BrainRecallMatch] {
+    public func recall(
+        query: String,
+        limit: Int = 5,
+        kind: BrainMemoryKind? = nil,
+        tags: [String] = [],
+        now: Date = Date()
+    ) -> [BrainRecallMatch] {
         let effectiveLimit = max(1, limit)
         let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedFilterTags = Self.normalizeTags(tags)
 
         lock.lock()
         let snapshot = memories
         lock.unlock()
 
-        guard !snapshot.isEmpty else { return [] }
+        let filteredSnapshot = snapshot.filter {
+            Self.matchesFilter($0, kind: kind, normalizedTags: normalizedFilterTags)
+        }
+        guard !filteredSnapshot.isEmpty else { return [] }
 
         if trimmedQuery.isEmpty {
-            return snapshot
+            return filteredSnapshot
                 .sorted { $0.updatedAt > $1.updatedAt }
                 .prefix(effectiveLimit)
                 .map { BrainRecallMatch(entry: $0, score: Self.recencyScore(updatedAt: $0.updatedAt, now: now)) }
@@ -216,9 +235,9 @@ public final class SecondBrainStore: @unchecked Sendable {
         let tokens = Self.tokenize(lowerQuery)
 
         var matches: [BrainRecallMatch] = []
-        matches.reserveCapacity(min(snapshot.count, effectiveLimit))
+        matches.reserveCapacity(min(filteredSnapshot.count, effectiveLimit))
 
-        for entry in snapshot {
+        for entry in filteredSnapshot {
             let relevance = Self.relevanceScore(
                 entry: entry,
                 lowerQuery: lowerQuery,
@@ -246,17 +265,26 @@ public final class SecondBrainStore: @unchecked Sendable {
     }
 
     /// Lists stored memories ordered by most recently updated first.
-    public func listMemories(kind: BrainMemoryKind? = nil, limit: Int? = nil) -> [BrainMemoryEntry] {
+    public func list(kind: BrainMemoryKind? = nil, tags: [String] = [], limit: Int? = nil) -> [BrainMemoryEntry] {
+        let normalizedFilterTags = Self.normalizeTags(tags)
+
         lock.lock()
         let snapshot = memories
         lock.unlock()
 
-        let filtered = kind == nil ? snapshot : snapshot.filter { $0.kind == kind }
+        let filtered = snapshot.filter {
+            Self.matchesFilter($0, kind: kind, normalizedTags: normalizedFilterTags)
+        }
         let sorted = filtered.sorted { $0.updatedAt > $1.updatedAt }
         if let limit, limit >= 0 {
             return Array(sorted.prefix(limit))
         }
         return sorted
+    }
+
+    /// Lists stored memories ordered by most recently updated first.
+    public func listMemories(kind: BrainMemoryKind? = nil, tags: [String] = [], limit: Int? = nil) -> [BrainMemoryEntry] {
+        list(kind: kind, tags: tags, limit: limit)
     }
 
     /// Removes a memory by UUID. Returns `true` if a matching memory was removed.
@@ -361,6 +389,23 @@ public final class SecondBrainStore: @unchecked Sendable {
     }
 
     // MARK: - Scoring & Normalization
+
+    private static func matchesFilter(
+        _ entry: BrainMemoryEntry,
+        kind: BrainMemoryKind?,
+        normalizedTags: [String]
+    ) -> Bool {
+        if let kind, entry.kind != kind {
+            return false
+        }
+        if !normalizedTags.isEmpty {
+            let entryTags = Set(normalizeTags(entry.tags))
+            if !normalizedTags.allSatisfy({ entryTags.contains($0) }) {
+                return false
+            }
+        }
+        return true
+    }
 
     private static func normalizeTags(_ tags: [String]) -> [String] {
         var seen = Set<String>()
