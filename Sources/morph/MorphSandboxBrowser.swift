@@ -2072,6 +2072,11 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
             guard let self else { return false }
             return self.isLivePreviewActive || self.isVirtualComputerVisible
         }
+        self.defaultSession.onDidFinishNonAwaitingNavigation = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.syncProfileSignInFromCurrentPageIfNeeded()
+            }
+        }
         self.syncFromDefaultSession()
     }
 
@@ -2592,6 +2597,60 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         presentInteractiveWindow(initialURL: nil)
     }
 
+    public func beginProfileSignIn(url: URL) {
+        guard url.scheme == "http" || url.scheme == "https" else { return }
+        signInHandoffURLString = url.absoluteString
+        isSignInHandoffPending = true
+        presentInteractiveWindow(initialURL: url.absoluteString)
+    }
+
+    public func syncProfileSignInFromCurrentPageIfNeeded() async {
+        guard MorphProfileStore.shared.pendingSignInAccountID != nil else { return }
+        guard !needsUserSignIn,
+              !isShowingHomeScreen,
+              let url = webView.url,
+              url.scheme == "https",
+              !MorphSandboxSession.isSignInHost(url) else {
+            return
+        }
+        let account = await extractSignedInAccountFromPage()
+        MorphProfileStore.shared.completePendingBrowserSignIn(
+            detectedEmail: account.email,
+            detectedDisplayName: account.displayName
+        )
+        isSignInHandoffPending = false
+        signInHandoffURLString = nil
+    }
+
+    private func extractSignedInAccountFromPage() async -> (email: String?, displayName: String?) {
+        let js = """
+        (() => {
+            const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}/;
+            const candidates = document.querySelectorAll('[aria-label*="@"], [data-email], [title*="@"]');
+            for (const el of candidates) {
+                const raw = el.getAttribute('data-email') || el.getAttribute('aria-label') || el.getAttribute('title') || '';
+                const match = raw.match(emailRegex);
+                if (match) {
+                    let name = null;
+                    const accountMatch = raw.match(/Google Account:\\s*([^(\\n]+?)\\s*\\(/i);
+                    if (accountMatch && accountMatch[1]) {
+                        name = accountMatch[1].trim();
+                    }
+                    return { email: match[0], displayName: name };
+                }
+            }
+            return null;
+        })();
+        """
+        guard let dict = try? await webView.evaluateJavaScript(js) as? [String: Any],
+              let rawEmail = dict["email"] as? String,
+              MorphProfileStore.isValidEmail(rawEmail) else {
+            return (nil, nil)
+        }
+        let name = dict["displayName"] as? String
+        return (rawEmail, name)
+    }
+
     /// Finalizes the 1-step isolated sign-in inside the Morph Virtual Computer:
     /// flushes persistent cookies and re-checks sign-in state from the DOM.
     /// Returns whether the virtual computer now appears signed in.
@@ -2602,6 +2661,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         await flushPersistentStorage()
         await defaultSession.refreshSignInStateFromDOM()
         if !needsUserSignIn {
+            await syncProfileSignInFromCurrentPageIfNeeded()
             await defaultSession.captureAutomaticSnapshot()
             onSignInCompleted?()
             return true
@@ -2647,6 +2707,10 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         let onHome = isShowingHomeScreen
         Task { @MainActor [weak self] in
             await self?.flushPersistentStorage()
+            await self?.syncProfileSignInFromCurrentPageIfNeeded()
+            if MorphProfileStore.shared.pendingSignInAccountID != nil {
+                MorphProfileStore.shared.cancelPendingBrowserSignIn()
+            }
             if !onHome {
                 await self?.defaultSession.refreshSignInStateFromDOM()
                 await self?.defaultSession.captureAutomaticSnapshot()

@@ -21,6 +21,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         print("Morph Spotlight agent launched silently in menu bar (accessibilityTrusted: \(axTrusted)).")
     }
 
+    func application(_ application: NSApplication, open urls: [URL]) {
+        for url in urls where url.scheme?.lowercased() == "morph" {
+            NSApp.activate(ignoringOtherApps: true)
+            controller?.presentConnectorsSettings()
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         MuseLauncher.shared.stopOwnedProcessSync()
         controller?.teardown()

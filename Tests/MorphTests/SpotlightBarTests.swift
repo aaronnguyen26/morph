@@ -958,6 +958,8 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertNotNil(controller.settingsWindow)
         XCTAssertTrue(controller.settingsWindow?.styleMask.contains(.closable) == true)
         XCTAssertTrue(controller.settingsWindow?.styleMask.contains(.miniaturizable) == true)
+        XCTAssertEqual(controller.settingsWindow?.level, .floating)
+        XCTAssertTrue(controller.settingsWindow?.collectionBehavior.contains(.moveToActiveSpace) == true)
         let closeBtn = controller.settingsWindow?.standardWindowButton(.closeButton)
         let minBtn = controller.settingsWindow?.standardWindowButton(.miniaturizeButton)
         XCTAssertTrue(closeBtn?.isEnabled == true)
@@ -1654,5 +1656,216 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Direct Answer tasks"))
         XCTAssertTrue(prompt.contains("Answer section"))
         XCTAssertTrue(prompt.contains("Virtual Computer tools remain available"))
+    }
+
+    // MARK: - Profile & Multi-Account Sign-In
+
+    func testProfileStoreSupportsMultiAccountSignInAndDirectBrowserUpdate() {
+        let store = MorphProfileStore(loadPersisted: false)
+        defer { store.resetForTesting() }
+
+        XCTAssertFalse(store.hasSignedInAccount)
+        XCTAssertNil(store.activeAccount)
+
+        // Invalid email rejected cleanly
+        XCTAssertNil(store.beginBrowserSignIn(email: "not-an-email", openBrowser: false))
+        XCTAssertNotNil(store.lastErrorMessage)
+
+        // Sign in first account
+        let first = store.beginBrowserSignIn(email: "User.One@Gmail.com", openBrowser: false)
+        XCTAssertNotNil(first)
+        XCTAssertEqual(first?.email, "user.one@gmail.com")
+        XCTAssertEqual(first?.isSignedIn, false)
+        XCTAssertTrue(store.isSigningInInBrowser)
+
+        // Browser completes sign-in -> updates Morph directly
+        let completedFirst = store.completePendingBrowserSignIn(
+            detectedEmail: "user.one@gmail.com",
+            detectedDisplayName: "User One"
+        )
+        XCTAssertEqual(completedFirst?.isSignedIn, true)
+        XCTAssertEqual(completedFirst?.displayName, "User One")
+        XCTAssertFalse(store.isSigningInInBrowser)
+        XCTAssertTrue(store.hasSignedInAccount)
+        XCTAssertEqual(store.activeAccount?.email, "user.one@gmail.com")
+
+        // Add second account (multi-account support)
+        let second = store.beginBrowserSignIn(email: "work@outlook.com", openBrowser: false)
+        XCTAssertNotNil(second)
+        XCTAssertEqual(store.accounts.count, 2)
+        let completedSecond = store.completePendingBrowserSignIn(detectedEmail: "work@outlook.com")
+        XCTAssertEqual(completedSecond?.isSignedIn, true)
+        XCTAssertEqual(store.activeAccount?.email, "work@outlook.com")
+
+        // Switch active account, sign out, and remove
+        if let firstID = first?.id {
+            store.setActiveAccount(firstID)
+            XCTAssertEqual(store.activeAccount?.id, firstID)
+
+            store.signOutAccount(firstID)
+            XCTAssertEqual(store.accounts.first(where: { $0.id == firstID })?.isSignedIn, false)
+
+            store.removeAccount(firstID)
+            XCTAssertEqual(store.accounts.count, 1)
+            XCTAssertEqual(store.activeAccount?.email, "work@outlook.com")
+        }
+
+        // Provider URLs route appropriately
+        XCTAssertEqual(
+            MorphProfileStore.signInURL(forEmail: "a@gmail.com").host,
+            "accounts.google.com"
+        )
+        XCTAssertEqual(
+            MorphProfileStore.signInURL(forEmail: "a@outlook.com").host,
+            "login.live.com"
+        )
+        XCTAssertEqual(
+            MorphProfileStore.inboxURL(forEmail: "a@gmail.com").host,
+            "mail.google.com"
+        )
+    }
+
+    func testGoogleSignInFlowAndMultiAccountDeduplication() {
+        let store = MorphProfileStore(loadPersisted: false)
+        defer { store.resetForTesting() }
+
+        XCTAssertEqual(
+            MorphProfileStore.googleSignInURL(addingAnotherAccount: false).path,
+            "/ServiceLogin"
+        )
+        XCTAssertEqual(
+            MorphProfileStore.googleSignInURL(addingAnotherAccount: true).path,
+            "/AddSession"
+        )
+
+        // First Google Sign-In without pre-typing an email
+        let pending1 = store.beginGoogleBrowserSignIn(openBrowser: false)
+        XCTAssertEqual(pending1.email, "Google Account")
+        XCTAssertFalse(pending1.isSignedIn)
+        XCTAssertTrue(store.isSigningInInBrowser)
+
+        let signed1 = store.completePendingBrowserSignIn(
+            detectedEmail: "aaron@gmail.com",
+            detectedDisplayName: "Aaron"
+        )
+        XCTAssertEqual(signed1?.email, "aaron@gmail.com")
+        XCTAssertEqual(signed1?.displayName, "Aaron")
+        XCTAssertEqual(signed1?.isSignedIn, true)
+
+        // Adding a second Google account resolves cleanly; re-authenticating same email deduplicates
+        _ = store.beginGoogleBrowserSignIn(openBrowser: false)
+        let deduped = store.completePendingBrowserSignIn(
+            detectedEmail: "aaron@gmail.com",
+            detectedDisplayName: "Aaron Nguyen"
+        )
+        XCTAssertEqual(store.accounts.count, 1)
+        XCTAssertEqual(deduped?.displayName, "Aaron Nguyen")
+
+        // Adding a distinct second Google account keeps both accounts
+        _ = store.beginGoogleBrowserSignIn(openBrowser: false)
+        let signed2 = store.completePendingBrowserSignIn(
+            detectedEmail: "work@gmail.com",
+            detectedDisplayName: "Work"
+        )
+        XCTAssertEqual(store.accounts.count, 2)
+        XCTAssertEqual(signed2?.email, "work@gmail.com")
+        XCTAssertEqual(store.activeAccount?.email, "work@gmail.com")
+    }
+
+    func testSupabaseBackendAndOAuthCallbackSyncProfileDirectly() async {
+        let config = MorphSupabaseConfig(
+            url: URL(string: "https://demo-project.supabase.co")!,
+            anonKey: "anon-test-key"
+        )
+        var capturedPaths: [String] = []
+        let backend = MorphSupabaseBackend(config: config) { request in
+            let path = request.url?.path ?? ""
+            await MainActor.run {
+                capturedPaths.append(path)
+            }
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if path.hasSuffix("/auth/v1/user") {
+                let body = """
+                {"id":"user-123","email":"aaron@gmail.com","user_metadata":{"full_name":"Aaron Nguyen"}}
+                """
+                return (Data(body.utf8), http)
+            }
+            if path.hasSuffix("/rest/v1/morph_google_accounts") {
+                let body = """
+                [{"user_id":"user-123","email":"aaron@gmail.com","display_name":"Aaron Nguyen","is_active":true}]
+                """
+                return (Data(body.utf8), http)
+            }
+            return (Data("{}".utf8), http)
+        }
+
+        let authURL = backend.googleAuthorizeURL(
+            redirectTo: URL(string: "http://127.0.0.1:54321/auth/callback")!
+        )
+        XCTAssertEqual(authURL?.host, "demo-project.supabase.co")
+        XCTAssertTrue(authURL?.absoluteString.contains("provider=google") == true)
+
+        let payload = MorphLoopbackCallbackServer.parsePayload(
+            fromPathAndQuery: "/auth/fragment?access_token=tok_abc&refresh_token=ref_xyz"
+        )
+        XCTAssertEqual(payload.accessToken, "tok_abc")
+        XCTAssertEqual(payload.refreshToken, "ref_xyz")
+
+        let store = MorphProfileStore(loadPersisted: false, supabaseBackend: backend)
+        defer { store.resetForTesting() }
+
+        _ = store.beginGoogleBrowserSignIn(openBrowser: false)
+        await store.handleOAuthCallback(payload)
+
+        XCTAssertEqual(store.accounts.count, 1)
+        XCTAssertEqual(store.activeAccount?.email, "aaron@gmail.com")
+        XCTAssertEqual(store.activeAccount?.displayName, "Aaron Nguyen")
+        XCTAssertEqual(store.activeAccount?.isSignedIn, true)
+        XCTAssertEqual(store.supabaseSession?.userID, "user-123")
+        XCTAssertTrue(capturedPaths.contains("/auth/v1/user"))
+        XCTAssertTrue(capturedPaths.contains("/rest/v1/morph_google_accounts"))
+    }
+
+    func testDirectGooglePKCEAndUnconfiguredGuard() {
+        let pkce = MorphSupabaseBackend.generatePKCE()
+        XCTAssertFalse(pkce.verifier.isEmpty)
+        XCTAssertFalse(pkce.challenge.isEmpty)
+        XCTAssertNotEqual(pkce.verifier, pkce.challenge)
+
+        let directConfig = MorphSupabaseConfig(
+            url: nil,
+            anonKey: "",
+            googleClientID: "test-client-id.apps.googleusercontent.com"
+        )
+        XCTAssertTrue(directConfig.isAnyAuthConfigured)
+        let directBackend = MorphSupabaseBackend(config: directConfig)
+        let googleAuthURL = directBackend.directGoogleAuthorizeURL(
+            redirectTo: URL(string: "http://127.0.0.1:54321/auth/callback")!,
+            codeChallenge: pkce.challenge
+        )
+        XCTAssertEqual(googleAuthURL?.host, "accounts.google.com")
+        XCTAssertEqual(googleAuthURL?.path, "/o/oauth2/v2/auth")
+        XCTAssertTrue(googleAuthURL?.absoluteString.contains("prompt=select_account") == true)
+        XCTAssertTrue(googleAuthURL?.absoluteString.contains("code_challenge_method=S256") == true)
+
+        let codePayload = MorphLoopbackCallbackServer.parsePayload(
+            fromPathAndQuery: "/auth/callback?code=4/abc123"
+        )
+        XCTAssertEqual(codePayload.code, "4/abc123")
+
+        let unconfiguredBackend = MorphSupabaseBackend(
+            config: MorphSupabaseConfig(url: nil, anonKey: "")
+        )
+        let store = MorphProfileStore(loadPersisted: false, supabaseBackend: unconfiguredBackend)
+        defer { store.resetForTesting() }
+        XCTAssertFalse(store.isCloudAuthConfigured)
+        _ = store.beginGoogleBrowserSignIn(openBrowser: true)
+        XCTAssertNotNil(store.lastErrorMessage)
+        XCTAssertFalse(store.isSigningInInBrowser)
     }
 }

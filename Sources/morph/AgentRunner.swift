@@ -950,11 +950,22 @@ public final class AgentRunner: ObservableObject {
                 return "[Task mode: Virtual Computer — use Virtual Computer tools as needed and summarize observed results in the Answer section]"
             }
         }()
-        let initialUserContent: String = {
-            if let memoryContext {
-                return "[Context from memory]\n\(memoryContext)\n\(modeLine)\n\nUser request: \(goal)"
+        let accountContext: String? = {
+            guard let active = MorphProfileStore.shared.activeAccount, active.isSignedIn else {
+                return nil
             }
-            return "\(modeLine)\n\nUser request: \(goal)"
+            return "[Connected Google account: \(active.email)]"
+        }()
+        let initialUserContent: String = {
+            var prefixSections: [String] = []
+            if let memoryContext {
+                prefixSections.append("[Context from memory]\n\(memoryContext)")
+            }
+            if let accountContext {
+                prefixSections.append(accountContext)
+            }
+            prefixSections.append(modeLine)
+            return "\(prefixSections.joined(separator: "\n"))\n\nUser request: \(goal)"
         }()
         var messages: [OllamaChatMessage] = [
             OllamaChatMessage(role: "system", content: basePrompt),
