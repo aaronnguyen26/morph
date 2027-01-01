@@ -255,20 +255,25 @@ public final class MorphSupabaseBackend: Sendable {
     public func googleAuthorizeURL(
         redirectTo: URL,
         codeChallenge: String? = nil,
-        promptAccountSelection: Bool = true
+        promptAccountSelection: Bool = true,
+        scopes: String = "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly"
     ) -> URL? {
         guard let baseURL = config.url else { return nil }
         var components = URLComponents(url: baseURL.appendingPathComponent("auth/v1/authorize"), resolvingAgainstBaseURL: false)
         var items = [
             URLQueryItem(name: "provider", value: "google"),
-            URLQueryItem(name: "redirect_to", value: redirectTo.absoluteString)
+            URLQueryItem(name: "redirect_to", value: redirectTo.absoluteString),
+            URLQueryItem(name: "access_type", value: "offline")
         ]
+        if !scopes.isEmpty {
+            items.append(URLQueryItem(name: "scopes", value: scopes))
+        }
         if let codeChallenge, !codeChallenge.isEmpty {
             items.append(URLQueryItem(name: "code_challenge", value: codeChallenge))
             items.append(URLQueryItem(name: "code_challenge_method", value: "s256"))
         }
         if promptAccountSelection {
-            items.append(URLQueryItem(name: "prompt", value: "select_account"))
+            items.append(URLQueryItem(name: "prompt", value: "consent select_account"))
         }
         components?.queryItems = items
         return components?.url
@@ -297,7 +302,7 @@ public final class MorphSupabaseBackend: Sendable {
         return components.url
     }
 
-    public func exchangeSupabasePKCECode(code: String, codeVerifier: String) async throws -> (accessToken: String, refreshToken: String?) {
+    public func exchangeSupabasePKCECode(code: String, codeVerifier: String) async throws -> (accessToken: String, refreshToken: String?, providerToken: String?, providerRefreshToken: String?) {
         guard let baseURL = config.url, !config.anonKey.isEmpty else {
             throw MorphSupabaseError.notConfigured
         }
@@ -320,7 +325,12 @@ public final class MorphSupabaseBackend: Sendable {
               let accessToken = json["access_token"] as? String else {
             throw MorphSupabaseError.invalidResponse
         }
-        return (accessToken, json["refresh_token"] as? String)
+        return (
+            accessToken,
+            json["refresh_token"] as? String,
+            json["provider_token"] as? String,
+            json["provider_refresh_token"] as? String
+        )
     }
 
     public func exchangeDirectGoogleCode(
@@ -487,17 +497,23 @@ public struct OAuthCallbackPayload: Equatable, Sendable {
     public let code: String?
     public let accessToken: String?
     public let refreshToken: String?
+    public let providerToken: String?
+    public let providerRefreshToken: String?
     public let errorDescription: String?
 
     public init(
         code: String? = nil,
         accessToken: String? = nil,
         refreshToken: String? = nil,
+        providerToken: String? = nil,
+        providerRefreshToken: String? = nil,
         errorDescription: String? = nil
     ) {
         self.code = code
         self.accessToken = accessToken
         self.refreshToken = refreshToken
+        self.providerToken = providerToken
+        self.providerRefreshToken = providerRefreshToken
         self.errorDescription = errorDescription
     }
 }
@@ -613,6 +629,8 @@ public final class MorphLoopbackCallbackServer {
             code: items["code"],
             accessToken: items["access_token"],
             refreshToken: items["refresh_token"],
+            providerToken: items["provider_token"],
+            providerRefreshToken: items["provider_refresh_token"],
             errorDescription: items["error_description"] ?? items["error"]
         )
     }

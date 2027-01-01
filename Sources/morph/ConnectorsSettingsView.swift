@@ -192,11 +192,15 @@ public struct ConnectorsSettingsView: View {
                     }
                 }
 
-                Text(account.displayName?.isEmpty == false ? "\(account.email) · Google" : "Signed in · Google")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(theme.textSecondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Text(
+                    account.googleAccessToken?.isEmpty == false
+                        ? (account.displayName?.isEmpty == false ? "\(account.email) · Google" : "Signed in · Google")
+                        : "\(account.email) · Needs Sync"
+                )
+                .font(.system(size: 11.5))
+                .foregroundColor(account.googleAccessToken?.isEmpty == false ? theme.textSecondary : theme.semanticWarning)
+                .lineLimit(1)
+                .truncationMode(.middle)
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -206,6 +210,23 @@ public struct ConnectorsSettingsView: View {
             Spacer(minLength: 8)
 
             HStack(spacing: 6) {
+                if account.googleAccessToken?.isEmpty != false {
+                    Button("Sync") {
+                        profileStore.reauthorizeAccount(account.id)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(theme.activePillText)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(theme.activePillBackground)
+                    )
+                    .help("Grant Calendar, Gmail, and Drive access in your browser")
+                    .accessibilityIdentifier("settings-profile-sync-account")
+                }
+
                 if !isActive && totalCount > 1 {
                     Button("Use") {
                         profileStore.setActiveAccount(account.id)

@@ -1994,6 +1994,16 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         return WKWebsiteDataStore(forIdentifier: persistentStoreIdentifier)
     }
 
+    public static func websiteDataStore(forAccountID accountID: UUID?) -> WKWebsiteDataStore {
+        if MorphEnvironment.isTestingEnvironment {
+            return .nonPersistent()
+        }
+        guard let accountID else {
+            return defaultWebsiteDataStore()
+        }
+        return WKWebsiteDataStore(forIdentifier: accountID)
+    }
+
     @Published public private(set) var currentURL: String?
     @Published public private(set) var pageTitle: String?
     @Published public private(set) var isBusy: Bool = false
@@ -2014,7 +2024,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     /// Current observation identifier (`obs-N`) returned by `open()` / `readPage()`
     /// and verified by `click()` / `typeText()`.
     public var currentObservationID: String {
-        defaultSession.currentObservationID
+        activeSession.currentObservationID
     }
 
     /// Optional live NOCA action ticker displayed in the Virtual Computer viewer chrome.
@@ -2042,17 +2052,26 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     public var onSignInCompleted: (@MainActor () -> Void)?
 
     public let defaultSession: MorphSandboxSession
+    @Published public private(set) var activeAccountID: UUID?
 
     private static let savedWindowFrameDefaultsKey = "com.morph.virtualComputer.windowFrame"
 
     private var sessions: [String: MorphSandboxSession] = [:]
+    private var accountSessions: [UUID: MorphSandboxSession] = [:]
     private var interactiveWindow: NSWindow?
     private var livePreviewTask: Task<Void, Never>?
     private var livePreviewRequested: Bool = false
     private var themeCancellable: AnyCancellable?
 
+    public var activeSession: MorphSandboxSession {
+        if let activeAccountID, let accountSession = accountSessions[activeAccountID] {
+            return accountSession
+        }
+        return defaultSession
+    }
+
     private var webView: WKWebView {
-        defaultSession.webView
+        activeSession.webView
     }
 
     public init(websiteDataStore: WKWebsiteDataStore = MorphSandboxBrowser.defaultWebsiteDataStore()) {
@@ -2063,7 +2082,8 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         )
         super.init()
         self.defaultSession.onStateChange = { [weak self] in
-            self?.syncFromDefaultSession()
+            guard let self, self.activeAccountID == nil else { return }
+            self.syncFromActiveSession()
         }
         self.defaultSession.shouldSuppressLivePreview = { [weak self] in
             self?.isInteractiveWindowPresented ?? false
@@ -2077,7 +2097,40 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
                 await self?.syncProfileSignInFromCurrentPageIfNeeded()
             }
         }
-        self.syncFromDefaultSession()
+        self.syncFromActiveSession()
+    }
+
+    public func setActiveAccount(_ accountID: UUID?) {
+        guard activeAccountID != accountID else { return }
+        if interactiveWindow != nil {
+            dismissInteractiveWindow()
+        }
+        if let accountID, accountSessions[accountID] == nil {
+            let session = MorphSandboxSession(
+                sessionID: "account-\(accountID.uuidString)",
+                websiteDataStore: Self.websiteDataStore(forAccountID: accountID),
+                snapshotURL: Self.defaultSnapshotURL
+            )
+            session.onStateChange = { [weak self] in
+                guard let self, self.activeAccountID == accountID else { return }
+                self.syncFromActiveSession()
+            }
+            session.shouldSuppressLivePreview = { [weak self] in
+                self?.isInteractiveWindowPresented ?? false
+            }
+            session.shouldWriteAutomaticSnapshotToDisk = { [weak self] in
+                guard let self else { return false }
+                return self.isLivePreviewActive || self.isVirtualComputerVisible
+            }
+            session.onDidFinishNonAwaitingNavigation = { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.syncProfileSignInFromCurrentPageIfNeeded()
+                }
+            }
+            accountSessions[accountID] = session
+        }
+        activeAccountID = accountID
+        syncFromActiveSession()
     }
 
     // MARK: - Isolated Sub-Agent Sessions
@@ -2112,49 +2165,50 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         Array(sessions.keys).sorted()
     }
 
-    private func syncFromDefaultSession() {
-        currentURL = defaultSession.currentURL
-        pageTitle = defaultSession.pageTitle
-        isBusy = defaultSession.isBusy
-        estimatedProgress = defaultSession.estimatedProgress
-        canGoBackState = defaultSession.canGoBackState
-        canGoForwardState = defaultSession.canGoForwardState
-        lastSnapshotImage = defaultSession.lastSnapshotImage
-        lastSnapshotPath = defaultSession.lastSnapshotPath
-        snapshotVersion = defaultSession.snapshotVersion
-        needsUserSignIn = defaultSession.needsUserSignIn
-        isShowingHomeScreen = defaultSession.isShowingHomeScreen
-        observationGeneration = defaultSession.observationGeneration
+    private func syncFromActiveSession() {
+        let session = activeSession
+        currentURL = session.currentURL
+        pageTitle = session.pageTitle
+        isBusy = session.isBusy
+        estimatedProgress = session.estimatedProgress
+        canGoBackState = session.canGoBackState
+        canGoForwardState = session.canGoForwardState
+        lastSnapshotImage = session.lastSnapshotImage
+        lastSnapshotPath = session.lastSnapshotPath
+        snapshotVersion = session.snapshotVersion
+        needsUserSignIn = session.needsUserSignIn
+        isShowingHomeScreen = session.isShowingHomeScreen
+        observationGeneration = session.observationGeneration
         interactiveWindow?.title = interactiveWindowTitle()
     }
 
     public var isUsingNonPersistentDataStore: Bool {
-        defaultSession.isUsingNonPersistentDataStore
+        activeSession.isUsingNonPersistentDataStore
     }
 
     public var isAttachedToWindow: Bool {
-        defaultSession.isAttachedToWindow
+        activeSession.isAttachedToWindow
     }
 
     public var currentURLString: String? {
-        defaultSession.currentURLString
+        activeSession.currentURLString
     }
 
     public var currentTitle: String? {
-        defaultSession.currentTitle
+        activeSession.currentTitle
     }
 
     public var canGoBack: Bool {
-        defaultSession.canGoBack
+        activeSession.canGoBack
     }
 
     public var canGoForward: Bool {
-        defaultSession.canGoForward
+        activeSession.canGoForward
     }
 
     /// URL string formatted for the viewer address bar: empty on the home screen or `about:blank`.
     public var displayURLString: String {
-        defaultSession.displayURLString
+        activeSession.displayURLString
     }
 
     // MARK: - Virtual Computer Viewer
@@ -2189,7 +2243,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         isSignInHandoffPending = false
         signInHandoffURLString = nil
         liveStatusText = ""
-        defaultSession.clearPreview()
+        activeSession.clearPreview()
     }
 
     private func reconcileLivePreview() {
@@ -2302,7 +2356,7 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Loads the virtual-computer home screen without polluting Spotlight preview snapshots.
     public func showVirtualComputerHome() {
-        defaultSession.markHomeScreen(true)
+        activeSession.markHomeScreen(true)
         Task { @MainActor [weak self] in
             guard let self else { return }
             _ = await self.loadHTML(Self.virtualComputerHomeHTML)
@@ -2659,10 +2713,11 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         isSignInHandoffPending = false
         signInHandoffURLString = nil
         await flushPersistentStorage()
-        await defaultSession.refreshSignInStateFromDOM()
+        let session = activeSession
+        await session.refreshSignInStateFromDOM()
         if !needsUserSignIn {
             await syncProfileSignInFromCurrentPageIfNeeded()
-            await defaultSession.captureAutomaticSnapshot()
+            await session.captureAutomaticSnapshot()
             onSignInCompleted?()
             return true
         }
@@ -2702,18 +2757,19 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         isVirtualComputerVisible = false
         MorphController.shared?.restorePreviewAfterVirtualComputerViewer()
         reconcileLivePreview()
-        syncFromDefaultSession()
+        syncFromActiveSession()
 
+        let closingSession = activeSession
         let onHome = isShowingHomeScreen
         Task { @MainActor [weak self] in
-            await self?.flushPersistentStorage()
+            await closingSession.flushPersistentStorage()
             await self?.syncProfileSignInFromCurrentPageIfNeeded()
             if MorphProfileStore.shared.pendingSignInAccountID != nil {
                 MorphProfileStore.shared.cancelPendingBrowserSignIn()
             }
             if !onHome {
-                await self?.defaultSession.refreshSignInStateFromDOM()
-                await self?.defaultSession.captureAutomaticSnapshot()
+                await closingSession.refreshSignInStateFromDOM()
+                await closingSession.captureAutomaticSnapshot()
             }
         }
     }
@@ -2728,88 +2784,92 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         return "Morph Virtual Computer"
     }
 
-    // MARK: - Public Browser Actions (delegated to defaultSession)
+    // MARK: - Public Browser Actions (delegated to activeSession)
 
     public func open(urlString: String) async -> (ok: Bool, summary: String) {
-        await defaultSession.open(urlString: urlString)
+        let resolvedURL = MorphProfileStore.applyActiveGoogleAccountIfNeeded(
+            to: urlString,
+            accountID: activeAccountID
+        )
+        return await activeSession.open(urlString: resolvedURL)
     }
 
     public func loadHTML(_ html: String, baseURL: URL? = nil) async -> (ok: Bool, summary: String) {
-        await defaultSession.loadHTML(html, baseURL: baseURL)
+        await activeSession.loadHTML(html, baseURL: baseURL)
     }
 
     public func goBack() async -> (ok: Bool, summary: String) {
-        await defaultSession.goBack()
+        await activeSession.goBack()
     }
 
     public func goForward() async -> (ok: Bool, summary: String) {
-        await defaultSession.goForward()
+        await activeSession.goForward()
     }
 
     public func resetSession() async -> (ok: Bool, summary: String) {
-        let result = await defaultSession.resetSession()
+        let result = await activeSession.resetSession()
         clearPreview()
         return result
     }
 
     public func evaluateJS(_ script: String) async throws -> Any? {
-        try await defaultSession.evaluateJS(script)
+        try await activeSession.evaluateJS(script)
     }
 
     public func readPage() async -> (ok: Bool, summary: String) {
-        await defaultSession.readPage()
+        await activeSession.readPage()
     }
 
     public func awaitDOMSettle(idleMs: Int = 120, maxMs: Int = 600) async {
-        await defaultSession.awaitDOMSettle(idleMs: idleMs, maxMs: maxMs)
+        await activeSession.awaitDOMSettle(idleMs: idleMs, maxMs: maxMs)
     }
 
     public func readCompactElements(limit: Int = 25) async -> (observationID: String, snippet: String, elements: [String]) {
-        await defaultSession.readCompactElements(limit: limit)
+        await activeSession.readCompactElements(limit: limit)
     }
 
     public func click(target: String, observationID: String? = nil) async -> (ok: Bool, summary: String) {
-        await defaultSession.click(target: target, observationID: observationID)
+        await activeSession.click(target: target, observationID: observationID)
     }
 
     public func typeText(selector: String, text: String, submit: Bool, observationID: String? = nil) async -> (ok: Bool, summary: String) {
-        await defaultSession.typeText(selector: selector, text: text, submit: submit, observationID: observationID)
+        await activeSession.typeText(selector: selector, text: text, submit: submit, observationID: observationID)
     }
 
     public func scroll(deltaY: Int) async -> (ok: Bool, summary: String) {
-        await defaultSession.scroll(deltaY: deltaY)
+        await activeSession.scroll(deltaY: deltaY)
     }
 
     public func pressKey(key: String) async -> (ok: Bool, summary: String) {
-        await defaultSession.pressKey(key: key)
+        await activeSession.pressKey(key: key)
     }
 
     public func wait(milliseconds: Int) async -> (ok: Bool, summary: String) {
-        await defaultSession.wait(milliseconds: milliseconds)
+        await activeSession.wait(milliseconds: milliseconds)
     }
 
     public func waitForLoad(timeoutSeconds: TimeInterval = 10.0) async -> (ok: Bool, summary: String) {
-        await defaultSession.waitForLoad(timeoutSeconds: timeoutSeconds)
+        await activeSession.waitForLoad(timeoutSeconds: timeoutSeconds)
     }
 
     public func captureLivePreviewImage() async {
-        await defaultSession.captureLivePreviewImage()
+        await activeSession.captureLivePreviewImage()
     }
 
     public func captureVisionBase64(maxWidth: Int = 1024) async -> String? {
-        await defaultSession.captureVisionBase64(maxWidth: maxWidth)
+        await activeSession.captureVisionBase64(maxWidth: maxWidth)
     }
 
     public func captureSnapshotData() async -> Result<Data, Error> {
-        await defaultSession.captureSnapshotData()
+        await activeSession.captureSnapshotData()
     }
 
     public func captureSnapshot(toPath: String? = nil) async -> (ok: Bool, path: String?, summary: String) {
-        await defaultSession.captureSnapshot(toPath: toPath)
+        await activeSession.captureSnapshot(toPath: toPath)
     }
 
     public func flushPersistentStorage() async {
-        await defaultSession.flushPersistentStorage()
+        await activeSession.flushPersistentStorage()
     }
 
     public static func isSignInHost(_ url: URL?) -> Bool {

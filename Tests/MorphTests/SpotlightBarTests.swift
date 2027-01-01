@@ -1868,4 +1868,166 @@ final class SpotlightBarTests: XCTestCase {
         XCTAssertNotNil(store.lastErrorMessage)
         XCTAssertFalse(store.isSigningInInBrowser)
     }
+
+    func testTwoEmailAccountsSwitchCalendarURLsIsolatedBrowserSessionsAndAgentRunner() async {
+        let store = MorphProfileStore.shared
+        store.resetForTesting()
+        defer { store.resetForTesting() }
+
+        // Connect two distinct Gmail accounts
+        _ = store.beginGoogleBrowserSignIn(openBrowser: false)
+        let email1 = store.completePendingBrowserSignIn(
+            detectedEmail: "email1@gmail.com",
+            detectedDisplayName: "Email One"
+        )!
+
+        _ = store.beginGoogleBrowserSignIn(openBrowser: false)
+        let email2 = store.completePendingBrowserSignIn(
+            detectedEmail: "email2@gmail.com",
+            detectedDisplayName: "Email Two"
+        )!
+
+        XCTAssertEqual(store.accounts.count, 2)
+        XCTAssertEqual(store.activeAccount?.id, email2.id)
+
+        // Switching active account to email1 routes calendar & mail to email1
+        store.setActiveAccount(email1.id)
+        XCTAssertEqual(store.resolveAccount(forGoal: "Open my calendar")?.email, "email1@gmail.com")
+        XCTAssertEqual(
+            MorphProfileStore.applyActiveGoogleAccountIfNeeded(
+                to: "https://calendar.google.com",
+                accountID: email1.id,
+                store: store
+            ),
+            "https://calendar.google.com?authuser=email1@gmail.com"
+        )
+
+        // Switching active account to email2 routes calendar & mail to email2
+        store.setActiveAccount(email2.id)
+        XCTAssertEqual(store.resolveAccount(forGoal: "Open my calendar")?.email, "email2@gmail.com")
+        XCTAssertEqual(
+            MorphProfileStore.applyActiveGoogleAccountIfNeeded(
+                to: "https://calendar.google.com",
+                accountID: email2.id,
+                store: store
+            ),
+            "https://calendar.google.com?authuser=email2@gmail.com"
+        )
+
+        // Explicitly naming email1 in a prompt overrides active email2
+        XCTAssertEqual(
+            store.resolveAccount(forGoal: "Check calendar for email1@gmail.com")?.email,
+            "email1@gmail.com"
+        )
+
+        // Per-account isolated browser sessions
+        let browser = MorphSandboxBrowser()
+        browser.setActiveAccount(email1.id)
+        let session1 = browser.activeSession
+        _ = await browser.loadHTML("<html><title>Calendar One</title><body>Email 1</body></html>")
+        XCTAssertEqual(browser.currentTitle, "Calendar One")
+
+        browser.setActiveAccount(email2.id)
+        let session2 = browser.activeSession
+        XCTAssertTrue(session1 !== session2)
+        XCTAssertNotEqual(browser.currentTitle, "Calendar One")
+
+        // AgentRunner conducts task on the selected active account
+        store.setActiveAccount(email1.id)
+        var capturedUserMessage: String?
+        let backend = MuseBackend(
+            baseURL: URL(string: "http://127.0.0.1:10100/inference")!,
+            defaultModel: "muse-local",
+            transport: { request in
+                if let body = request.httpBody,
+                   let json = try? JSONSerialization.jsonObject(with: body) as? [String: Any],
+                   let msgs = json["messages"] as? [[String: Any]],
+                   let firstUser = msgs.first(where: { ($0["role"] as? String) == "user" }) {
+                    let content = firstUser["content"] as? String
+                    await MainActor.run {
+                        capturedUserMessage = content
+                    }
+                }
+                let reply = #"{"id":"m1","model":"muse-local","content":[{"type":"text","text":"Checked email1 calendar."}],"stop_reason":"end_turn"}"#
+                let http = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Content-Type": "application/json"]
+                )!
+                return (Data(reply.utf8), http)
+            }
+        )
+        let runner = AgentRunner(backend: backend)
+        runner.selectedModel = "muse-local"
+        await runner.submit(goal: "Check my calendar").value
+        XCTAssertTrue(capturedUserMessage?.contains("[Active Google account: email1@gmail.com") == true)
+    }
+
+    func testGoogleWorkspaceClientAndProviderTokenCaptureAvoidVirtualComputerSignIn() async throws {
+        let config = MorphSupabaseConfig(
+            url: URL(string: "https://demo-project.supabase.co")!,
+            anonKey: "anon-test-key"
+        )
+        let backend = MorphSupabaseBackend(config: config) { request in
+            let path = request.url?.path ?? ""
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if path.hasSuffix("/auth/v1/user") {
+                return (Data(#"{"id":"u1","email":"minaaron.nguyen@gmail.com","user_metadata":{"full_name":"Aaron"}}"#.utf8), http)
+            }
+            return (Data("[]".utf8), http)
+        }
+
+        let authURL = backend.googleAuthorizeURL(
+            redirectTo: URL(string: "http://127.0.0.1:54321/auth/callback")!
+        )
+        XCTAssertTrue(authURL?.absoluteString.contains("calendar.readonly") == true)
+        XCTAssertTrue(authURL?.absoluteString.contains("gmail.readonly") == true)
+        XCTAssertTrue(authURL?.absoluteString.contains("access_type=offline") == true)
+
+        let payload = MorphLoopbackCallbackServer.parsePayload(
+            fromPathAndQuery: "/auth/fragment?access_token=supa_tok&provider_token=goog_tok_123&provider_refresh_token=goog_ref_456"
+        )
+        XCTAssertEqual(payload.providerToken, "goog_tok_123")
+        XCTAssertEqual(payload.providerRefreshToken, "goog_ref_456")
+
+        let store = MorphProfileStore(loadPersisted: false, supabaseBackend: backend)
+        defer { store.resetForTesting() }
+        _ = store.beginGoogleBrowserSignIn(openBrowser: false)
+        await store.handleOAuthCallback(payload)
+
+        XCTAssertEqual(store.activeAccount?.email, "minaaron.nguyen@gmail.com")
+        XCTAssertEqual(store.activeAccount?.googleAccessToken, "goog_tok_123")
+        XCTAssertEqual(store.activeAccount?.googleRefreshToken, "goog_ref_456")
+
+        let workspaceClient = MorphGoogleWorkspaceClient { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer goog_tok_123")
+            let http = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            if request.url?.host == "www.googleapis.com" {
+                let calBody = #"{"items":[{"summary":"Team Sync","start":{"dateTime":"2027-01-01T11:00:00-07:00"}}]}"#
+                return (Data(calBody.utf8), http)
+            }
+            if request.url?.path.hasSuffix("/messages") == true {
+                return (Data(#"{"messages":[{"id":"msg1"}]}"#.utf8), http)
+            }
+            let msgBody = #"{"snippet":"Security alert","payload":{"headers":[{"name":"Subject","value":"Security alert"},{"name":"From","value":"Google"}]}}"#
+            return (Data(msgBody.utf8), http)
+        }
+
+        let calOutput = try await workspaceClient.fetchCalendarEvents(accessToken: "goog_tok_123")
+        XCTAssertTrue(calOutput.contains("Team Sync"))
+
+        let gmailOutput = try await workspaceClient.fetchGmailMessages(accessToken: "goog_tok_123")
+        XCTAssertTrue(gmailOutput.contains("Security alert"))
+    }
 }

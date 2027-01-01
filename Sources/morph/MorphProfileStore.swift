@@ -8,19 +8,25 @@ public struct MorphProfileAccount: Identifiable, Codable, Equatable, Sendable {
     public var displayName: String?
     public var isSignedIn: Bool
     public var signedInAt: Date?
+    public var googleAccessToken: String?
+    public var googleRefreshToken: String?
 
     public init(
         id: UUID = UUID(),
         email: String,
         displayName: String? = nil,
         isSignedIn: Bool = false,
-        signedInAt: Date? = nil
+        signedInAt: Date? = nil,
+        googleAccessToken: String? = nil,
+        googleRefreshToken: String? = nil
     ) {
         self.id = id
         self.email = email
         self.displayName = displayName
         self.isSignedIn = isSignedIn
         self.signedInAt = signedInAt
+        self.googleAccessToken = googleAccessToken
+        self.googleRefreshToken = googleRefreshToken
     }
 
     public var providerLabel: String {
@@ -91,7 +97,57 @@ public final class MorphProfileStore: ObservableObject {
         self.supabaseBackend = supabaseBackend
         if loadPersisted {
             loadFromDefaults()
+            MorphSandboxBrowser.shared.setActiveAccount(activeAccountID)
         }
+    }
+
+    private static let googleAuthUserHosts: Set<String> = [
+        "mail.google.com",
+        "calendar.google.com",
+        "drive.google.com",
+        "docs.google.com"
+    ]
+
+    public func resolveAccount(forGoal goal: String) -> MorphProfileAccount? {
+        let lowerGoal = goal.lowercased()
+        if let matched = accounts.first(where: { $0.isSignedIn && Self.isValidEmail($0.email) && lowerGoal.contains($0.email.lowercased()) }) {
+            return matched
+        }
+        guard let active = activeAccount, active.isSignedIn else { return nil }
+        return active
+    }
+
+    public static func applyActiveGoogleAccountIfNeeded(
+        to urlString: String,
+        accountID: UUID?,
+        store: MorphProfileStore? = nil
+    ) -> String {
+        let resolvedStore = store ?? shared
+        let account: MorphProfileAccount? = {
+            if let accountID {
+                return resolvedStore.accounts.first(where: { $0.id == accountID && $0.isSignedIn })
+            }
+            return resolvedStore.activeAccount
+        }()
+        return applyGoogleAccount(to: urlString, account: account)
+    }
+
+    public static func applyGoogleAccount(to urlString: String, account: MorphProfileAccount?) -> String {
+        guard let account,
+              account.isSignedIn,
+              isValidEmail(account.email),
+              var components = URLComponents(string: urlString),
+              let host = components.host?.lowercased(),
+              googleAuthUserHosts.contains(host) else {
+            return urlString
+        }
+        var items = components.queryItems ?? []
+        if items.contains(where: { $0.name.lowercased() == "authuser" }) {
+            return urlString
+        }
+        items.append(URLQueryItem(name: "authuser", value: account.email))
+        components.queryItems = items
+        return components.url?.absoluteString ?? urlString
     }
 
     public static func normalizeEmail(_ raw: String) -> String {
@@ -335,6 +391,8 @@ public final class MorphProfileStore: ObservableObject {
             } else {
                 var accessToken = payload.accessToken
                 var refreshToken = payload.refreshToken
+                var providerToken = payload.providerToken
+                var providerRefreshToken = payload.providerRefreshToken
                 if (accessToken?.isEmpty ?? true), let code = payload.code, let verifier {
                     let exchanged = try await supabaseBackend.exchangeSupabasePKCECode(
                         code: code,
@@ -342,6 +400,8 @@ public final class MorphProfileStore: ObservableObject {
                     )
                     accessToken = exchanged.accessToken
                     refreshToken = exchanged.refreshToken ?? refreshToken
+                    providerToken = exchanged.providerToken ?? providerToken
+                    providerRefreshToken = exchanged.providerRefreshToken ?? providerRefreshToken
                 }
                 guard let resolvedToken = accessToken, !resolvedToken.isEmpty else {
                     lastErrorMessage = "Missing access token from Google Sign-In."
@@ -358,7 +418,9 @@ public final class MorphProfileStore: ObservableObject {
                 supabaseSession = session
                 let completed = completePendingBrowserSignIn(
                     detectedEmail: user.email,
-                    detectedDisplayName: user.displayName
+                    detectedDisplayName: user.displayName,
+                    googleAccessToken: providerToken,
+                    googleRefreshToken: providerRefreshToken
                 )
                 if let completed {
                     let row = MorphSupabaseAccountRow(
@@ -414,6 +476,17 @@ public final class MorphProfileStore: ObservableObject {
         return account
     }
 
+    public func reauthorizeAccount(_ id: UUID, openBrowser: Bool = true) {
+        guard accounts.contains(where: { $0.id == id }) else { return }
+        lastErrorMessage = nil
+        activeAccountID = id
+        pendingSignInAccountID = id
+        persistToDefaults()
+        if openBrowser {
+            openGoogleSignInInUserBrowser(addingAnotherAccount: false)
+        }
+    }
+
     public func openBrowserForAccount(_ id: UUID, openBrowser: Bool = true) {
         guard let account = accounts.first(where: { $0.id == id }) else { return }
         lastErrorMessage = nil
@@ -436,7 +509,9 @@ public final class MorphProfileStore: ObservableObject {
     @discardableResult
     public func completePendingBrowserSignIn(
         detectedEmail: String? = nil,
-        detectedDisplayName: String? = nil
+        detectedDisplayName: String? = nil,
+        googleAccessToken: String? = nil,
+        googleRefreshToken: String? = nil
     ) -> MorphProfileAccount? {
         guard let pendingID = pendingSignInAccountID,
               var index = accounts.firstIndex(where: { $0.id == pendingID }) else {
@@ -464,6 +539,12 @@ public final class MorphProfileStore: ObservableObject {
                 accounts[index].displayName = trimmed
             }
         }
+        if let googleAccessToken, !googleAccessToken.isEmpty {
+            accounts[index].googleAccessToken = googleAccessToken
+        }
+        if let googleRefreshToken, !googleRefreshToken.isEmpty {
+            accounts[index].googleRefreshToken = googleRefreshToken
+        }
 
         accounts[index].isSignedIn = true
         accounts[index].signedInAt = Date()
@@ -471,6 +552,9 @@ public final class MorphProfileStore: ObservableObject {
         pendingSignInAccountID = nil
         lastErrorMessage = nil
         persistToDefaults()
+        if !MorphEnvironment.isTestingEnvironment {
+            MorphSandboxBrowser.shared.setActiveAccount(activeAccountID)
+        }
         return accounts[index]
     }
 
@@ -491,6 +575,9 @@ public final class MorphProfileStore: ObservableObject {
         guard accounts.contains(where: { $0.id == id }) else { return }
         activeAccountID = id
         persistToDefaults()
+        if !MorphEnvironment.isTestingEnvironment {
+            MorphSandboxBrowser.shared.setActiveAccount(id)
+        }
     }
 
     public func signOutAccount(_ id: UUID) {
@@ -504,6 +591,9 @@ public final class MorphProfileStore: ObservableObject {
             activeAccountID = accounts.first(where: { $0.id != id && $0.isSignedIn })?.id ?? id
         }
         persistToDefaults()
+        if !MorphEnvironment.isTestingEnvironment {
+            MorphSandboxBrowser.shared.setActiveAccount(activeAccountID)
+        }
     }
 
     public func removeAccount(_ id: UUID) {
@@ -516,6 +606,9 @@ public final class MorphProfileStore: ObservableObject {
             activeAccountID = accounts.first(where: \.isSignedIn)?.id ?? accounts.first?.id
         }
         persistToDefaults()
+        if !MorphEnvironment.isTestingEnvironment {
+            MorphSandboxBrowser.shared.setActiveAccount(activeAccountID)
+        }
         if let removedEmail, let session = supabaseSession, supabaseBackend.isConfigured {
             Task {
                 try? await supabaseBackend.deleteAccount(
