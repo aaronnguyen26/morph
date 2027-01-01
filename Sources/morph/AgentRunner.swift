@@ -775,7 +775,12 @@ public final class AgentRunner: ObservableObject {
         activeWorkers = []
     }
 
-    private func executeClioWorker(context: ClioWorkerContext, depth: Int) async -> ClioWorkerResult {
+    private func executeClioWorker(
+        context: ClioWorkerContext,
+        depth: Int,
+        effortLevel: MorphEffortLevel = .medium,
+        timeoutSeconds: TimeInterval = 120
+    ) async -> ClioWorkerResult {
         var promptSections: [String] = [
             "[Worker Role: \(context.node.role)]",
             "[Isolated Workspace: \(context.nodeHome.path)]"
@@ -822,20 +827,62 @@ public final class AgentRunner: ObservableObject {
         childRunner.activeBackend = self.activeBackend
         childRunner.selectedModel = self.selectedModel
 
-        let outcome = await childRunner.executeLoop(
-            goal: effectiveGoal,
-            maxSteps: nil,
-            depth: depth,
-            expectedTaskID: nil
-        )
-        let succeeded = outcome.errorMessage == nil && !outcome.hitStepLimit
-        let summaryText = outcome.finalAnswer ?? outcome.errorMessage ?? "Completed."
-        await context.onStep(outcome.stepCount, summaryText, succeeded)
+        let clampedTimeout = max(1, timeoutSeconds)
+        let timedResult: ClioWorkerResult? = await withTaskGroup(of: ClioWorkerResult?.self) { group in
+            group.addTask {
+                let outcome = await childRunner.executeLoop(
+                    goal: effectiveGoal,
+                    maxSteps: nil,
+                    depth: depth,
+                    expectedTaskID: nil,
+                    effortLevel: effortLevel
+                )
+                let succeeded = outcome.errorMessage == nil && !outcome.hitStepLimit
+                let summaryText = outcome.finalAnswer ?? outcome.errorMessage ?? "Completed."
+                await context.onStep(outcome.stepCount, summaryText, succeeded)
+                return ClioWorkerResult(
+                    success: succeeded,
+                    output: summaryText,
+                    stepCount: outcome.stepCount,
+                    verified: outcome.verified
+                )
+            }
+            group.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(clampedTimeout * 1_000_000_000))
+                } catch {
+                    return nil
+                }
+                return nil
+            }
+
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first
+        }
+
+        if let timedResult {
+            return timedResult
+        }
+
+        if Task.isCancelled {
+            let cancelMessage = "Cancelled."
+            await context.onStep(0, cancelMessage, false)
+            return ClioWorkerResult(
+                success: false,
+                output: cancelMessage,
+                stepCount: 0,
+                verified: false
+            )
+        }
+
+        let timeoutMessage = "Worker '\(context.node.id)' timed out after \(Int(clampedTimeout))s."
+        await context.onStep(0, timeoutMessage, false)
         return ClioWorkerResult(
-            success: succeeded,
-            output: summaryText,
-            stepCount: outcome.stepCount,
-            verified: outcome.verified
+            success: false,
+            output: timeoutMessage,
+            stepCount: 0,
+            verified: false
         )
     }
 
@@ -1180,7 +1227,69 @@ public final class AgentRunner: ObservableObject {
             var pendingIdenticalCallNudge: String?
             var pendingFailureRecoveryNudge: String?
             var triggeredSignInWall = false
-            for toolCall in toolCalls {
+
+            var prefetchedResults: [Int: (AgentToolResult, Int)] = [:]
+            let canRunConcurrently = toolCalls.count > 1 && toolCalls.allSatisfy { tc in
+                Self.isReadOnlyTool(tc.function.name) &&
+                !Self.isBlockedInVirtualComputerMode(
+                    toolName: tc.function.name,
+                    arguments: tc.function.arguments,
+                    allowUserDesktop: allowUserDesktop
+                ) &&
+                irreversibleChecker(tc.function.name, tc.function.arguments) == nil
+            }
+            if canRunConcurrently {
+                if isCurrentRootRun() {
+                    currentPhaseLabel = "Running \(toolCalls.count) read-only checks"
+                }
+                let googleAccessToken = MorphProfileStore.shared.resolveAccount(forGoal: goal)?.googleAccessToken
+                let executor = self.toolExecutor
+                prefetchedResults = await withTaskGroup(of: (Int, AgentToolResult, Int).self) { group in
+                    for (idx, tc) in toolCalls.enumerated() {
+                        let tcName = tc.function.name
+                        let tcArgs = tc.function.arguments
+                        group.addTask {
+                            let callStart = Date()
+                            let callResult: AgentToolResult
+                            if tcName == "google_workspace_read" {
+                                let service = (tcArgs["service"]?.stringValue ?? "calendar").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                                let query = tcArgs["query"]?.stringValue
+                                let maxResults = tcArgs["max_results"]?.intValue ?? 12
+                                if let token = googleAccessToken, !token.isEmpty {
+                                    do {
+                                        let client = MorphGoogleWorkspaceClient()
+                                        let output: String
+                                        switch service {
+                                        case "gmail":
+                                            output = try await client.fetchGmailMessages(accessToken: token, query: query, maxResults: maxResults)
+                                        case "drive":
+                                            output = try await client.fetchDriveFiles(accessToken: token, query: query, maxResults: maxResults)
+                                        default:
+                                            output = try await client.fetchCalendarEvents(accessToken: token, maxResults: maxResults)
+                                        }
+                                        callResult = AgentToolResult(success: true, output: output)
+                                    } catch {
+                                        callResult = AgentToolResult(success: false, output: error.localizedDescription)
+                                    }
+                                } else {
+                                    callResult = AgentToolResult(success: false, output: "Google API token not yet synced for this account. Click Sync once in Morph Settings → Profile so Morph can access Google Calendar, Gmail, and Drive directly without a Virtual Computer sign-in.")
+                                }
+                            } else {
+                                callResult = await executor(tcName, tcArgs)
+                            }
+                            let elapsedMs = max(0, Int(Date().timeIntervalSince(callStart) * 1000))
+                            return (idx, callResult, elapsedMs)
+                        }
+                    }
+                    var collected: [Int: (AgentToolResult, Int)] = [:]
+                    for await (idx, callResult, elapsedMs) in group {
+                        collected[idx] = (callResult, elapsedMs)
+                    }
+                    return collected
+                }
+            }
+
+            for (callIndex, toolCall) in toolCalls.enumerated() {
                 guard !Task.isCancelled else {
                     if isCurrentRootRun() { errorMessage = "Cancelled." }
                     return LoopOutcome(finalAnswer: nil, errorMessage: "Cancelled.", stepCount: stepCounter, verified: false, hitStepLimit: false)
@@ -1284,6 +1393,21 @@ public final class AgentRunner: ObservableObject {
                    toolName != "delegate_subtask",
                    toolName != "dispatch_subtasks",
                    let reason = irreversibleChecker(toolName, args) {
+                    if depth > 0 {
+                        let denialMessage = "Action requires user approval in the main Morph window."
+                        if let idx = receiptIndex {
+                            steps[idx].status = .denied
+                            steps[idx].output = denialMessage
+                        }
+                        messages.append(
+                            OllamaChatMessage(
+                                role: "tool",
+                                content: denialMessage,
+                                toolName: toolName
+                            )
+                        )
+                        continue
+                    }
                     if let idx = receiptIndex {
                         steps[idx].status = .pendingApproval
                     }
@@ -1325,9 +1449,13 @@ public final class AgentRunner: ObservableObject {
 
                 let startTime = Date()
                 let result: AgentToolResult
+                var elapsedMsOverride: Int? = nil
                 var subOutcome: LoopOutcome?
 
-                if isBlockedDesktopCall {
+                if let (prefetchedResult, prefetchedElapsedMs) = prefetchedResults[callIndex] {
+                    result = prefetchedResult
+                    elapsedMsOverride = prefetchedElapsedMs
+                } else if isBlockedDesktopCall {
                     result = AgentToolResult(
                         success: false,
                         output: "Tool '\(toolName)' targeting the host desktop is disabled in Morph's isolated Virtual Computer mode. Run all browser, terminal, file, and clipboard tasks strictly inside Morph's Virtual Computer (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`) inside `~/.morph/node`."
@@ -1395,7 +1523,7 @@ public final class AgentRunner: ObservableObject {
                                     guard let self else {
                                         return ClioWorkerResult(success: false, output: "Runner deallocated.")
                                     }
-                                    return await self.executeClioWorker(context: context, depth: depth + 1)
+                                    return await self.executeClioWorker(context: context, depth: depth + 1, effortLevel: effortLevel)
                                 }
                             )
                             let allVerified = outcome.results.allSatisfy { $0.status == .completed || $0.status == .skipped }
@@ -1455,7 +1583,7 @@ public final class AgentRunner: ObservableObject {
                     result = await toolExecutor(toolName, args)
                 }
 
-                let elapsedMs = max(0, Int(Date().timeIntervalSince(startTime) * 1000))
+                let elapsedMs = elapsedMsOverride ?? max(0, Int(Date().timeIntervalSince(startTime) * 1000))
 
                 if let idx = receiptIndex {
                     steps[idx].status = result.success ? .succeeded : .failed
@@ -1850,6 +1978,26 @@ public final class AgentRunner: ObservableObject {
         }
     }
 
+    public static func isReadOnlyTool(_ name: String) -> Bool {
+        switch name {
+        case "noca_http_fetch",
+             "web_search",
+             "noca_file_read",
+             "noca_file_list",
+             "noca_file_search",
+             "noca_clipboard_read",
+             "brain_recall",
+             "brain_list",
+             "get_screen_context",
+             "read_screen_vision",
+             "noca_observe",
+             "google_workspace_read":
+            return true
+        default:
+            return false
+        }
+    }
+
     public static func isReadOnlyShellCommand(_ command: String) -> Bool {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -1859,14 +2007,19 @@ public final class AgentRunner: ObservableObject {
             return false
         }
 
-        let mutatingTokens = [
-            "rm ", "mv ", "cp ", "mkdir ", "rmdir ", "touch ", "chmod ", "chown ",
-            "tee ", "dd ", "kill ", "pkill ", "killall ", "open ", "sudo ",
-            "osascript ", "pbcopy"
-        ]
         let lower = trimmed.lowercased()
-        for token in mutatingTokens where lower.contains(token) {
-            return false
+        let mutatingPatterns = [
+            #"\b(rm|mv|cp|chmod|chown|mkdir|rmdir|touch|tee|truncate|dd|open|osascript|kill|pkill|killall|sudo|pbcopy)\b"#,
+            #"\bsed\s+-i"#,
+            #"\bgit\s+(commit|push|reset|checkout|merge|rebase)\b"#,
+            #"\bnpm\s+install\b"#,
+            #"\bpip3?\s+install\b"#,
+            #"\bbrew\s+(install|uninstall|upgrade)\b"#
+        ]
+        for pattern in mutatingPatterns {
+            if lower.range(of: pattern, options: .regularExpression) != nil {
+                return false
+            }
         }
 
         let readOnlyPrefixes: Set<String> = [
@@ -2365,8 +2518,8 @@ public final class AgentRunner: ObservableObject {
         """
         if allowUserDesktop {
             let virtualComputerLine = nocaEnabled
-                ? "- **Virtual Computer tasks** (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`): use for web browsing, research, Gmail in the sandbox, or isolated tasks inside Morph's mini-computer (`~/.morph/node`)."
-                : "- **Virtual Computer tasks** (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`): use for web browsing and isolated tasks."
+                ? "- **Virtual Computer tasks** (`noca_open`, `noca_observe`, `noca_click`, `noca_type`, `noca_key`, `noca_scroll`, `noca_back`, `noca_forward`, `noca_wait`, `noca_snapshot`, `noca_terminal`, `noca_file_read`, `noca_file_write`, `noca_file_list`, `noca_clipboard_read`, `noca_clipboard_write`, `noca_http_fetch` with `method`/`extract_text`, `web_search`, `run_python`): use for web browsing, research, HTTP fetches, Python execution, Gmail in the sandbox, or isolated tasks inside Morph's mini-computer (`~/.morph/node`)."
+                : "- **Virtual Computer tasks** (`browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, `browser_snapshot`, `web_search`, `run_python`): use for web browsing, research, Python execution, and isolated tasks."
             return """
             You are Morph, an autonomous local macOS assistant running locally on your Mac with full control over both the user's Mac and your private Virtual Computer.
 
@@ -2381,7 +2534,7 @@ public final class AgentRunner: ObservableObject {
               - Control real Mac UI using `noca_click`/`noca_type`/`noca_key`/`noca_scroll`/`noca_observe` with `target="desktop"`, or `mouse_click`, `mouse_move`, `mouse_drag`, `type_text`, `press_key`, `scroll`, `noca_drag`.
               - Read/write the host clipboard using `clipboard_read` / `clipboard_write`, or compose emails using `compose_email`.
             \(virtualComputerLine)
-            - **Memory & subtasks**: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), `delegate_subtask`, and `dispatch_subtasks` for parallel multi-worker DAGs.
+            - **Memory, scheduling & subtasks**: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), recurring/scheduled tasks (`schedule_task`, `list_schedules`, `cancel_schedule`), `delegate_subtask`, and `dispatch_subtasks` for parallel multi-worker DAGs.
 
             Rules:
             1. Route Host Mac requests (launching apps like Polar, local files/shell, real screen inspection, host UI) directly to Host Mac tools. Route web browsing, research, and isolated tasks to the Virtual Computer.
@@ -2395,15 +2548,15 @@ public final class AgentRunner: ObservableObject {
 
         let virtualWorkflow = nocaEnabled
             ? """
-            - Primary Virtual Browser: use `noca_open`, `noca_observe` (supports `include_screenshot: true`), `noca_click`, `noca_type` (with `submit` and `observation_id`, works on inputs and `contenteditable` rich editors), `noca_key` (supports `Cmd+Enter`, `Ctrl+`, `Alt+`, `Shift+`), `noca_scroll` (handles inner scrollable panes), `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` (attaches a vision screenshot) inside Morph's isolated Virtual Computer browser.
-            - Primary Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
+            - Primary Virtual Browser & Web Research: use `web_search` for fast web search, `noca_http_fetch` (supports `method` and `extract_text`) for lightweight HTTP requests, and `noca_open`, `noca_observe` (supports `include_screenshot: true`), `noca_click`, `noca_type` (with `submit` and `observation_id`, works on inputs and `contenteditable` rich editors), `noca_key` (supports `Cmd+Enter`, `Ctrl+`, `Alt+`, `Shift+`), `noca_scroll` (handles inner scrollable panes), `noca_back`, `noca_forward`, `noca_wait`, and `noca_snapshot` (attaches a vision screenshot) inside Morph's isolated Virtual Computer browser.
+            - Primary Virtual Terminal & Files (jailed to `~/.morph/node`): use `noca_terminal`, `run_python`, `noca_file_read`, `noca_file_write`, and `noca_file_list`.
             - Primary Virtual Clipboard: use `noca_clipboard_read` and `noca_clipboard_write` (backed by `~/.morph/node/clipboard.txt`, never the host macOS clipboard).
             - Local Mac files & CLI (non-GUI only): use `run_shell` to inspect or process local Mac files (`~/Desktop`, `~/Documents`, scripts, git, python); GUI/window/app-launch commands (`open`, `osascript`, `screencapture`, `pbcopy`, `pbpaste`, `cliclick`) are blocked so the user's screen is never interrupted.
             - Passive read-only screen context: use `read_screen_vision` or `get_screen_context` ONLY if the user asks about something currently visible on their screen—never move the mouse, type, or focus windows.
             """
             : """
-            - Virtual Browser: use `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, and `browser_snapshot` inside Morph's isolated Virtual Computer browser.
-            - Local Mac files & CLI (non-GUI only): use `run_shell` (GUI/window/app-launch commands are blocked).
+            - Virtual Browser & Web Research: use `web_search`, `noca_http_fetch` (with `method`/`extract_text`), `browser_open`, `browser_read`, `browser_click`, `browser_type`, `browser_scroll`, `browser_back`, `browser_press_key`, `browser_wait`, and `browser_snapshot` inside Morph's isolated Virtual Computer browser.
+            - Local Mac files & CLI (non-GUI only): use `run_shell` and `run_python` (GUI/window/app-launch commands are blocked).
             - Passive read-only screen context: use `read_screen_vision` or `get_screen_context` ONLY if the user asks about something on their screen.
             """
 
@@ -2417,7 +2570,7 @@ public final class AgentRunner: ObservableObject {
         Tool routing:
         \(virtualWorkflow)
         - Sign-in walls (`NEEDS_SIGN_IN`): if a site in the Virtual Computer requires sign-in, pause cleanly for the user to sign in once so Morph retains the session and resumes autonomously with a fresh authenticated page observation.
-        - Memory & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), `delegate_subtask`, and `dispatch_subtasks` for parallel multi-worker DAGs.
+        - Memory, scheduling & subtasks: use Second Brain (`brain_recall`, `brain_remember`, `brain_list`, `brain_forget`), recurring/scheduled tasks (`schedule_task`, `list_schedules`, `cancel_schedule`), `delegate_subtask`, and `dispatch_subtasks` for parallel multi-worker DAGs.
 
         Rules:
         1. Plan multi-step tasks on modern SPAs (Gmail, Wikipedia, search engines, forms, React/contenteditable apps) step-by-step.
