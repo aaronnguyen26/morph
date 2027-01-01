@@ -126,7 +126,6 @@ struct MentionBotPopover: View {
     let bots: [MorphBot]
     @ObservedObject private var theme = MorphTheme.shared
     let onSelectBot: (MorphBot) -> Void
-    let onCreateNewBot: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -174,36 +173,6 @@ struct MentionBotPopover: View {
                     .accessibilityIdentifier("mention-bot-item-\(bot.id)")
                 }
             }
-
-            Divider()
-                .overlay(theme.hairlineSubtle)
-                .padding(.vertical, 2)
-
-            Button(action: onCreateNewBot) {
-                HStack(spacing: 8) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                .fill(theme.cardBackgroundSubtle)
-                        )
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Create New Bot...")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(theme.textPrimary)
-                        Text("Build a custom @mention agent")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(theme.textSecondary)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("mention-bot-create-new")
         }
         .padding(8)
         .frame(width: 264)
@@ -387,6 +356,7 @@ struct BotAvatarBadge: View {
 struct BotSwitcherPillButton: View {
     @ObservedObject private var theme = MorphTheme.shared
     let bot: MorphBot
+    var effortLevel: MorphEffortLevel = .medium
     let isExpanded: Bool
     var showAvatar: Bool = true
     let action: () -> Void
@@ -397,7 +367,7 @@ struct BotSwitcherPillButton: View {
                 if showAvatar {
                     BotAvatarBadge(bot: bot, size: 18)
                 }
-                Text(bot.name)
+                Text("\(bot.name) · \(effortLevel.shortLabel)")
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundColor(theme.textPrimary)
                     .lineLimit(1)
@@ -455,10 +425,113 @@ struct IslandCircleIconButton: View {
     }
 }
 
+struct EffortLevelSliderView: View {
+    @Binding var effortLevel: MorphEffortLevel
+    @ObservedObject private var theme = MorphTheme.shared
+
+    private let thumbSize: CGFloat = 14
+    private let trackHeight: CGFloat = 4
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("EFFORT LEVEL")
+                    .font(.system(size: 10, weight: .semibold))
+                    .tracking(0.5)
+                    .foregroundColor(theme.textTertiary)
+                Spacer()
+                Text(effortLevel.displayName)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+            }
+
+            GeometryReader { geo in
+                let usableWidth = max(1, geo.size.width - thumbSize)
+                let currentIndex = effortLevel.stepIndex
+                let activeFraction = CGFloat(currentIndex) / 3.0
+                let thumbCenterX = thumbSize / 2 + usableWidth * activeFraction
+
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(theme.cardBackgroundSubtle)
+                        .frame(height: trackHeight)
+                        .padding(.horizontal, thumbSize / 2)
+
+                    Capsule(style: .continuous)
+                        .fill(theme.textPrimary.opacity(0.85))
+                        .frame(width: max(0, thumbCenterX - thumbSize / 2), height: trackHeight)
+                        .padding(.leading, thumbSize / 2)
+
+                    ForEach(0..<4, id: \.self) { step in
+                        let stepX = thumbSize / 2 + usableWidth * CGFloat(step) / 3.0
+                        Circle()
+                            .fill(step <= currentIndex ? theme.textPrimary : theme.textTertiary.opacity(0.5))
+                            .frame(width: 6, height: 6)
+                            .position(x: stepX, y: geo.size.height / 2)
+                    }
+
+                    Circle()
+                        .fill(theme.textPrimary)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(theme.islandSurfaceColor, lineWidth: 1.5)
+                        )
+                        .frame(width: thumbSize, height: thumbSize)
+                        .shadow(color: Color.black.opacity(0.25), radius: 2, x: 0, y: 1)
+                        .position(x: thumbCenterX, y: geo.size.height / 2)
+                }
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let clampedX = min(max(value.location.x - thumbSize / 2, 0), usableWidth)
+                            let ratio = usableWidth > 0 ? clampedX / usableWidth : 0
+                            let idx = Int((ratio * 3.0).rounded())
+                            let nextLevel = MorphEffortLevel.from(stepIndex: idx)
+                            if nextLevel != effortLevel {
+                                effortLevel = nextLevel
+                                MorphHaptics.alignment()
+                            }
+                        }
+                )
+            }
+            .frame(height: 20)
+
+            HStack(spacing: 0) {
+                ForEach(Array(MorphEffortLevel.allCases.enumerated()), id: \.element) { index, level in
+                    Button {
+                        if effortLevel != level {
+                            effortLevel = level
+                            MorphHaptics.alignment()
+                        }
+                    } label: {
+                        Text(level.shortLabel)
+                            .font(.system(size: 10.5, weight: level == effortLevel ? .semibold : .regular))
+                            .foregroundColor(level == effortLevel ? theme.textPrimary : theme.textTertiary)
+                    }
+                    .buttonStyle(.plain)
+
+                    if index < MorphEffortLevel.allCases.count - 1 {
+                        Spacer(minLength: 0)
+                    }
+                }
+            }
+
+            Text(effortLevel.subtitle)
+                .font(.system(size: 10.5))
+                .foregroundColor(theme.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("bot-switcher-effort-slider")
+    }
+}
+
 struct BotSwitcherPopover: View {
     @ObservedObject var model: NotchModel
     @ObservedObject private var theme = MorphTheme.shared
-    let onCreateNewBot: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -504,28 +577,15 @@ struct BotSwitcherPopover: View {
                 .overlay(theme.hairlineSubtle)
                 .padding(.vertical, 2)
 
-            Button {
-                model.isBotSwitcherPresented = false
-                onCreateNewBot()
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .frame(width: 22, height: 22)
-                    Text("Create New Bot")
-                        .font(.system(size: 12.5, weight: .medium))
-                        .foregroundColor(theme.textPrimary)
-                    Spacer()
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("bot-switcher-create-new")
+            EffortLevelSliderView(
+                effortLevel: Binding(
+                    get: { model.conversationStore.effortLevel },
+                    set: { model.conversationStore.setEffortLevel($0) }
+                )
+            )
         }
         .padding(8)
-        .frame(width: 244)
+        .frame(width: 268)
         .background(
             ZStack {
                 MorphVisualEffectBlur(material: .popover, blendingMode: .withinWindow, isDark: theme.isDark)

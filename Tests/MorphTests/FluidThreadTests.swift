@@ -315,10 +315,12 @@ final class FluidThreadTests: XCTestCase {
         model.islandMode = .conversation
         try capture(model: model, width: 680, height: 456, filename: "test_shot_8_custom_sprout.png")
 
-        // 7b. Bottom-right BotSwitcherPopover open from composer (Claude/ChatGPT style)
+        // 7b. Bottom-right BotSwitcherPopover open from composer (Bots on top, Effort slider below)
+        model.conversationStore.setEffortLevel(.high)
         model.isBotSwitcherPresented = true
         try capture(model: model, width: 680, height: 456, filename: "test_shot_9_composer_switcher.png")
         model.isBotSwitcherPresented = false
+        model.conversationStore.setEffortLevel(.medium)
 
         // 8. Conversations History across all bots
         model.islandMode = .history
@@ -1014,5 +1016,38 @@ final class FluidThreadTests: XCTestCase {
 
         let reloadedEmpty = MorphConversationStore(storageDirectoryURL: tempDir)
         XCTAssertTrue(reloadedEmpty.conversations.isEmpty)
+    }
+
+    func testEffortLevelPropertiesPersistenceAndBounds() throws {
+        XCTAssertEqual(MorphEffortLevel.from(stepIndex: -5), .low)
+        XCTAssertEqual(MorphEffortLevel.from(stepIndex: 0), .low)
+        XCTAssertEqual(MorphEffortLevel.from(stepIndex: 1), .medium)
+        XCTAssertEqual(MorphEffortLevel.from(stepIndex: 2), .high)
+        XCTAssertEqual(MorphEffortLevel.from(stepIndex: 3), .max)
+        XCTAssertEqual(MorphEffortLevel.from(stepIndex: 99), .max)
+
+        XCTAssertFalse(MorphEffortLevel.low.enablesThinking)
+        XCTAssertFalse(MorphEffortLevel.medium.enablesThinking)
+        XCTAssertTrue(MorphEffortLevel.high.enablesThinking)
+        XCTAssertTrue(MorphEffortLevel.max.enablesThinking)
+
+        XCTAssertEqual(MorphEffortLevel.low.recommendedMaxSteps, 6)
+        XCTAssertEqual(MorphEffortLevel.medium.recommendedMaxSteps, 12)
+        XCTAssertEqual(MorphEffortLevel.high.recommendedMaxSteps, 20)
+        XCTAssertEqual(MorphEffortLevel.max.recommendedMaxSteps, 32)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-effort-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = MorphConversationStore(storageDirectoryURL: tempDir)
+        let original = store.effortLevel
+        defer { store.setEffortLevel(original) }
+
+        store.setEffortLevel(.high)
+        XCTAssertEqual(store.effortLevel, .high)
+
+        let reloaded = MorphConversationStore(storageDirectoryURL: tempDir)
+        XCTAssertEqual(reloaded.effortLevel, .high)
     }
 }

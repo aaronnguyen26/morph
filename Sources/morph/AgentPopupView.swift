@@ -143,11 +143,6 @@ public struct AgentPopupView: View {
                         model.conversationStore.selectBot(bot.id)
                         model.activeMentionQuery = nil
                         isPromptFocused = true
-                    },
-                    onCreateNewBot: {
-                        model.activeMentionQuery = nil
-                        previousModeBeforeSheet = model.islandMode
-                        model.islandMode = .createBot
                     }
                 )
                 .padding(.top, model.islandMode == .idle ? 48 : 46)
@@ -164,10 +159,7 @@ public struct AgentPopupView: View {
                         }
                     }
 
-                BotSwitcherPopover(model: model) {
-                    previousModeBeforeSheet = model.islandMode
-                    model.islandMode = .createBot
-                }
+                BotSwitcherPopover(model: model)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
                 .padding(.bottom, 56)
                 .padding(.trailing, 54)
@@ -614,7 +606,7 @@ public struct AgentPopupView: View {
         lastSubmittedGoal = contextualGoal
         promptText = ""
         pendingAttachments.removeAll()
-        _ = agentRunner.submit(goal: contextualGoal)
+        _ = agentRunner.submit(goal: contextualGoal, effortLevel: model.conversationStore.effortLevel)
         if UserDefaults.standard.bool(forKey: "morph.autoHideOnSubmit") {
             dismissPopup()
         }
@@ -889,6 +881,7 @@ public struct AgentPopupView: View {
 
                 BotSwitcherPillButton(
                     bot: activeBot,
+                    effortLevel: model.conversationStore.effortLevel,
                     isExpanded: model.isBotSwitcherPresented,
                     showAvatar: false
                 ) {

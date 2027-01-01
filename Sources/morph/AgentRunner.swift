@@ -644,7 +644,7 @@ public final class AgentRunner: ObservableObject {
     // MARK: - Execution
 
     @discardableResult
-    public func submit(goal: String) -> Task<Void, Never> {
+    public func submit(goal: String, effortLevel: MorphEffortLevel = .medium) -> Task<Void, Never> {
         let trimmedGoal = goal.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedGoal.isEmpty else {
             return Task { }
@@ -676,7 +676,7 @@ public final class AgentRunner: ObservableObject {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            await self.executeLoop(goal: trimmedGoal, expectedTaskID: taskID)
+            await self.executeLoop(goal: trimmedGoal, expectedTaskID: taskID, effortLevel: effortLevel)
         }
         runTask = task
         return task
@@ -854,10 +854,11 @@ public final class AgentRunner: ObservableObject {
         goal: String,
         maxSteps: Int? = nil,
         depth: Int = 0,
-        expectedTaskID: UUID? = nil
+        expectedTaskID: UUID? = nil,
+        effortLevel: MorphEffortLevel = .medium
     ) async -> LoopOutcome {
         let isRoot = (depth == 0)
-        let stepLimit = maxSteps.map { max(1, $0) } ?? self.maxSteps
+        let stepLimit = maxSteps.map { max(1, $0) } ?? self.maxSteps ?? effortLevel.recommendedMaxSteps
         let isCurrentRootRun: () -> Bool = {
             isRoot && (expectedTaskID == nil || self.runTaskID == expectedTaskID)
         }
@@ -973,13 +974,24 @@ public final class AgentRunner: ObservableObject {
         let activeMode = isCurrentRootRun() ? taskExecutionMode : TaskClassifier.classify(goal: goal)
         let basePrompt = Self.systemPrompt(allowUserDesktop: allowUserDesktop)
         let modeLine: String = {
+            let baseMode: String
             switch activeMode {
             case .directAnswer:
-                return "[Task mode: Direct Answer — answer directly in the Answer section without Virtual Computer tools unless strictly required]"
+                baseMode = "[Task mode: Direct Answer — answer directly in the Answer section without Virtual Computer tools unless strictly required]"
             case .backgroundVirtualComputer:
-                return "[Task mode: Background Lookup — gather the needed information and present the result concisely in the Answer section]"
+                baseMode = "[Task mode: Background Lookup — gather the needed information and present the result concisely in the Answer section]"
             case .virtualComputer:
-                return "[Task mode: Virtual Computer — use Virtual Computer tools as needed and summarize observed results in the Answer section]"
+                baseMode = "[Task mode: Virtual Computer — use Virtual Computer tools as needed and summarize observed results in the Answer section]"
+            }
+            switch effortLevel {
+            case .low:
+                return "\(baseMode)\n[Effort: Low — respond concisely without unnecessary steps]"
+            case .medium:
+                return baseMode
+            case .high:
+                return "\(baseMode)\n[Effort: High — reason deeply and verify results]"
+            case .max:
+                return "\(baseMode)\n[Effort: Max — perform exhaustive multi-step verification]"
             }
         }()
         let accountContext: String? = {
@@ -1024,7 +1036,7 @@ public final class AgentRunner: ObservableObject {
         var turnCount = 0
         var didBackendRecoveryAttempt = false
 
-        while stepLimit.map({ turnCount < $0 }) ?? true {
+        while turnCount < stepLimit {
             turnCount += 1
             guard !Task.isCancelled else {
                 if isCurrentRootRun() { errorMessage = "Cancelled." }
@@ -1057,7 +1069,7 @@ public final class AgentRunner: ObservableObject {
                     model: currentModel,
                     messages: messages,
                     tools: tools.isEmpty ? nil : tools,
-                    think: false
+                    think: effortLevel.enablesThinking
                 )
                 activeBackendName = currentBackend.displayName
                 backendState = .ready(
@@ -1328,7 +1340,7 @@ public final class AgentRunner: ObservableObject {
                         )
                     } else if let subGoal = args["goal"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
                               !subGoal.isEmpty {
-                        let outcome = await executeLoop(goal: subGoal, maxSteps: nil, depth: depth + 1, expectedTaskID: expectedTaskID)
+                        let outcome = await executeLoop(goal: subGoal, maxSteps: nil, depth: depth + 1, expectedTaskID: expectedTaskID, effortLevel: effortLevel)
                         subOutcome = outcome
                         if let err = outcome.errorMessage {
                             result = AgentToolResult(
@@ -1659,7 +1671,7 @@ public final class AgentRunner: ObservableObject {
             }
         }
 
-        let limitMsg = "Stopped after reaching the \(stepLimit ?? turnCount)-turn step limit. Review the tool steps above for observed results."
+        let limitMsg = "Stopped after reaching the \(stepLimit)-turn step limit. Review the tool steps above for observed results."
         if isCurrentRootRun() {
             finalAnswer = limitMsg
             brainStore.recordTaskOutcome(

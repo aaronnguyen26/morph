@@ -1,6 +1,71 @@
 import SwiftUI
 import Combine
 
+public enum MorphEffortLevel: String, CaseIterable, Codable, Sendable, Equatable {
+    case low
+    case medium
+    case high
+    case max
+
+    public var displayName: String {
+        switch self {
+        case .low: return "Low"
+        case .medium: return "Medium"
+        case .high: return "High"
+        case .max: return "Max"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .low: return "Low"
+        case .medium: return "Med"
+        case .high: return "High"
+        case .max: return "Max"
+        }
+    }
+
+    public var subtitle: String {
+        switch self {
+        case .low: return "Fast, concise answers"
+        case .medium: return "Balanced depth & speed"
+        case .high: return "Deeper reasoning & verification"
+        case .max: return "Maximum depth & thorough checks"
+        }
+    }
+
+    public var stepIndex: Int {
+        switch self {
+        case .low: return 0
+        case .medium: return 1
+        case .high: return 2
+        case .max: return 3
+        }
+    }
+
+    public static func from(stepIndex: Int) -> MorphEffortLevel {
+        switch Swift.min(Swift.max(stepIndex, 0), 3) {
+        case 0: return .low
+        case 1: return .medium
+        case 2: return .high
+        default: return .max
+        }
+    }
+
+    public var enablesThinking: Bool {
+        self == .high || self == .max
+    }
+
+    public var recommendedMaxSteps: Int {
+        switch self {
+        case .low: return 6
+        case .medium: return 12
+        case .high: return 20
+        case .max: return 32
+        }
+    }
+}
+
 public enum MorphBotAccent: String, Codable, CaseIterable, Sendable {
     case pearl
     case blue
@@ -273,7 +338,13 @@ public final class MorphConversationStore: ObservableObject {
     @Published public var selectedBotID: String
     @Published public var conversations: [MorphConversation]
     @Published public var activeConversationID: UUID?
+    @Published public var effortLevel: MorphEffortLevel {
+        didSet {
+            UserDefaults.standard.set(effortLevel.rawValue, forKey: Self.effortLevelDefaultsKey)
+        }
+    }
 
+    private static let effortLevelDefaultsKey = "morph.effortLevel"
     private let storageDirectoryURL: URL?
 
     public init(storageDirectoryURL: URL? = nil) {
@@ -290,8 +361,16 @@ public final class MorphConversationStore: ObservableObject {
         self.selectedBotID = "morph"
         self.conversations = []
         self.activeConversationID = nil
+        self.effortLevel = UserDefaults.standard.string(forKey: Self.effortLevelDefaultsKey)
+            .flatMap(MorphEffortLevel.init(rawValue:)) ?? .medium
 
         loadFromDisk()
+    }
+
+    public func setEffortLevel(_ level: MorphEffortLevel) {
+        guard effortLevel != level else { return }
+        effortLevel = level
+        MorphHaptics.alignment()
     }
 
     public var activeBot: MorphBot {
