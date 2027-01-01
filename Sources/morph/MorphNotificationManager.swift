@@ -339,11 +339,7 @@ public final class MorphNotificationManager: NSObject, ObservableObject, UNUserN
     }
 
     static func formattedBody(_ raw: String, fallback: String) -> String {
-        let collapsed = raw
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let collapsed = MarkdownFormatting.plainText(from: raw)
         guard !collapsed.isEmpty else { return fallback }
         if collapsed.count <= 160 {
             return collapsed

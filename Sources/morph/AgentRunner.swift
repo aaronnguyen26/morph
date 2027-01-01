@@ -247,6 +247,32 @@ public final class AgentRunner: ObservableObject {
     private static let maxToolOutputChars = 4000
     public static let maxConversationMessages = 28
 
+    private static let googleWorkspaceReadTool = OllamaTool(
+        function: OllamaToolFunction(
+            name: "google_workspace_read",
+            description: "Read the active signed-in user's Google Calendar events, Gmail messages, or Google Drive files directly without opening a browser.",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object([
+                    "service": .object([
+                        "type": .string("string"),
+                        "enum": .array([.string("calendar"), .string("gmail"), .string("drive")]),
+                        "description": .string("Which Google service to read: 'calendar', 'gmail', or 'drive'.")
+                    ]),
+                    "query": .object([
+                        "type": .string("string"),
+                        "description": .string("Optional search query for Gmail or Google Drive.")
+                    ]),
+                    "max_results": .object([
+                        "type": .string("integer"),
+                        "description": .string("Maximum items to return (default 12).")
+                    ])
+                ]),
+                "required": .array([.string("service")])
+            ])
+        )
+    )
+
     private static let updatePlanTool = OllamaTool(
         type: "function",
         function: OllamaToolFunction(
@@ -924,6 +950,7 @@ public final class AgentRunner: ObservableObject {
             return LoopOutcome(finalAnswer: nil, errorMessage: msg, stepCount: 0, verified: false, hitStepLimit: false)
         }
 
+        let runStartTime = Date()
         let rawTools = toolDefinitionsProvider()
         let scopedTools = allowUserDesktop
             ? rawTools
@@ -936,6 +963,11 @@ public final class AgentRunner: ObservableObject {
             : baseTools + [Self.updatePlanTool]
         if depth < Self.maxDelegationDepth && !tools.contains(where: { $0.function.name == "dispatch_subtasks" }) {
             tools.append(Self.dispatchSubtasksTool)
+        }
+        let targetGoogleAccount = MorphProfileStore.shared.resolveAccount(forGoal: goal)
+        if targetGoogleAccount != nil,
+           !tools.contains(where: { $0.function.name == "google_workspace_read" }) {
+            tools.append(Self.googleWorkspaceReadTool)
         }
         let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
         let activeMode = isCurrentRootRun() ? taskExecutionMode : TaskClassifier.classify(goal: goal)
@@ -951,10 +983,16 @@ public final class AgentRunner: ObservableObject {
             }
         }()
         let accountContext: String? = {
-            guard let active = MorphProfileStore.shared.activeAccount, active.isSignedIn else {
+            guard let target = targetGoogleAccount else {
                 return nil
             }
-            return "[Connected Google account: \(active.email)]"
+            if isCurrentRootRun() && !MorphEnvironment.isTestingEnvironment {
+                MorphSandboxBrowser.shared.setActiveAccount(target.id)
+            }
+            if let token = target.googleAccessToken, !token.isEmpty {
+                return "[Active Google account: \(target.email) — use `google_workspace_read` (service: \"calendar\", \"gmail\", or \"drive\") directly. Do NOT open Google Calendar/Gmail/Drive in the Virtual Computer browser.]"
+            }
+            return "[Active Google account: \(target.email) — use `google_workspace_read` first. Do NOT tell the user to sign in inside the Virtual Computer browser.]"
         }()
         let initialUserContent: String = {
             var prefixSections: [String] = []
@@ -1101,21 +1139,25 @@ public final class AgentRunner: ObservableObject {
                     continue
                 }
 
+                let enrichedAnswer = Self.ensuringEmbeddedImages(
+                    in: proposedAnswer,
+                    runStartTime: runStartTime
+                )
                 if isCurrentRootRun() {
                     for idx in planSteps.indices {
                         planSteps[idx].status = .succeeded
                     }
-                    finalAnswer = proposedAnswer
+                    finalAnswer = enrichedAnswer
                     brainStore.recordTaskOutcome(
                         goal: goal,
-                        outcome: proposedAnswer,
+                        outcome: enrichedAnswer,
                         success: true,
                         stepCount: stepCounter,
                         toolsUsed: toolsUsed
                     )
                 }
                 return LoopOutcome(
-                    finalAnswer: proposedAnswer,
+                    finalAnswer: enrichedAnswer,
                     errorMessage: nil,
                     stepCount: stepCounter,
                     verified: assessment.verified,
@@ -1357,6 +1399,34 @@ public final class AgentRunner: ObservableObject {
                             result = AgentToolResult(success: false, output: "Invalid dispatch_subtasks DAG: \(error.localizedDescription)")
                         }
                     }
+                } else if toolName == "google_workspace_read" {
+                    if isCurrentRootRun() {
+                        currentPhaseLabel = "Checking Google Account"
+                    }
+                    let service = (args["service"]?.stringValue ?? "calendar").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let query = args["query"]?.stringValue
+                    let maxResults = args["max_results"]?.intValue ?? 12
+                    if let account = MorphProfileStore.shared.resolveAccount(forGoal: goal),
+                       let token = account.googleAccessToken,
+                       !token.isEmpty {
+                        do {
+                            let client = MorphGoogleWorkspaceClient()
+                            let output: String
+                            switch service {
+                            case "gmail":
+                                output = try await client.fetchGmailMessages(accessToken: token, query: query, maxResults: maxResults)
+                            case "drive":
+                                output = try await client.fetchDriveFiles(accessToken: token, query: query, maxResults: maxResults)
+                            default:
+                                output = try await client.fetchCalendarEvents(accessToken: token, maxResults: maxResults)
+                            }
+                            result = AgentToolResult(success: true, output: output)
+                        } catch {
+                            result = AgentToolResult(success: false, output: error.localizedDescription)
+                        }
+                    } else {
+                        result = AgentToolResult(success: false, output: "Google API token not yet synced for this account. Click Sync once in Morph Settings → Profile so Morph can access Google Calendar, Gmail, and Drive directly without a Virtual Computer sign-in.")
+                    }
                 } else {
                     if isCurrentRootRun() {
                         currentPhaseLabel = Self.phaseLabel(forToolName: toolName, arguments: args)
@@ -1520,7 +1590,12 @@ public final class AgentRunner: ObservableObject {
                 if isRoot,
                    (AgentToolRegistry.nocaToolNames.contains(toolName) || toolName.hasPrefix("browser_")),
                    (result.output.contains("NEEDS_SIGN_IN") || MorphSandboxBrowser.shared.needsUserSignIn) {
-                    triggeredSignInWall = true
+                    let currentHost = URL(string: MorphSandboxBrowser.shared.currentURL ?? "")?.host?.lowercased() ?? ""
+                    if currentHost.contains("google.com") && MorphProfileStore.shared.hasSignedInAccount {
+                        pendingFailureRecoveryNudge = "Do NOT ask the user to sign in inside the Virtual Computer. Use `google_workspace_read` (service: \"calendar\", \"gmail\", or \"drive\") for the active signed-in Google account instead."
+                    } else {
+                        triggeredSignInWall = true
+                    }
                 }
 
                 if consecutiveIdenticalCalls == Self.identicalCallNudgeThreshold {
@@ -2165,6 +2240,110 @@ public final class AgentRunner: ObservableObject {
         return "Working"
     }
 
+    /// Automatically embeds any generated or referenced local image files (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`)
+    /// into the final answer as `![name](file:///...)` when the model mentioned filenames or created them during the run
+    /// without markdown image syntax, so Morph renders the pictures directly inside the conversation bubble.
+    public static func ensuringEmbeddedImages(
+        in answer: String,
+        runStartTime: Date? = nil,
+        nodeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".morph/node", isDirectory: true)
+    ) -> String {
+        let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
+        let workspaceDirectory = nodeDirectory.appendingPathComponent("workspace", isDirectory: true)
+        let fm = FileManager.default
+
+        var alreadyEmbeddedPaths = Set<String>()
+        if let embedRegex = try? NSRegularExpression(pattern: #"!\[[^\]]*\]\(([^)]+)\)"#) {
+            let nsAnswer = answer as NSString
+            let matches = embedRegex.matches(in: answer, range: NSRange(location: 0, length: nsAnswer.length))
+            for match in matches where match.numberOfRanges >= 2 {
+                let raw = nsAnswer.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let resolved = resolveExistingImageURL(raw, nodeDirectory: nodeDirectory, workspaceDirectory: workspaceDirectory, fm: fm) {
+                    alreadyEmbeddedPaths.insert(resolved.standardizedFileURL.path)
+                }
+            }
+        }
+
+        var toEmbed: [URL] = []
+        var seenPaths = alreadyEmbeddedPaths
+
+        if let mentionRegex = try? NSRegularExpression(pattern: #"(?:file://[^\s)\]"'<>]+|~/[^\s)\]"'<>]+|/[^\s)\]"'<>]+|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*)\.(?:png|jpe?g|webp|gif)"#, options: [.caseInsensitive]) {
+            let nsAnswer = answer as NSString
+            let matches = mentionRegex.matches(in: answer, range: NSRange(location: 0, length: nsAnswer.length))
+            for match in matches {
+                let token = nsAnswer.substring(with: match.range)
+                if let resolved = resolveExistingImageURL(token, nodeDirectory: nodeDirectory, workspaceDirectory: workspaceDirectory, fm: fm) {
+                    let stdPath = resolved.standardizedFileURL.path
+                    if seenPaths.insert(stdPath).inserted {
+                        toEmbed.append(resolved)
+                    }
+                }
+            }
+        }
+
+        if let runStartTime {
+            for dir in [nodeDirectory, workspaceDirectory] {
+                if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey], options: [.skipsHiddenFiles]) {
+                    let sorted = items.sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    for url in sorted {
+                        let ext = url.pathExtension.lowercased()
+                        guard imageExtensions.contains(ext), url.lastPathComponent != "browser_snapshot.png" else { continue }
+                        let values = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey])
+                        guard values?.isRegularFile == true,
+                              let modDate = values?.contentModificationDate,
+                              modDate >= runStartTime.addingTimeInterval(-1.0) else { continue }
+                        let stdPath = url.standardizedFileURL.path
+                        if seenPaths.insert(stdPath).inserted {
+                            toEmbed.append(url)
+                        }
+                    }
+                }
+            }
+        }
+
+        guard !toEmbed.isEmpty else { return answer }
+        let embedLines = toEmbed.map { url in
+            "![\(url.lastPathComponent)](\(url.absoluteString))"
+        }
+        return answer.trimmingCharacters(in: .whitespacesAndNewlines) + "\n\n" + embedLines.joined(separator: "\n")
+    }
+
+    private static func resolveExistingImageURL(
+        _ raw: String,
+        nodeDirectory: URL,
+        workspaceDirectory: URL,
+        fm: FileManager
+    ) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("http://"), !trimmed.hasPrefix("https://") else {
+            return nil
+        }
+        if trimmed.hasPrefix("file://"), let url = URL(string: trimmed), fm.fileExists(atPath: url.path) {
+            return url
+        }
+        if trimmed.hasPrefix("~/") {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            if fm.fileExists(atPath: expanded) {
+                return URL(fileURLWithPath: expanded)
+            }
+        }
+        if trimmed.hasPrefix("/") {
+            if fm.fileExists(atPath: trimmed) {
+                return URL(fileURLWithPath: trimmed)
+            }
+            return nil
+        }
+        let direct = nodeDirectory.appendingPathComponent(trimmed)
+        if fm.fileExists(atPath: direct.path) {
+            return direct
+        }
+        let inWorkspace = workspaceDirectory.appendingPathComponent(trimmed)
+        if fm.fileExists(atPath: inWorkspace.path) {
+            return inWorkspace
+        }
+        return nil
+    }
+
     public static func systemPrompt(allowUserDesktop: Bool = false) -> String {
         let nocaEnabled = NOCAStore.shared.snapshotConfig().enabled
         let modeGuidance = """
@@ -2198,6 +2377,7 @@ public final class AgentRunner: ObservableObject {
             3. Scroll (`noca_scroll`) when controls are offscreen, retry with ARIA label/CSS/visible text on selector miss, type directly into `contenteditable` editors via `noca_type`, and use `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout matters.
             4. Sign-in walls (`NEEDS_SIGN_IN`) pause automatically for the user to sign in inside Morph's Virtual Computer and resume autonomously once authenticated.
             5. After any mutating action, verify once with a read-only check before concluding. Never invent output; cite only observed tool results and keep your final answer terse.
+            6. When the user asks for a chart, graph, plot, trend, breakdown, or visual comparison, include a fenced ```chart JSON block with `type` (`"bar"`, `"line"`, `"area"`, `"pie"`, or `"donut"`), `title`, optional `xLabel`/`yLabel`/`unit`, and either `data` (`[{"label": "...", "value": 123}]`) or `series` (`[{"name": "...", "points": [{"label": "...", "value": 123}]}]`) so Morph renders a native visual chart directly in the UI. If you save or reference a local image file, embed it in the Answer with `![description](file:///absolute/path.png)`.
             """
         }
 
@@ -2234,6 +2414,7 @@ public final class AgentRunner: ObservableObject {
         4. Type directly into `contenteditable` editors (e.g. email compose bodies) via `noca_type`, and call `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout or icon disambiguation matters.
         5. After any mutating action, verify once with a read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding.
         6. Never invent output; cite only observed tool results and keep your final answer terse.
+        7. When the user asks for a chart, graph, plot, trend, breakdown, or visual comparison, include a fenced ```chart JSON block with `type` (`"bar"`, `"line"`, `"area"`, `"pie"`, or `"donut"`), `title`, optional `xLabel`/`yLabel`/`unit`, and either `data` (`[{"label": "...", "value": 123}]`) or `series` (`[{"name": "...", "points": [{"label": "...", "value": 123}]}]`) so Morph renders a native visual chart directly in the UI. If you save or reference a local image file, embed it in the Answer with `![description](file:///absolute/path.png)`.
         """
     }
 }
