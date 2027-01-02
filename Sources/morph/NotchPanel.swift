@@ -98,10 +98,13 @@ public final class NotchPanel: NSPanel {
     public init(contentRect: NSRect) {
         super.init(
             contentRect: contentRect,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .resizable],
             backing: .buffered,
             defer: false
         )
+
+        self.minSize = NSSize(width: 460, height: 48)
+        self.maxSize = NSSize(width: 2400, height: 1600)
 
         self.isOpaque = false
         self.backgroundColor = .clear
@@ -222,7 +225,11 @@ public final class NotchPanel: NSPanel {
         if isProgrammaticallyUpdatingFrame && activeTargetFrame == frame {
             return
         }
-        guard self.frame != frame else { return }
+        let unchanged = abs(self.frame.origin.x - frame.origin.x) < 0.5
+            && abs(self.frame.origin.y - frame.origin.y) < 0.5
+            && abs(self.frame.size.width - frame.size.width) < 0.5
+            && abs(self.frame.size.height - frame.size.height) < 0.5
+        guard !unchanged else { return }
         frameUpdateGeneration += 1
         let generation = frameUpdateGeneration
         isProgrammaticallyUpdatingFrame = true
@@ -230,7 +237,7 @@ public final class NotchPanel: NSPanel {
 
         if animate && self.isVisible && !MorphEnvironment.isTestingEnvironment {
             NSAnimationContext.runAnimationGroup({ context in
-                context.duration = 0.18
+                context.duration = 0.24
                 context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
                 context.allowsImplicitAnimation = true
                 self.animator().setFrame(frame, display: true)

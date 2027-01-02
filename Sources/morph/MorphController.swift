@@ -38,6 +38,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private var didAutoCollapsePreviewForViewer: Bool = false
     private var shouldRestoreSpotlightAfterSettings: Bool = false
     private var shouldRestoreSpotlightAfterVirtualComputer: Bool = false
+    private var shouldRestoreSpotlightAfterVisualPreview: Bool = false
+    private var isFinalizingLiveResize: Bool = false
     public private(set) var settingsWindow: NSWindow?
 
     public init(model: NotchModel? = nil) {
@@ -75,8 +77,14 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     public var currentAgentPopupWidth: CGFloat {
+        if model.isFullScreenExpanded, let screen = currentTargetScreen ?? targetScreen() {
+            return screen.visibleFrame.width
+        }
         switch model.islandMode {
         case .conversation, .history, .createBot, .settings:
+            if let custom = model.customExpandedSize {
+                return max(Self.agentPopupWidth, custom.width)
+            }
             return Self.agentPopupConversationWidth
         case .idle:
             return Self.agentPopupWidth
@@ -84,7 +92,15 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     public var currentAgentPopupHeight: CGFloat {
+        if model.isFullScreenExpanded, let screen = currentTargetScreen ?? targetScreen() {
+            return screen.visibleFrame.height
+        }
+
         let offlineExtra: CGFloat = model.shouldShowOfflineBanner ? Self.agentPopupOfflineBannerHeight : 0
+
+        if model.islandMode != .idle, let custom = model.customExpandedSize {
+            return max(280, custom.height)
+        }
 
         if model.islandMode == .history || model.islandMode == .createBot || model.islandMode == .settings {
             return Self.agentPopupSheetHeight + offlineExtra
@@ -229,20 +245,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     private func setupObservers() {
-        Publishers.MergeMany([
-            model.$isCommandBarPresented.map { _ in () }.eraseToAnyPublisher(),
-            model.$isBrowserPreviewExpanded.map { _ in () }.eraseToAnyPublisher(),
-            model.$islandMode.map { _ in () }.eraseToAnyPublisher(),
-            model.$isBotSwitcherPresented.map { _ in () }.eraseToAnyPublisher(),
-            model.$activeMentionQuery.map { _ in () }.eraseToAnyPublisher(),
-            model.conversationStore.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$steps.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$pendingApproval.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$finalAnswer.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$errorMessage.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$isAwaitingSignIn.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$backendState.map { _ in () }.eraseToAnyPublisher(),
+        let layoutTriggers: [AnyPublisher<Void, Never>] = [
+            model.objectWillChange.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$lastSnapshotImage.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isBusy.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$currentURL.map { _ in () }.eraseToAnyPublisher(),
@@ -250,21 +254,26 @@ public final class MorphController: NSObject, NSWindowDelegate {
             MorphSandboxBrowser.shared.$isSignInHandoffPending.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isInteractiveWindowPresented.map { _ in () }.eraseToAnyPublisher(),
             MorphSandboxBrowser.shared.$isShowingHomeScreen.map { _ in () }.eraseToAnyPublisher()
-        ])
-        .receive(on: RunLoop.main)
-        .sink { [weak self] in
-            self?.syncPanelLayout()
-        }
-        .store(in: &cancellables)
+        ]
+        Publishers.MergeMany(layoutTriggers)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] in
+                self?.syncPanelLayout()
+            }
+            .store(in: &cancellables)
 
-        model.agentRunner.$isRunning
+        model.$agentRunner
+            .map { $0.$isRunning }
+            .switchToLatest()
             .receive(on: RunLoop.main)
             .sink { [weak self] isRunning in
                 self?.handleRunningTransition(isRunning: isRunning)
             }
             .store(in: &cancellables)
 
-        model.agentRunner.$isAwaitingSignIn
+        model.$agentRunner
+            .map { $0.$isAwaitingSignIn }
+            .switchToLatest()
             .receive(on: RunLoop.main)
             .sink { [weak self] isAwaitingSignIn in
                 self?.handleAwaitingSignInTransition(isAwaitingSignIn: isAwaitingSignIn)
@@ -316,7 +325,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
         if !model.agentRunner.selectedModel.isEmpty {
             runner.selectedModel = model.agentRunner.selectedModel
         }
-        let task = runner.submit(goal: goal)
+        let effort = MorphScheduleStore.recommendedEffortLevel(for: goal)
+        let task = runner.submit(goal: goal, effortLevel: effort)
         await task.value
         return runner.finalAnswer ?? runner.errorMessage ?? "Completed."
     }
@@ -401,6 +411,19 @@ public final class MorphController: NSObject, NSWindowDelegate {
         syncPanelLayout()
     }
 
+    public func prepareForVisualPreview() {
+        if isAgentPopupOpen {
+            shouldRestoreSpotlightAfterVisualPreview = true
+            dismissAgentPopup(restorePreviousApp: false)
+        }
+    }
+
+    public func restoreAfterVisualPreview() {
+        guard shouldRestoreSpotlightAfterVisualPreview else { return }
+        shouldRestoreSpotlightAfterVisualPreview = false
+        presentAgentPopup()
+    }
+
     private func handleInteractiveWindowTransition(isPresented: Bool) {
         let previous = wasInteractiveWindowPresented
         wasInteractiveWindowPresented = isPresented
@@ -466,6 +489,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private func resolvedSpotlightFrame() -> NSRect? {
         let screen = currentTargetScreen ?? targetScreen()
         guard let screen else { return nil }
+        if model.isFullScreenExpanded {
+            return screen.visibleFrame
+        }
         let width = currentAgentPopupWidth
         let widthDelta = width - Self.agentPopupWidth
         let adjustedAnchor = model.spotlightAnchorValue.map {
@@ -488,16 +514,30 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private func syncPanelLayout() {
         guard isAgentPopupOpen else { return }
         // Never snap the bar back to the persisted anchor while the user is
-        // dragging it; the drag is the source of truth until it ends.
-        guard !panel.isDraggingSpotlight else { return }
+        // dragging or resizing it; the user gesture is the source of truth until it ends.
+        guard !panel.isDraggingSpotlight, !panel.inLiveResize, !isFinalizingLiveResize else { return }
+        panel.minSize = model.islandMode == .idle
+            ? NSSize(width: Self.agentPopupWidth, height: Self.agentPopupCompactHeight)
+            : NSSize(width: Self.agentPopupWidth, height: 280)
         guard let frame = resolvedSpotlightFrame() else { return }
         panel.setSpotlightFrame(frame, animate: true)
     }
 
+    public static func baseSpotlightAnchor(fromPanelFrame frame: NSRect) -> SpotlightAnchor {
+        let widthDelta = frame.width - Self.agentPopupWidth
+        let rawAnchor = NotchPanel.anchor(from: frame)
+        return SpotlightAnchor(x: rawAnchor.x + widthDelta / 2, top: rawAnchor.top)
+    }
+
+    public func toggleFullScreen() {
+        model.isFullScreenExpanded.toggle()
+        syncPanelLayout()
+    }
+
     /// Persists the panel's current top-left anchor once a drag ends.
     public func persistSpotlightAnchorFromPanel() {
-        guard !MorphEnvironment.isTestingEnvironment, isAgentPopupOpen else { return }
-        let anchor = NotchPanel.anchor(from: panel.frame)
+        guard !MorphEnvironment.isTestingEnvironment, isAgentPopupOpen, !model.isFullScreenExpanded else { return }
+        let anchor = Self.baseSpotlightAnchor(fromPanelFrame: panel.frame)
         if model.spotlightAnchorValue != anchor {
             model.setSpotlightAnchor(anchor)
         }
@@ -506,6 +546,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public func presentAgentPopup() {
         shouldRestoreSpotlightAfterSettings = false
         shouldRestoreSpotlightAfterVirtualComputer = false
+        shouldRestoreSpotlightAfterVisualPreview = false
         if !MorphEnvironment.isTestingEnvironment {
             if let frontmost = NSWorkspace.shared.frontmostApplication,
                frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
@@ -546,6 +587,8 @@ public final class MorphController: NSObject, NSWindowDelegate {
             model.activeMentionQuery = nil
         } else if model.isBotSwitcherPresented {
             model.isBotSwitcherPresented = false
+        } else if model.isFullScreenExpanded {
+            model.isFullScreenExpanded = false
         } else if model.islandMode == .history || model.islandMode == .createBot || model.islandMode == .settings {
             model.islandMode = model.conversationStore.activeConversation != nil ? .conversation : .idle
         } else if model.agentRunner.isRunning {
@@ -558,17 +601,20 @@ public final class MorphController: NSObject, NSWindowDelegate {
     }
 
     public func resetToCompactDynamicIsland() {
-        model.agentRunner.clear()
+        model.detachToIdleRunner()
         MorphSandboxBrowser.shared.clearPreview()
         model.hasUnreadCompletion = false
         model.isBrowserPreviewExpanded = true
         model.isBotSwitcherPresented = false
         model.activeMentionQuery = nil
+        model.isFullScreenExpanded = false
+        model.conversationStore.clearActiveConversation()
         model.islandMode = .idle
         syncPanelLayout()
     }
 
     public func dismissAgentPopup(restorePreviousApp: Bool = true) {
+        model.isFullScreenExpanded = false
         model.closeCommandBar()
         panel.dismissToBackground()
 
@@ -679,10 +725,29 @@ public final class MorphController: NSObject, NSWindowDelegate {
         guard !MorphEnvironment.isTestingEnvironment,
               isAgentPopupOpen,
               !panel.isDraggingSpotlight,
-              !panel.isProgrammaticallyUpdatingFrame else { return }
-        let anchor = NotchPanel.anchor(from: panel.frame)
+              !panel.inLiveResize,
+              !panel.isProgrammaticallyUpdatingFrame,
+              !model.isFullScreenExpanded else { return }
+        let anchor = Self.baseSpotlightAnchor(fromPanelFrame: panel.frame)
         if model.spotlightAnchorValue != anchor {
             model.setSpotlightAnchor(anchor)
+        }
+    }
+
+    @objc public func windowDidEndLiveResize(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === panel else { return }
+        guard isAgentPopupOpen,
+              !panel.isProgrammaticallyUpdatingFrame,
+              !model.isFullScreenExpanded,
+              model.islandMode != .idle else { return }
+        isFinalizingLiveResize = true
+        defer { isFinalizingLiveResize = false }
+        model.customExpandedSize = panel.frame.size
+        if !MorphEnvironment.isTestingEnvironment {
+            let anchor = Self.baseSpotlightAnchor(fromPanelFrame: panel.frame)
+            if model.spotlightAnchorValue != anchor {
+                model.setSpotlightAnchor(anchor)
+            }
         }
     }
 
@@ -702,6 +767,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public func teardown() {
         shouldRestoreSpotlightAfterSettings = false
         shouldRestoreSpotlightAfterVirtualComputer = false
+        shouldRestoreSpotlightAfterVisualPreview = false
         if let monitor = clickOutsideMonitor {
             NSEvent.removeMonitor(monitor)
             clickOutsideMonitor = nil
