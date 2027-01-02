@@ -608,14 +608,6 @@ struct FluidHistoryView: View {
     }
 
     private static let emeraldDot = Color(red: 0.28, green: 0.78, blue: 0.58)
-    private static let skyBlueDot = Color(red: 0.36, green: 0.68, blue: 0.96)
-    private static let schedulePresets: [(label: String, delay: TimeInterval, interval: TimeInterval?)] = [
-        ("1m", 60, nil),
-        ("15m", 900, nil),
-        ("1h", 3600, nil),
-        ("Every 4h", 14400, 14400),
-        ("Daily", 86400, 86400)
-    ]
 
     @ObservedObject var model: NotchModel
     @ObservedObject private var theme = MorphTheme.shared
@@ -623,11 +615,11 @@ struct FluidHistoryView: View {
     @State private var selectedTab: HubTab
     @State private var searchQuery: String = ""
     @State private var hoveredConversationID: UUID?
-    @State private var isCreatingSchedule: Bool = false
-    @State private var newScheduleTitle: String = ""
-    @State private var newScheduleKind: MorphScheduleStore.ScheduledItem.Kind = .task
-    @State private var newScheduleGoal: String = ""
-    @State private var newSchedulePresetIndex: Int = 1
+    @State private var schedulePromptText: String = ""
+    @State private var pendingScheduleAttachments: [MorphPendingAttachment] = []
+    @State private var expandedScheduleID: UUID? = nil
+    @StateObject private var scheduleVoiceInput = MorphVoiceInputController()
+    @FocusState private var isScheduleInputFocused: Bool
 
     let onBack: () -> Void
     let onNewChat: () -> Void
@@ -700,30 +692,17 @@ struct FluidHistoryView: View {
                         .accessibilityIdentifier("history-new-chat-button")
                     } else {
                         Button {
-                            withAnimation(.easeInOut(duration: 0.16)) {
-                                isCreatingSchedule.toggle()
-                            }
+                            isScheduleInputFocused = true
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "plus")
-                                    .font(.system(size: 11, weight: .semibold))
-                                Text("New Schedule")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundColor(theme.textPrimary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(
-                                Capsule(style: .continuous)
-                                    .fill(theme.cardBackgroundSubtle)
-                            )
-                            .overlay(
-                                Capsule(style: .continuous)
-                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                            )
+                            Image(systemName: "plus")
+                                .font(.system(size: 13, weight: .light))
+                                .foregroundColor(theme.textSecondary)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("schedules-new-button")
+                        .help("New Schedule")
                     }
                 }
             }
@@ -738,6 +717,7 @@ struct FluidHistoryView: View {
                 schedulesContent
             }
         }
+        .background(theme.isDark ? Color(red: 0.078, green: 0.078, blue: 0.090) : theme.cardBackground)
     }
 
     private var hubTabSegmentedPill: some View {
@@ -847,287 +827,428 @@ struct FluidHistoryView: View {
 
     @ViewBuilder
     private var schedulesContent: some View {
-        ScrollView(.vertical, showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 10) {
-                if isCreatingSchedule {
-                    newScheduleCard
-                }
+        VStack(spacing: 0) {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 20) {
+                    if scheduleStore.items.isEmpty {
+                        VStack(spacing: 6) {
+                            Text("No schedules yet")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundColor(theme.textSecondary)
+                            Text("Type below in plain English to schedule anything")
+                                .font(.system(size: 12))
+                                .foregroundColor(theme.textTertiary)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 88)
+                    } else {
+                        ForEach(MorphScheduleStore.DailyBucket.allCases, id: \.self) { bucket in
+                            let bucketItems = scheduleStore.items
+                                .filter { MorphScheduleStore.dailyBucket(for: $0.nextRunAt) == bucket }
+                                .sorted { $0.nextRunAt < $1.nextRunAt }
+                            if !bucketItems.isEmpty {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text(bucket.rawValue)
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .tracking(1.1)
+                                        .foregroundColor(theme.textTertiary)
 
-                if scheduleStore.items.isEmpty {
-                    VStack(spacing: 6) {
-                        Image(systemName: "clock.badge.checkmark")
-                            .font(.system(size: 22, weight: .light))
-                            .foregroundColor(theme.textTertiary)
-                        Text("No autonomous schedules yet")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, isCreatingSchedule ? 24 : 72)
-                } else {
-                    ForEach(scheduleStore.items) { item in
-                        scheduleRow(item)
+                                    VStack(spacing: 8) {
+                                        ForEach(bucketItems) { item in
+                                            scheduleRow(item)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, 14)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            conversationalScheduleInputBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var newScheduleCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                TextField(
-                    "",
-                    text: $newScheduleTitle,
-                    prompt: Text("Title").foregroundColor(theme.textTertiary)
-                )
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5, weight: .medium))
-                .foregroundColor(theme.textPrimary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(theme.cardBackgroundSubtle)
-                )
+    private var hasSchedulePromptInput: Bool {
+        !schedulePromptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingScheduleAttachments.isEmpty
+    }
 
-                HStack(spacing: 2) {
-                    scheduleKindButton(label: "Task", kind: .task)
-                    scheduleKindButton(label: "Reminder", kind: .reminder)
-                }
-                .padding(2)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(theme.cardBackgroundSubtle)
-                )
-            }
-
-            TextField(
-                "",
-                text: $newScheduleGoal,
-                prompt: Text(newScheduleKind == .task ? "Goal for Morph to run..." : "Reminder message...")
-                    .foregroundColor(theme.textTertiary)
-            )
-            .textFieldStyle(.plain)
-            .font(.system(size: 12))
-            .foregroundColor(theme.textPrimary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(theme.cardBackgroundSubtle)
-            )
-
-            HStack(spacing: 6) {
-                ForEach(Array(Self.schedulePresets.enumerated()), id: \.offset) { index, preset in
-                    let isSelected = newSchedulePresetIndex == index
-                    Button {
-                        newSchedulePresetIndex = index
-                    } label: {
-                        Text(preset.label)
-                            .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                            .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+    private var conversationalScheduleInputBar: some View {
+        VStack(spacing: 0) {
+            if !pendingScheduleAttachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(pendingScheduleAttachments) { item in
+                            HStack(spacing: 6) {
+                                Image(systemName: scheduleAttachmentIconName(for: item.kind))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(theme.textSecondary)
+                                Text(item.fileName)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundColor(theme.textPrimary)
+                                    .lineLimit(1)
+                                Text(MorphAttachmentProcessor.formattedByteCount(item.fileSizeBytes))
+                                    .font(.system(size: 10))
+                                    .foregroundColor(theme.textTertiary)
+                                Button {
+                                    pendingScheduleAttachments.removeAll { $0.id == item.id }
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .foregroundColor(theme.textTertiary)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Remove attachment")
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
                             .background(
                                 Capsule(style: .continuous)
-                                    .fill(isSelected ? theme.elevatedHoverBackground : theme.cardBackgroundSubtle)
+                                    .fill(theme.cardBackgroundSubtle)
                             )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 6)
+                }
+            }
+
+            if let voiceError = scheduleVoiceInput.statusError, !voiceError.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "mic.slash")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(theme.semanticWarning)
+                    Text(voiceError)
+                        .font(.system(size: 11))
+                        .foregroundColor(theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button {
+                        scheduleVoiceInput.statusError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(theme.textTertiary)
                     }
                     .buttonStyle(.plain)
                 }
-
-                Spacer()
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
+            } else if scheduleVoiceInput.isRecording {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(theme.semanticError)
+                        .frame(width: 6, height: 6)
+                    Text("Listening… speak your schedule")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textSecondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 6)
             }
 
             HStack(spacing: 8) {
-                Spacer()
+                TextField(
+                    "",
+                    text: $schedulePromptText,
+                    prompt: Text("Schedule something...").foregroundColor(theme.textTertiary)
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: 13.5))
+                .foregroundColor(theme.textPrimary)
+                .frame(maxWidth: .infinity, maxHeight: 22)
+                .focused($isScheduleInputFocused)
+                .onSubmit {
+                    submitSchedulePrompt()
+                }
+                .accessibilityIdentifier("schedules-conversational-input")
 
                 Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        resetScheduleDraft()
-                        isCreatingSchedule = false
-                    }
+                    openScheduleAttachmentPicker()
                 } label: {
-                    Text("Cancel")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundColor(theme.textSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
+                    Image(systemName: "paperclip")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(pendingScheduleAttachments.isEmpty ? theme.textTertiary : theme.textPrimary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("Attach file or image")
+                .accessibilityIdentifier("schedules-attach-button")
 
                 Button {
-                    let safeIndex = Self.schedulePresets.indices.contains(newSchedulePresetIndex) ? newSchedulePresetIndex : 1
-                    let preset = Self.schedulePresets[safeIndex]
-                    scheduleStore.schedule(
-                        title: newScheduleTitle,
-                        kind: newScheduleKind,
-                        goalOrMessage: newScheduleGoal,
-                        delaySeconds: preset.delay,
-                        intervalSeconds: preset.interval
-                    )
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        resetScheduleDraft()
-                        isCreatingSchedule = false
+                    scheduleVoiceInput.toggleRecording(currentText: schedulePromptText) { updated in
+                        schedulePromptText = updated
                     }
                 } label: {
-                    Text("Save")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(theme.textPrimary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
+                    Image(systemName: scheduleVoiceInput.isRecording ? "mic.fill" : "mic")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(scheduleVoiceInput.isRecording ? theme.semanticError : theme.textTertiary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(scheduleVoiceInput.isRecording ? "Stop voice input" : "Voice input")
+                .accessibilityIdentifier("schedules-mic-button")
+
+                Button {
+                    submitSchedulePrompt()
+                } label: {
+                    Image(systemName: "paperplane.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(hasSchedulePromptInput ? (theme.isDark ? Color(red: 0.05, green: 0.05, blue: 0.07) : .white) : theme.textTertiary)
+                        .frame(width: 26, height: 26)
                         .background(
-                            Capsule(style: .continuous)
-                                .fill(theme.elevatedHoverBackground)
-                        )
-                        .overlay(
-                            Capsule(style: .continuous)
-                                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            Circle()
+                                .fill(hasSchedulePromptInput ? (theme.isDark ? Color.white.opacity(0.92) : theme.activePillBackground) : theme.cardBackgroundElevated)
                         )
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier("schedules-save-button")
+                .disabled(!hasSchedulePromptInput)
+                .accessibilityIdentifier("schedules-submit-button")
             }
+            .padding(.leading, 14)
+            .padding(.trailing, 8)
+            .padding(.vertical, 7)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(theme.cardBackgroundSubtle)
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+            )
+            .padding(.horizontal, 16)
+            .padding(.bottom, 12)
         }
-        .padding(10)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(theme.cardBackground)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-        )
+        .padding(.top, 4)
     }
 
-    private func scheduleKindButton(label: String, kind: MorphScheduleStore.ScheduledItem.Kind) -> some View {
-        let isSelected = newScheduleKind == kind
-        return Button {
-            newScheduleKind = kind
-        } label: {
-            Text(label)
-                .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
-                .foregroundColor(isSelected ? theme.textPrimary : theme.textSecondary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(isSelected ? theme.cardBackground : Color.clear)
-                )
+    private func openScheduleAttachmentPicker() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.prompt = "Attach"
+        panel.message = "Choose documents, code files, PDFs, or images to attach to your schedule"
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK {
+            for url in panel.urls {
+                let loaded = MorphAttachmentProcessor.loadAttachment(from: url)
+                if !pendingScheduleAttachments.contains(where: { $0.url.standardizedFileURL == loaded.url.standardizedFileURL }) {
+                    pendingScheduleAttachments.append(loaded)
+                }
+            }
+            isScheduleInputFocused = true
         }
-        .buttonStyle(.plain)
+    }
+
+    private func scheduleAttachmentIconName(for kind: MorphChatAttachment.Kind) -> String {
+        switch kind {
+        case .image: return "photo"
+        case .pdf: return "doc.richtext"
+        case .text: return "doc.text"
+        case .other: return "doc"
+        }
+    }
+
+    private func submitSchedulePrompt() {
+        if scheduleVoiceInput.isRecording {
+            scheduleVoiceInput.stopRecording()
+        }
+        let trimmed = schedulePromptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let currentAttachments = pendingScheduleAttachments
+        guard !trimmed.isEmpty || !currentAttachments.isEmpty else { return }
+
+        let displayPrompt = trimmed.isEmpty
+            ? (currentAttachments.count == 1 ? "Analyze \(currentAttachments[0].fileName)" : "Analyze \(currentAttachments.count) attached files")
+            : trimmed
+        let attachmentContext = MorphAttachmentProcessor.formatAttachmentsPromptContext(currentAttachments)
+        let goalPrompt = attachmentContext.isEmpty ? displayPrompt : "\(displayPrompt)\n\n\(attachmentContext)"
+
+        let recentTitles = model.conversationStore.conversations.map(\.title)
+        let created = scheduleStore.scheduleFromNaturalLanguage(
+            displayPrompt,
+            goalOverride: goalPrompt,
+            recentConversationTitles: recentTitles
+        )
+        schedulePromptText = ""
+        pendingScheduleAttachments.removeAll()
+
+        if let created {
+            refineScheduleTitleWithModelIfAvailable(itemID: created.id, prompt: displayPrompt)
+        }
+    }
+
+    private func refineScheduleTitleWithModelIfAvailable(itemID: UUID, prompt: String) {
+        guard !MorphEnvironment.isTestingEnvironment,
+              model.agentRunner.backendState.isReady,
+              !model.agentRunner.selectedModel.isEmpty else {
+            return
+        }
+        let selectedModel = model.agentRunner.selectedModel
+        let recentContext = model.conversationStore.conversations
+            .prefix(3)
+            .map { conv -> String in
+                let lastText = conv.turns.last?.text.prefix(120) ?? ""
+                return "- \(conv.title): \(lastText)"
+            }
+            .joined(separator: "\n")
+
+        Task {
+            let systemPrompt = "Generate a concise 2-4 word title (max 28 chars) for a scheduled task. Return ONLY the title, no quotes or punctuation."
+            let userPrompt = """
+            Schedule request: \(prompt)
+            Recent conversations:
+            \(recentContext)
+            """
+            let client = OllamaClient()
+            guard let response = try? await client.chat(
+                model: selectedModel,
+                messages: [
+                    OllamaChatMessage(role: "system", content: systemPrompt),
+                    OllamaChatMessage(role: "user", content: userPrompt)
+                ],
+                options: ["num_predict": .int(20)],
+                think: false
+            ) else {
+                return
+            }
+            let raw = response.message.content
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            guard !raw.isEmpty, raw.count <= 36 else { return }
+            await MainActor.run {
+                scheduleStore.updateTitle(raw, id: itemID)
+            }
+        }
     }
 
     private func scheduleRow(_ item: MorphScheduleStore.ScheduledItem) -> some View {
-        let dotColor: Color = {
-            guard item.isEnabled else { return theme.textTertiary.opacity(0.45) }
-            return item.kind == .task ? Self.emeraldDot : Self.skyBlueDot
-        }()
-        let kindLabel = item.kind == .task ? "Task" : "Reminder"
-        let intervalLabel = formattedInterval(item.intervalSeconds)
-        let nextRunLabel = formattedNextRun(for: item)
+        let isExpanded = expandedScheduleID == item.id
+        let cadenceLabel = MorphScheduleStore.intervalLabel(for: item.intervalSeconds) ?? "One-shot"
+        let nextRunLabel = MorphScheduleStore.relativeNextRunLabel(for: item.nextRunAt)
 
-        return HStack(spacing: 10) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 7, height: 7)
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 14) {
+                Text(MorphScheduleStore.clockTimeLabel(for: item.nextRunAt))
+                    .font(.system(size: 12.5, weight: .regular, design: .monospaced))
+                    .foregroundColor(theme.textTertiary)
+                    .frame(width: 68, alignment: .leading)
 
-            VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 13.5, weight: .medium))
                     .foregroundColor(item.isEnabled ? theme.textPrimary : theme.textSecondary)
                     .lineLimit(1)
 
-                Text("\(kindLabel)\(intervalLabel) · \(nextRunLabel)")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundColor(theme.textSecondary)
-                    .lineLimit(1)
+                Spacer(minLength: 10)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        scheduleStore.setEnabled(!item.isEnabled, id: item.id)
+                    }
+                } label: {
+                    ZStack(alignment: item.isEnabled ? .trailing : .leading) {
+                        Capsule(style: .continuous)
+                            .fill(item.isEnabled ? Color(red: 0.78, green: 0.82, blue: 0.88) : Color.white.opacity(0.14))
+                            .frame(width: 38, height: 22)
+
+                        Circle()
+                            .fill(item.isEnabled ? Color.white : Color.white.opacity(0.32))
+                            .frame(width: 16, height: 16)
+                            .padding(3)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("schedule-toggle-\(item.id.uuidString)")
+                .help(item.isEnabled ? "Pause schedule" : "Resume schedule")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    expandedScheduleID = isExpanded ? nil : item.id
+                }
             }
 
-            Spacer(minLength: 8)
+            if isExpanded {
+                Divider()
+                    .overlay(theme.hairlineSubtle)
+                    .padding(.horizontal, 14)
 
-            Button {
-                scheduleStore.setEnabled(!item.isEnabled, id: item.id)
-            } label: {
-                Image(systemName: item.isEnabled ? "pause.fill" : "play.fill")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundColor(theme.textSecondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("schedule-toggle-\(item.id.uuidString)")
-            .help(item.isEnabled ? "Pause schedule" : "Resume schedule")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(item.goalOrMessage)
+                        .font(.system(size: 12))
+                        .foregroundColor(theme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-            Button {
-                scheduleStore.cancel(id: item.id)
-            } label: {
-                Image(systemName: "trash")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(theme.textSecondary)
-                    .frame(width: 24, height: 24)
-                    .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        Text("\(cadenceLabel) · \(nextRunLabel)")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.textTertiary)
+
+                        Spacer()
+
+                        Button("Run Now") {
+                            Task {
+                                await scheduleStore.runNow(id: item.id)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.textPrimary)
+
+                        Button("Delete") {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if expandedScheduleID == item.id {
+                                    expandedScheduleID = nil
+                                }
+                                _ = scheduleStore.cancel(id: item.id)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(theme.semanticError)
+                    }
+
+                    if let summary = item.lastResultSummary, !summary.isEmpty {
+                        Text("Last run: \(summary)")
+                            .font(.system(size: 11))
+                            .foregroundColor(theme.textTertiary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("schedule-delete-\(item.id.uuidString)")
-            .help("Delete schedule")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(theme.cardBackgroundSubtle.opacity(0.65))
+                .fill(isExpanded ? theme.cardBackground : theme.cardBackgroundSubtle)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                .opacity(item.isEnabled ? 1 : 0.4)
+                .strokeBorder(theme.islandSpecularRim, lineWidth: isExpanded ? 0.8 : 0.5)
         )
-    }
-
-    private func resetScheduleDraft() {
-        newScheduleTitle = ""
-        newScheduleKind = .task
-        newScheduleGoal = ""
-        newSchedulePresetIndex = 1
-    }
-
-    private func formattedInterval(_ intervalSeconds: TimeInterval?) -> String {
-        guard let intervalSeconds, intervalSeconds > 0 else { return "" }
-        let totalMinutes = Int(intervalSeconds / 60)
-        if totalMinutes >= 1440, totalMinutes % 1440 == 0 {
-            let days = totalMinutes / 1440
-            return days == 1 ? " · Daily" : " · Every \(days)d"
+        .contextMenu {
+            Button(item.isEnabled ? "Pause" : "Resume") {
+                scheduleStore.setEnabled(!item.isEnabled, id: item.id)
+            }
+            Button("Delete", role: .destructive) {
+                scheduleStore.cancel(id: item.id)
+            }
         }
-        if totalMinutes >= 60, totalMinutes % 60 == 0 {
-            return " · Every \(totalMinutes / 60)h"
-        }
-        return " · Every \(max(1, totalMinutes))m"
-    }
-
-    private func formattedNextRun(for item: MorphScheduleStore.ScheduledItem) -> String {
-        guard item.isEnabled else { return "Paused" }
-        let delta = item.nextRunAt.timeIntervalSinceNow
-        if delta <= 0 {
-            return "Due now"
-        }
-        if delta < 60 {
-            return "in \(max(1, Int(ceil(delta))))s"
-        }
-        let minutes = Int(ceil(delta / 60))
-        if minutes < 60 {
-            return "in \(minutes)m"
-        }
-        let hours = Int(delta / 3600)
-        if hours < 24 {
-            return "in \(hours)h"
-        }
-        let days = Int(delta / 86400)
-        return "in \(days)d"
     }
 
     private func historySection(title: String, items: [MorphConversation]) -> some View {

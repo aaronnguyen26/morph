@@ -166,6 +166,297 @@ public final class MorphScheduleStore: ObservableObject {
         return "Every \(days)d"
     }
 
+    public enum DailyBucket: String, CaseIterable, Sendable {
+        case morning = "MORNING"
+        case afternoon = "AFTERNOON"
+        case evening = "EVENING"
+    }
+
+    public static func dailyBucket(for date: Date, calendar: Calendar = .current) -> DailyBucket {
+        let hour = calendar.component(.hour, from: date)
+        if hour < 12 {
+            return .morning
+        }
+        if hour < 17 {
+            return .afternoon
+        }
+        return .evening
+    }
+
+    public static func clockTimeLabel(for date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "h:mm a"
+        return formatter.string(from: date)
+    }
+
+    public func updateTitle(_ newTitle: String, id: UUID) {
+        let cleaned = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty,
+              let index = items.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        items[index].title = cleaned
+        persist()
+    }
+
+    public func runNow(
+        id: UUID,
+        taskExecutor: (@Sendable (String) async -> String)? = nil
+    ) async {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        items[index].nextRunAt = Date()
+        items[index].isEnabled = true
+        persist()
+        _ = await processDueItems(now: Date(), taskExecutor: taskExecutor)
+    }
+
+    @discardableResult
+    public func scheduleFromNaturalLanguage(
+        _ input: String,
+        goalOverride: String? = nil,
+        recentConversationTitles: [String] = [],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ScheduledItem? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedGoal = (goalOverride ?? trimmed).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !resolvedGoal.isEmpty else { return nil }
+
+        let parseSource = trimmed.isEmpty ? resolvedGoal : trimmed
+        let parsed = Self.parseNaturalLanguageSchedule(
+            parseSource,
+            recentConversationTitles: recentConversationTitles,
+            now: now,
+            calendar: calendar
+        )
+        let item = ScheduledItem(
+            title: parsed.title,
+            kind: parsed.kind,
+            goalOrMessage: resolvedGoal.isEmpty ? trimmed : resolvedGoal,
+            nextRunAt: parsed.nextRunAt,
+            intervalSeconds: parsed.intervalSeconds,
+            isEnabled: true
+        )
+        items.append(item)
+        persist()
+        return item
+    }
+
+    public static func recommendedEffortLevel(for goal: String) -> MorphEffortLevel {
+        let lower = goal.lowercased()
+        let complexMarkers = [
+            "analyze", "research", "compare", "debug", "implement",
+            "refactor", "audit", "deep dive", "multi-step", "report"
+        ]
+        if complexMarkers.contains(where: { lower.contains($0) }) || goal.count > 240 {
+            return .medium
+        }
+        return .low
+    }
+
+    public static func parseNaturalLanguageSchedule(
+        _ input: String,
+        recentConversationTitles: [String] = [],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> (title: String, kind: ScheduledItem.Kind, nextRunAt: Date, intervalSeconds: TimeInterval?) {
+        let lower = input.lowercased()
+        let kind: ScheduledItem.Kind = (lower.contains("remind me") || lower.hasPrefix("reminder")) ? .reminder : .task
+        let intervalSeconds = parseIntervalSeconds(from: lower)
+        let nextRunAt = parseNextRunDate(from: lower, now: now, calendar: calendar)
+        let title = deriveSmartTitle(from: input, recentConversationTitles: recentConversationTitles)
+        return (title, kind, nextRunAt, intervalSeconds)
+    }
+
+    public static func deriveSmartTitle(
+        from input: String,
+        recentConversationTitles: [String] = []
+    ) -> String {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Scheduled Task" }
+
+        let lower = trimmed.lowercased()
+        let shortcuts: [(keywords: [String], title: String)] = [
+            (["calendar", "summar"], "Calendar Summary"),
+            (["pull request", "summar"], "PR Summary"),
+            (["pr", "summar"], "PR Summary"),
+            (["pr", "triage"], "PR Triage"),
+            (["email", "summar"], "Inbox Summary"),
+            (["inbox", "summar"], "Inbox Summary"),
+            (["morning brief"], "Morning Brief"),
+            (["morning", "update"], "Morning Update"),
+            (["healthcheck"], "Repo Healthcheck"),
+            (["health check"], "Health Check"),
+            (["repo", "health"], "Repo Healthcheck"),
+            (["standup"], "Standup Summary"),
+            (["wrap-up"], "Wrap-up Reminder"),
+            (["wrap up"], "Wrap-up Reminder"),
+            (["expense"], "Expense Report"),
+            (["weather"], "Weather Brief")
+        ]
+        for rule in shortcuts where rule.keywords.allSatisfy({ lower.contains($0) }) {
+            return rule.title
+        }
+
+        var cleaned = trimmed
+        let stripPatterns = [
+            #"(?i)\bevery\s+(?:day|morning|afternoon|evening|weekday|hour)\b"#,
+            #"(?i)\bevery\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\b"#,
+            #"(?i)\b(?:daily|hourly|tomorrow|today|tonight)\b"#,
+            #"(?i)\b(?:at|around|by)\s+\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?\b"#,
+            #"(?i)\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)\b"#,
+            #"(?i)\bin\s+\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b"#,
+            #"(?i)\bin\s+the\s+(?:morning|afternoon|evening)\b"#,
+            #"(?i)\b(?:ok|okay|hey|hi|morph|sure|alright)\b"#,
+            #"(?i)\b(?:i\s+want\s+you\s+to|i\s+need\s+you\s+to|could\s+you|can\s+you|would\s+you|please|remind\s+me\s+to|help\s+me|pull\s+up\s+my|check\s+my|look\s+at\s+my|give\s+me|tell\s+me|show\s+me|send\s+me)\b"#,
+            #"(?i)\bwhat\s+i\s+have\s+done(?:\s+for\s+today)?\b"#
+        ]
+        for pattern in stripPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(cleaned.startIndex..<cleaned.endIndex, in: cleaned)
+                cleaned = regex.stringByReplacingMatches(in: cleaned, range: range, withTemplate: " ")
+            }
+        }
+
+        let stopWords: Set<String> = [
+            "a", "an", "and", "are", "as", "at", "be", "by", "do", "for", "from",
+            "get", "give", "have", "i", "in", "into", "is", "it", "make", "me", "my",
+            "of", "ok", "okay", "on", "or", "our", "put", "run", "schedule", "send",
+            "set", "show", "so", "tell", "that", "the", "this", "to", "up", "what",
+            "with", "you", "your", "am", "pm"
+        ]
+        let words = cleaned
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+            .filter { $0.rangeOfCharacter(from: .letters) != nil }
+            .filter { !stopWords.contains($0.lowercased()) }
+
+        let chosen = Array(words.prefix(3))
+        if chosen.isEmpty {
+            if let recentTitle = recentConversationTitles.first(where: {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && $0 != "New Chat"
+            }) {
+                let shortRecent = recentTitle.split(separator: " ").prefix(3).joined(separator: " ")
+                if !shortRecent.isEmpty {
+                    return shortRecent
+                }
+            }
+            if lower.contains("morning") { return "Morning Check-in" }
+            if lower.contains("afternoon") { return "Afternoon Check-in" }
+            if lower.contains("evening") { return "Evening Check-in" }
+            return lower.contains("remind") ? "Scheduled Reminder" : "Scheduled Task"
+        }
+        return chosen.map { word in
+            if word.count <= 3 && word == word.uppercased() {
+                return word
+            }
+            return word.prefix(1).uppercased() + word.dropFirst().lowercased()
+        }.joined(separator: " ")
+    }
+
+    private static func parseIntervalSeconds(from lower: String) -> TimeInterval? {
+        if lower.contains("daily") || lower.contains("every day") || lower.contains("every morning")
+            || lower.contains("every afternoon") || lower.contains("every evening") || lower.contains("every weekday") {
+            return 86400
+        }
+        if lower.contains("hourly") || lower.contains("every hour") {
+            return 3600
+        }
+        let pattern = #"every\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)\b"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..<lower.endIndex, in: lower)),
+           let numRange = Range(match.range(at: 1), in: lower),
+           let unitRange = Range(match.range(at: 2), in: lower),
+           let value = Double(lower[numRange]) {
+            let unit = String(lower[unitRange])
+            if unit.hasPrefix("s") { return max(5, value) }
+            if unit.hasPrefix("m") { return value * 60 }
+            if unit.hasPrefix("h") { return value * 3600 }
+            if unit.hasPrefix("d") { return value * 86400 }
+        }
+        return nil
+    }
+
+    private static func parseNextRunDate(from lower: String, now: Date, calendar: Calendar) -> Date {
+        let relPattern = #"\bin\s+(\d+)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\b"#
+        if let regex = try? NSRegularExpression(pattern: relPattern),
+           let match = regex.firstMatch(in: lower, range: NSRange(lower.startIndex..<lower.endIndex, in: lower)),
+           let numRange = Range(match.range(at: 1), in: lower),
+           let unitRange = Range(match.range(at: 2), in: lower),
+           let value = Double(lower[numRange]) {
+            let unit = String(lower[unitRange])
+            if unit.hasPrefix("s") { return now.addingTimeInterval(max(5, value)) }
+            if unit.hasPrefix("m") { return now.addingTimeInterval(value * 60) }
+            if unit.hasPrefix("h") { return now.addingTimeInterval(value * 3600) }
+        }
+
+        let clockPattern = #"(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b"#
+        if let regex = try? NSRegularExpression(pattern: clockPattern) {
+            let matches = regex.matches(in: lower, range: NSRange(lower.startIndex..<lower.endIndex, in: lower))
+            for match in matches {
+                let fullRange = Range(match.range(at: 0), in: lower)
+                let matchedText = fullRange.map { String(lower[$0]) } ?? ""
+                let hasColon = match.range(at: 2).location != NSNotFound
+                let hasAmPm = match.range(at: 3).location != NSNotFound
+                let hasAt = matchedText.hasPrefix("at")
+                guard hasColon || hasAmPm || hasAt else { continue }
+
+                guard let hourRange = Range(match.range(at: 1), in: lower),
+                      var hour = Int(lower[hourRange]) else { continue }
+                let minute: Int
+                if let minRange = Range(match.range(at: 2), in: lower) {
+                    minute = Int(lower[minRange]) ?? 0
+                } else {
+                    minute = 0
+                }
+                if hasAmPm, let amPmRange = Range(match.range(at: 3), in: lower) {
+                    let marker = lower[amPmRange].replacingOccurrences(of: ".", with: "")
+                    if marker == "pm" && hour < 12 { hour += 12 }
+                    if marker == "am" && hour == 12 { hour = 0 }
+                }
+                guard (0...23).contains(hour), (0...59).contains(minute) else { continue }
+
+                var components = calendar.dateComponents([.year, .month, .day], from: now)
+                components.hour = hour
+                components.minute = minute
+                components.second = 0
+                if var candidate = calendar.date(from: components) {
+                    if lower.contains("tomorrow") {
+                        candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
+                    } else if candidate <= now {
+                        candidate = calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
+                    }
+                    return candidate
+                }
+            }
+        }
+
+        if lower.contains("morning") {
+            return nextDateForHour(8, minute: 0, now: now, calendar: calendar)
+        }
+        if lower.contains("afternoon") {
+            return nextDateForHour(14, minute: 0, now: now, calendar: calendar)
+        }
+        if lower.contains("evening") || lower.contains("tonight") {
+            return nextDateForHour(18, minute: 30, now: now, calendar: calendar)
+        }
+        return now.addingTimeInterval(900)
+    }
+
+    private static func nextDateForHour(_ hour: Int, minute: Int, now: Date, calendar: Calendar) -> Date {
+        var components = calendar.dateComponents([.year, .month, .day], from: now)
+        components.hour = hour
+        components.minute = minute
+        components.second = 0
+        guard let candidate = calendar.date(from: components) else {
+            return now.addingTimeInterval(3600)
+        }
+        if candidate <= now {
+            return calendar.date(byAdding: .day, value: 1, to: candidate) ?? candidate
+        }
+        return candidate
+    }
+
     public func listItems() -> [ScheduledItem] {
         items.sorted { $0.nextRunAt < $1.nextRunAt }
     }
