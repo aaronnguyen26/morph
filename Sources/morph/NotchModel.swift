@@ -78,13 +78,23 @@ public final class NotchModel: ObservableObject {
         }
     }
     @Published public var theme: MorphTheme = MorphTheme.shared
-    @Published public var agentRunner: AgentRunner = AgentRunner(allowUserDesktop: false)
+    @Published public var agentRunner: AgentRunner = AgentRunner(allowUserDesktop: false) {
+        didSet {
+            guard agentRunner !== oldValue else { return }
+            bindActiveRunnerObjectWillChange()
+        }
+    }
     @Published public var conversationStore: MorphConversationStore = MorphConversationStore()
     @Published public var islandMode: MorphIslandMode = .idle
     @Published public var isBotSwitcherPresented: Bool = false
     @Published public var activeMentionQuery: String? = nil
+    @Published public var isFullScreenExpanded: Bool = false
+    @Published public var customExpandedSize: NSSize? = nil
 
+    public private(set) var runnersByConversationID: [UUID: AgentRunner] = [:]
     private var cancellables = Set<AnyCancellable>()
+    private var activeRunnerCancellables = Set<AnyCancellable>()
+    private var runnerCompletionObservers: [UUID: AnyCancellable] = [:]
 
     /// User-chosen Spotlight bar position (top-left anchor). `nil` means "use the
     /// default centered-near-top position." Persisted to `UserDefaults` so the bar
@@ -97,11 +107,7 @@ public final class NotchModel: ObservableObject {
     public var spotlightAnchorValue: SpotlightAnchor? { spotlightAnchor }
 
     public init() {
-        agentRunner.objectWillChange
-            .sink { [weak self] _ in
-                self?.objectWillChange.send()
-            }
-            .store(in: &cancellables)
+        bindActiveRunnerObjectWillChange()
 
         theme.objectWillChange
             .sink { [weak self] _ in
@@ -267,5 +273,89 @@ public final class NotchModel: ObservableObject {
 
     public func toggleCommandBar() {
         isCommandBarPresented.toggle()
+    }
+
+    public func runner(for conversationID: UUID) -> AgentRunner {
+        if let existing = runnersByConversationID[conversationID] {
+            return existing
+        }
+        let created = makeInheritedRunner()
+        runnersByConversationID[conversationID] = created
+        observeRunnerCompletion(created, conversationID: conversationID)
+        return created
+    }
+
+    public func bindActiveRunner(to conversationID: UUID) {
+        if let existing = runnersByConversationID[conversationID], existing !== agentRunner {
+            if !agentRunner.isRunning && existing.isRunning {
+                agentRunner = existing
+                return
+            }
+        }
+        runnersByConversationID[conversationID] = agentRunner
+        observeRunnerCompletion(agentRunner, conversationID: conversationID)
+    }
+
+    public func switchToConversationRunner(for conversationID: UUID?) {
+        guard let conversationID else {
+            detachToIdleRunner()
+            return
+        }
+        agentRunner = runner(for: conversationID)
+    }
+
+    public func detachToIdleRunner() {
+        agentRunner = makeInheritedRunner()
+    }
+
+    private func makeInheritedRunner() -> AgentRunner {
+        let next = AgentRunner(allowUserDesktop: false)
+        if !agentRunner.selectedModel.isEmpty {
+            next.selectedModel = agentRunner.selectedModel
+        }
+        if !agentRunner.availableModels.isEmpty {
+            next.availableModels = agentRunner.availableModels
+        }
+        if agentRunner.backendState != .unknown {
+            next.backendState = agentRunner.backendState
+        }
+        return next
+    }
+
+    private func bindActiveRunnerObjectWillChange() {
+        activeRunnerCancellables.removeAll()
+        agentRunner.objectWillChange
+            .sink { [weak self] _ in
+                self?.objectWillChange.send()
+            }
+            .store(in: &activeRunnerCancellables)
+    }
+
+    private func observeRunnerCompletion(_ runner: AgentRunner, conversationID: UUID) {
+        var wasRunning = runner.isRunning
+        runnerCompletionObservers[conversationID] = runner.$isRunning
+            .receive(on: RunLoop.main)
+            .sink { [weak self, weak runner] isRunning in
+                let previouslyRunning = wasRunning
+                wasRunning = isRunning
+                guard previouslyRunning && !isRunning, let self, let runner else { return }
+                guard let answer = runner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !answer.isEmpty else {
+                    return
+                }
+                let stepCount = runner.steps.count
+                let summary: String?
+                if stepCount > 0 {
+                    let durationText = runner.lastDurationSeconds.map { String(format: "%.1fs", $0) }
+                    summary = durationText.map { "Completed \(stepCount) steps · \($0)" } ?? "Completed \(stepCount) steps"
+                } else {
+                    summary = nil
+                }
+                self.conversationStore.appendAssistantTurn(
+                    answer,
+                    stepSummary: summary,
+                    conversationID: conversationID
+                )
+            }
     }
 }

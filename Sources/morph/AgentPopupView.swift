@@ -5,11 +5,14 @@ import Charts
 /// Pure macOS Spotlight-style floating command bar (`⌘J`) for Morph.
 public struct AgentPopupView: View {
     @ObservedObject var model: NotchModel
-    @ObservedObject var agentRunner: AgentRunner
     @ObservedObject private var sandboxBrowser = MorphSandboxBrowser.shared
     @ObservedObject private var theme = MorphTheme.shared
     @ObservedObject private var scheduleStore = MorphScheduleStore.shared
     var onClose: () -> Void
+
+    private var agentRunner: AgentRunner {
+        model.agentRunner
+    }
 
     @State private var promptText: String = ""
     @State private var lastSubmittedGoal: String = ""
@@ -30,11 +33,10 @@ public struct AgentPopupView: View {
 
     public init(
         model: NotchModel,
-        agentRunner: AgentRunner,
+        agentRunner: AgentRunner? = nil,
         onClose: @escaping () -> Void = {}
     ) {
         self.model = model
-        self.agentRunner = agentRunner
         self.onClose = onClose
     }
 
@@ -59,7 +61,7 @@ public struct AgentPopupView: View {
                         },
                         onSelectConversation: { conv in
                             model.conversationStore.selectConversation(conv.id)
-                            agentRunner.clear()
+                            model.switchToConversationRunner(for: conv.id)
                             model.islandMode = .conversation
                             isPromptFocused = true
                         }
@@ -74,8 +76,8 @@ public struct AgentPopupView: View {
                             dismissPopup()
                         },
                         onCreated: { _ in
-                            model.conversationStore.startNewConversation()
-                            agentRunner.clear()
+                            let created = model.conversationStore.startNewConversation()
+                            model.switchToConversationRunner(for: created.id)
                             model.islandMode = .conversation
                             isPromptFocused = true
                         }
@@ -368,16 +370,15 @@ public struct AgentPopupView: View {
                     .help("Collapse to Island")
 
                     Button {
-                        previousModeBeforeSheet = .conversation
-                        model.isBotSwitcherPresented = false
-                        model.islandMode = .settings
+                        MorphController.shared?.toggleFullScreen()
                     } label: {
                         Circle()
                             .fill(Color(red: 0.15, green: 0.79, blue: 0.25))
                             .frame(width: 11, height: 11)
                     }
                     .buttonStyle(.plain)
-                    .help("Settings")
+                    .accessibilityIdentifier("window-fullscreen-button")
+                    .help(model.isFullScreenExpanded ? "Exit Full Screen" : "Full Screen")
                 }
                 .padding(.leading, 4)
 
@@ -411,6 +412,17 @@ public struct AgentPopupView: View {
                         }
                     }
                     .help("Conversations")
+
+                    IslandCircleIconButton(
+                        systemName: "gearshape",
+                        accessibilityLabelText: "Settings",
+                        identifier: "conversation-settings-button"
+                    ) {
+                        previousModeBeforeSheet = .conversation
+                        model.isBotSwitcherPresented = false
+                        model.islandMode = .settings
+                    }
+                    .help("Settings")
                 }
             }
         }
@@ -606,24 +618,28 @@ public struct AgentPopupView: View {
             ? (currentAttachments.count == 1 ? "Analyze \(currentAttachments[0].fileName)" : "Analyze \(currentAttachments.count) attached files")
             : trimmed
         let (resolvedBot, cleanPrompt) = model.conversationStore.resolveMentionedBotAndPrompt(from: displayPrompt)
+        if model.islandMode == .idle {
+            model.conversationStore.clearActiveConversation()
+        }
         model.conversationStore.selectBot(resolvedBot.id)
 
         let attachmentContext = MorphAttachmentProcessor.formatAttachmentsPromptContext(currentAttachments)
         let goalPrompt = attachmentContext.isEmpty ? cleanPrompt : "\(cleanPrompt)\n\n\(attachmentContext)"
         let contextualGoal = model.conversationStore.buildContextualGoal(for: goalPrompt, bot: resolvedBot)
 
-        model.conversationStore.appendUserTurn(
+        let savedConversation = model.conversationStore.appendUserTurn(
             cleanPrompt,
             botID: resolvedBot.id,
             attachments: currentAttachments.map(\.chatAttachment)
         )
+        model.bindActiveRunner(to: savedConversation.id)
         model.isBotSwitcherPresented = false
         model.activeMentionQuery = nil
         model.islandMode = .conversation
         lastSubmittedGoal = contextualGoal
         promptText = ""
         pendingAttachments.removeAll()
-        _ = agentRunner.submit(goal: contextualGoal, effortLevel: model.conversationStore.effortLevel)
+        _ = model.agentRunner.submit(goal: contextualGoal, effortLevel: model.conversationStore.effortLevel)
         if UserDefaults.standard.bool(forKey: "morph.autoHideOnSubmit") {
             dismissPopup()
         }
@@ -657,9 +673,9 @@ public struct AgentPopupView: View {
             voiceInput.stopRecording()
         }
         pendingAttachments.removeAll()
-        agentRunner.clear()
         MorphSandboxBrowser.shared.clearPreview()
-        model.conversationStore.startNewConversation()
+        let newConv = model.conversationStore.startNewConversation()
+        model.switchToConversationRunner(for: newConv.id)
         model.isBotSwitcherPresented = false
         model.islandMode = .conversation
         promptText = ""

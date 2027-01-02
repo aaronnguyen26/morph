@@ -413,6 +413,10 @@ public final class MorphConversationStore: ObservableObject {
         selectedBotID = conversation.botID
     }
 
+    public func clearActiveConversation() {
+        activeConversationID = nil
+    }
+
     @discardableResult
     public func appendUserTurn(
         _ text: String,
@@ -446,12 +450,16 @@ public final class MorphConversationStore: ObservableObject {
         return updated
     }
 
-    public func appendAssistantTurn(_ text: String, stepSummary: String? = nil) {
+    public func appendAssistantTurn(
+        _ text: String,
+        stepSummary: String? = nil,
+        conversationID: UUID? = nil
+    ) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        guard let activeID = activeConversationID,
-              let index = conversations.firstIndex(where: { $0.id == activeID }) else {
+        guard let targetID = conversationID ?? activeConversationID,
+              let index = conversations.firstIndex(where: { $0.id == targetID }) else {
             return
         }
 
