@@ -24,19 +24,17 @@ public enum MorphSecrets {
         return [:]
     }()
 
-    private static let dotEnvDict: [String: String] = {
-        var candidates: [URL] = [
-            FileManager.default.homeDirectoryForCurrentUser
-                .appendingPathComponent(".config/morph/.env")
+    internal static func dotEnvCandidates(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        [
+            homeDirectory.appendingPathComponent(".config/morph/.env")
         ]
-        if !MorphEnvironment.isTestingEnvironment {
-            candidates.append(
-                URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-                    .appendingPathComponent(".env")
-            )
-        }
+    }
+
+    private static let dotEnvDict: [String: String] = {
         var result: [String: String] = [:]
-        for url in candidates {
+        for url in dotEnvCandidates() {
             guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
             for rawLine in content.components(separatedBy: .newlines) {
                 let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)

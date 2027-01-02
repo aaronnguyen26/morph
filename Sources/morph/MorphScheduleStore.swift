@@ -63,6 +63,31 @@ public final class MorphScheduleStore: ObservableObject {
 
     public let storageURL: URL
     private var schedulerTask: Task<Void, Never>?
+    private var inFlightItemIDs: Set<UUID> = []
+
+    private static let maxScheduleSeconds: TimeInterval = 3_153_600_000
+
+    private static func boundedDelaySeconds(_ value: TimeInterval) -> TimeInterval {
+        if value == .infinity { return maxScheduleSeconds }
+        guard value.isFinite else { return 0 }
+        return min(max(0, value), maxScheduleSeconds)
+    }
+
+    private static func boundedIntervalSeconds(_ value: TimeInterval?) -> TimeInterval? {
+        guard let value, value > 0 else { return nil }
+        if value == .infinity { return maxScheduleSeconds }
+        guard value.isFinite else { return nil }
+        return min(value, maxScheduleSeconds)
+    }
+
+    private static func safeClampedInt(_ value: Double) -> Int {
+        guard value.isFinite else {
+            return value == .infinity ? Int.max : 0
+        }
+        if value >= Double(Int.max) { return Int.max }
+        if value <= Double(Int.min) { return Int.min }
+        return Int(value)
+    }
 
     private static let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -93,8 +118,8 @@ public final class MorphScheduleStore: ObservableObject {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanGoalOrMessage = goalOrMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = cleanTitle.isEmpty ? (kind == .reminder ? "Reminder" : "Scheduled Task") : cleanTitle
-        let resolvedInterval = intervalSeconds.flatMap { $0 > 0 ? $0 : nil }
-        let nextRunAt = Date().addingTimeInterval(max(0, delaySeconds))
+        let resolvedInterval = Self.boundedIntervalSeconds(intervalSeconds)
+        let nextRunAt = Date().addingTimeInterval(Self.boundedDelaySeconds(delaySeconds))
 
         let item = ScheduledItem(
             title: resolvedTitle,
@@ -125,44 +150,48 @@ public final class MorphScheduleStore: ObservableObject {
         }
         items[index].isEnabled = isEnabled
         if isEnabled && items[index].nextRunAt < Date() {
-            items[index].nextRunAt = Date().addingTimeInterval(items[index].intervalSeconds ?? 60)
+            let fallbackInterval = Self.boundedIntervalSeconds(items[index].intervalSeconds) ?? 60
+            items[index].nextRunAt = Date().addingTimeInterval(fallbackInterval)
         }
         persist()
     }
 
     public static func relativeNextRunLabel(for date: Date, now: Date = Date()) -> String {
         let delta = date.timeIntervalSince(now)
+        if !delta.isFinite {
+            return delta == .infinity ? "in \(Int.max)d" : "Due now"
+        }
         if delta <= 0 {
             return "Due now"
         }
         if delta < 3600 {
-            let minutes = max(1, Int(delta / 60))
+            let minutes = max(1, safeClampedInt(delta / 60))
             return "in \(minutes)m"
         }
         if delta < 86400 {
-            let hours = max(1, Int(delta / 3600))
+            let hours = max(1, safeClampedInt(delta / 3600))
             return "in \(hours)h"
         }
-        let days = max(1, Int(delta / 86400))
+        let days = max(1, safeClampedInt(delta / 86400))
         return "in \(days)d"
     }
 
     public static func intervalLabel(for seconds: TimeInterval?) -> String? {
-        guard let seconds, seconds > 0 else {
+        guard let bounded = boundedIntervalSeconds(seconds) else {
             return nil
         }
-        if seconds < 3600 {
-            let minutes = max(1, Int(seconds / 60))
+        if bounded < 3600 {
+            let minutes = max(1, safeClampedInt(bounded / 60))
             return "Every \(minutes)m"
         }
-        if seconds == 86400 {
+        if bounded == 86400 {
             return "Daily"
         }
-        if seconds < 86400 {
-            let hours = max(1, Int(seconds / 3600))
+        if bounded < 86400 {
+            let hours = max(1, safeClampedInt(bounded / 3600))
             return "Every \(hours)h"
         }
-        let days = max(1, Int(seconds / 86400))
+        let days = max(1, safeClampedInt(bounded / 86400))
         return "Every \(days)d"
     }
 
@@ -203,11 +232,19 @@ public final class MorphScheduleStore: ObservableObject {
         id: UUID,
         taskExecutor: (@Sendable (String) async -> String)? = nil
     ) async {
-        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
-        items[index].nextRunAt = Date()
-        items[index].isEnabled = true
-        persist()
-        _ = await processDueItems(now: Date(), taskExecutor: taskExecutor)
+        guard !inFlightItemIDs.contains(id),
+              let index = items.firstIndex(where: { $0.id == id }) else {
+            return
+        }
+        let snapshot = items[index]
+        if await executeSingleItem(
+            id: id,
+            snapshot: snapshot,
+            now: Date(),
+            taskExecutor: taskExecutor
+        ) != nil {
+            persist()
+        }
     }
 
     @discardableResult
@@ -369,10 +406,15 @@ public final class MorphScheduleStore: ObservableObject {
            let unitRange = Range(match.range(at: 2), in: lower),
            let value = Double(lower[numRange]) {
             let unit = String(lower[unitRange])
-            if unit.hasPrefix("s") { return max(5, value) }
-            if unit.hasPrefix("m") { return value * 60 }
-            if unit.hasPrefix("h") { return value * 3600 }
-            if unit.hasPrefix("d") { return value * 86400 }
+            let rawSeconds: TimeInterval?
+            if unit.hasPrefix("s") { rawSeconds = value.isFinite ? max(5, value) : maxScheduleSeconds }
+            else if unit.hasPrefix("m") { rawSeconds = value.isFinite ? value * 60 : maxScheduleSeconds }
+            else if unit.hasPrefix("h") { rawSeconds = value.isFinite ? value * 3600 : maxScheduleSeconds }
+            else if unit.hasPrefix("d") { rawSeconds = value.isFinite ? value * 86400 : maxScheduleSeconds }
+            else { rawSeconds = nil }
+            if let rawSeconds {
+                return boundedIntervalSeconds(rawSeconds)
+            }
         }
         return nil
     }
@@ -385,9 +427,15 @@ public final class MorphScheduleStore: ObservableObject {
            let unitRange = Range(match.range(at: 2), in: lower),
            let value = Double(lower[numRange]) {
             let unit = String(lower[unitRange])
-            if unit.hasPrefix("s") { return now.addingTimeInterval(max(5, value)) }
-            if unit.hasPrefix("m") { return now.addingTimeInterval(value * 60) }
-            if unit.hasPrefix("h") { return now.addingTimeInterval(value * 3600) }
+            if unit.hasPrefix("s") {
+                return now.addingTimeInterval(boundedDelaySeconds(value.isFinite ? max(5, value) : maxScheduleSeconds))
+            }
+            if unit.hasPrefix("m") {
+                return now.addingTimeInterval(boundedDelaySeconds(value.isFinite ? value * 60 : maxScheduleSeconds))
+            }
+            if unit.hasPrefix("h") {
+                return now.addingTimeInterval(boundedDelaySeconds(value.isFinite ? value * 3600 : maxScheduleSeconds))
+            }
         }
 
         let clockPattern = #"(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\b"#
@@ -483,7 +531,7 @@ public final class MorphScheduleStore: ObservableObject {
         taskExecutor: (@Sendable (String) async -> String)? = nil
     ) async -> [ScheduledItem] {
         let dueIDs = items
-            .filter { $0.isEnabled && $0.nextRunAt <= now }
+            .filter { $0.isEnabled && $0.nextRunAt <= now && !inFlightItemIDs.contains($0.id) }
             .map(\.id)
 
         guard !dueIDs.isEmpty else { return [] }
@@ -492,42 +540,67 @@ public final class MorphScheduleStore: ObservableObject {
         processed.reserveCapacity(dueIDs.count)
 
         for id in dueIDs {
-            guard let index = items.firstIndex(where: { $0.id == id }) else { continue }
-            var item = items[index]
-            guard item.isEnabled && item.nextRunAt <= now else { continue }
-
-            switch item.kind {
-            case .reminder:
-                let summary = item.goalOrMessage.isEmpty ? item.title : item.goalOrMessage
-                MorphNotificationManager.shared.notifyTaskCompleted(summary: summary)
-                item.lastResultSummary = "Reminder: \(summary)"
-
-            case .task:
-                if let taskExecutor {
-                    let result = await taskExecutor(item.goalOrMessage)
-                    item.lastResultSummary = result
-                } else {
-                    item.lastResultSummary = "No task executor configured"
-                }
+            guard !inFlightItemIDs.contains(id),
+                  let index = items.firstIndex(where: { $0.id == id }) else {
+                continue
             }
+            let snapshot = items[index]
+            guard snapshot.isEnabled && snapshot.nextRunAt <= now else { continue }
 
-            item.lastRunAt = now
-            if let interval = item.intervalSeconds, interval > 0 {
-                item.nextRunAt = now.addingTimeInterval(interval)
-            } else {
-                item.isEnabled = false
+            if let updated = await executeSingleItem(
+                id: id,
+                snapshot: snapshot,
+                now: now,
+                taskExecutor: taskExecutor
+            ) {
+                processed.append(updated)
             }
-
-            if let currentIndex = items.firstIndex(where: { $0.id == id }) {
-                items[currentIndex] = item
-            }
-            processed.append(item)
         }
 
         if !processed.isEmpty {
             persist()
         }
         return processed
+    }
+
+    private func executeSingleItem(
+        id: UUID,
+        snapshot: ScheduledItem,
+        now: Date,
+        taskExecutor: (@Sendable (String) async -> String)?
+    ) async -> ScheduledItem? {
+        guard !inFlightItemIDs.contains(id) else { return nil }
+        inFlightItemIDs.insert(id)
+        defer { inFlightItemIDs.remove(id) }
+
+        let resultSummary: String
+        switch snapshot.kind {
+        case .reminder:
+            let summary = snapshot.goalOrMessage.isEmpty ? snapshot.title : snapshot.goalOrMessage
+            MorphNotificationManager.shared.notifyTaskCompleted(summary: summary)
+            resultSummary = "Reminder: \(summary)"
+
+        case .task:
+            if let taskExecutor {
+                resultSummary = await taskExecutor(snapshot.goalOrMessage)
+            } else {
+                resultSummary = "No task executor configured"
+            }
+        }
+
+        guard let currentIndex = items.firstIndex(where: { $0.id == id }) else {
+            return nil
+        }
+
+        items[currentIndex].lastResultSummary = resultSummary
+        items[currentIndex].lastRunAt = now
+        if let interval = Self.boundedIntervalSeconds(items[currentIndex].intervalSeconds) {
+            items[currentIndex].nextRunAt = now.addingTimeInterval(interval)
+        } else {
+            items[currentIndex].isEnabled = false
+        }
+
+        return items[currentIndex]
     }
 
     // MARK: - Persistence
@@ -539,9 +612,31 @@ public final class MorphScheduleStore: ObservableObject {
         }
         do {
             let data = try Data(contentsOf: storageURL)
-            items = try Self.decoder.decode([ScheduledItem].self, from: data)
+            let decoded = try Self.decoder.decode([ScheduledItem].self, from: data)
+            items = decoded.map { item in
+                var sanitized = item
+                sanitized.intervalSeconds = Self.boundedIntervalSeconds(item.intervalSeconds)
+                return sanitized
+            }
         } catch {
+            backupCorruptedFile(at: storageURL)
             items = []
+        }
+    }
+
+    private func backupCorruptedFile(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.isEmpty ? "json" : url.pathExtension
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let uniqueSuffix = UUID().uuidString.prefix(8).lowercased()
+        let backupURL = url.deletingLastPathComponent()
+            .appendingPathComponent("\(stem).corrupt.\(timestamp)-\(uniqueSuffix).\(ext)")
+        do {
+            try fm.moveItem(at: url, to: backupURL)
+        } catch {
+            try? fm.copyItem(at: url, to: backupURL)
         }
     }
 

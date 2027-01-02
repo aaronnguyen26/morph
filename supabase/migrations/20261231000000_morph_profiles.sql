@@ -10,6 +10,10 @@ create table if not exists public.morph_google_accounts (
     unique (user_id, email)
 );
 
+create unique index if not exists morph_google_accounts_one_active_per_user
+    on public.morph_google_accounts (user_id)
+    where (is_active = true);
+
 alter table public.morph_google_accounts enable row level security;
 
 create policy "Users can view their own Google accounts"

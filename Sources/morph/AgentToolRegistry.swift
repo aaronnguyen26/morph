@@ -1287,7 +1287,8 @@ public enum AgentToolRegistry {
             guard let deltaY = intArg(arguments, keys: ["delta_y", "deltaY"]) else {
                 return AgentToolResult(success: false, output: "Missing required integer parameter 'delta_y' for browser_scroll.")
             }
-            let (ok, summary) = await MorphSandboxBrowser.shared.scroll(deltaY: deltaY)
+            let observationID = stringArg(arguments, keys: ["observation_id", "observationId"])
+            let (ok, summary) = await MorphSandboxBrowser.shared.scroll(deltaY: deltaY, observationID: observationID)
             return AgentToolResult(success: ok, output: summary)
 
         case "browser_back":
@@ -1298,7 +1299,8 @@ public enum AgentToolRegistry {
             guard let key = stringArg(arguments, keys: ["key", "name"]) else {
                 return AgentToolResult(success: false, output: "Missing required parameter 'key' for browser_press_key.")
             }
-            let (ok, summary) = await MorphSandboxBrowser.shared.pressKey(key: key)
+            let observationID = stringArg(arguments, keys: ["observation_id", "observationId"])
+            let (ok, summary) = await MorphSandboxBrowser.shared.pressKey(key: key, observationID: observationID)
             return AgentToolResult(success: ok, output: summary)
 
         case "browser_wait":
@@ -1637,7 +1639,12 @@ public enum AgentToolRegistry {
                 return AgentToolResult(success: false, output: "Missing required string parameter 'code' for run_python.")
             }
             let timeout = doubleArg(arguments, keys: ["timeout", "timeout_seconds", "timeoutSeconds"]) ?? 30
-            return await OSAutomationTools.runPython(code: code, timeoutSeconds: timeout, nodeHome: nodeHome)
+            return await OSAutomationTools.runPython(
+                code: code,
+                timeoutSeconds: timeout,
+                nodeHome: nodeHome,
+                allowUserDesktop: allowUserDesktop
+            )
 
         case "noca_http_fetch":
             guard let url = stringArg(arguments, keys: ["url", "urlString"]) else {

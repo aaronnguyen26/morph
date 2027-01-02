@@ -167,19 +167,7 @@ fi
 echo "🔨 Building Morph (swift build -j 1)..."
 swift build -j 1 ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 
-TEST_SUITES=(
-    "LocalModelBackendTests"
-    "AgentAutomationTests"
-    "MorphThemeTests"
-    "SpotlightBarTests"
-    "NOCATests"
-    "VirtualComputerTests"
-)
-
-echo "🧪 Running targeted SwiftPM test suites sequentially..."
-for suite in "${TEST_SUITES[@]}"; do
-    echo "➡️  swift test --filter $suite"
-    swift test -j 1 ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"} --filter "$suite"
-done
+echo "🧪 Running full SwiftPM test suite sequentially..."
+swift test -j 1 ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 
 echo "✅ Morph verification completed successfully."

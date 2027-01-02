@@ -42,14 +42,19 @@ else
     fi
 fi
 
-TMP_APP_DIR="/tmp/Morph.app"
+STAGING_DIR="$(mktemp -d "${TMPDIR:-/tmp}/morph_build.XXXXXX")"
+cleanup_staging() {
+    rm -rf "$STAGING_DIR"
+}
+trap cleanup_staging EXIT
+
+TMP_APP_DIR="$STAGING_DIR/Morph.app"
 APP_DIR="$DIR/Morph.app"
 CONTENTS_DIR="$TMP_APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-echo "📦 Assembling Morph.app bundle in /tmp..."
-rm -rf "$TMP_APP_DIR"
+echo "📦 Assembling Morph.app bundle in temporary staging directory..."
 mkdir -p "$MACOS_DIR"
 mkdir -p "$RESOURCES_DIR"
 
@@ -159,7 +164,7 @@ cat << 'EOF' > "$CONTENTS_DIR/Info.plist"
 </plist>
 EOF
 
-echo "🔏 Signing Morph.app bundle in /tmp..."
+echo "🔏 Signing Morph.app bundle..."
 find "$TMP_APP_DIR" -name ".DS_Store" -delete 2>/dev/null || true
 dot_clean "$TMP_APP_DIR" 2>/dev/null || true
 xattr -cr "$TMP_APP_DIR" 2>/dev/null || true

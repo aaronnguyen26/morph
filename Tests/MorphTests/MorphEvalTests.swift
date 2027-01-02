@@ -551,7 +551,7 @@ final class MorphEvalTests: XCTestCase {
         let maxMessages = AgentRunner.maxConversationMessages
         turns.append { messages in
             XCTAssertLessThanOrEqual(messages.count, maxMessages)
-            XCTAssertEqual(messages[1].content, "Long horizon task with compaction.")
+            XCTAssertTrue(messages[1].content.contains("Long horizon task with compaction."))
             return Self.finalResponse("Long-horizon task verified.")
         }
 

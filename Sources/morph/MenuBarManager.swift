@@ -34,14 +34,24 @@ public final class MenuBarManager: NSObject {
     }
 
     private func observeModel() {
+        let activeRunnerChanges = model.$agentRunner
+            .map { runner in
+                Publishers.MergeMany([
+                    Just(()).eraseToAnyPublisher(),
+                    runner.$backendState.map { _ in () }.eraseToAnyPublisher(),
+                    runner.$isOllamaReachable.map { _ in () }.eraseToAnyPublisher(),
+                    runner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
+                    runner.$isAwaitingSignIn.map { _ in () }.eraseToAnyPublisher()
+                ])
+            }
+            .switchToLatest()
+            .eraseToAnyPublisher()
+
         Publishers.MergeMany([
             model.$isCommandBarPresented.map { _ in () }.eraseToAnyPublisher(),
             model.$hasUnreadCompletion.map { _ in () }.eraseToAnyPublisher(),
             model.theme.$mode.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$backendState.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$isOllamaReachable.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$isRunning.map { _ in () }.eraseToAnyPublisher(),
-            model.agentRunner.$isAwaitingSignIn.map { _ in () }.eraseToAnyPublisher(),
+            activeRunnerChanges,
             MorphSandboxBrowser.shared.$isVirtualComputerVisible.map { _ in () }.eraseToAnyPublisher()
         ])
         .receive(on: RunLoop.main)
@@ -190,6 +200,7 @@ public final class MenuBarManager: NSObject {
     }
 
     public func teardown() {
+        cancellables.removeAll()
         if let item = statusItem {
             NSStatusBar.system.removeStatusItem(item)
             statusItem = nil

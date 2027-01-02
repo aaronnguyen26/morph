@@ -374,7 +374,7 @@ public final class MorphConversationStore: ObservableObject {
     }
 
     public var activeBot: MorphBot {
-        bots.first(where: { $0.id == selectedBotID }) ?? bots[0]
+        bots.first(where: { $0.id == selectedBotID }) ?? bots.first ?? Self.defaultBots[0]
     }
 
     public var activeConversation: MorphConversation? {
@@ -383,7 +383,7 @@ public final class MorphConversationStore: ObservableObject {
     }
 
     public func bot(for id: String) -> MorphBot {
-        bots.first(where: { $0.id == id }) ?? bots[0]
+        bots.first(where: { $0.id == id }) ?? bots.first ?? Self.defaultBots[0]
     }
 
     public func selectBot(_ id: String) {
@@ -559,8 +559,9 @@ public final class MorphConversationStore: ObservableObject {
             return
         }
         bots.remove(at: index)
-        if selectedBotID == id {
-            selectedBotID = "morph"
+        ensureDefaultBotsPresent()
+        if selectedBotID == id || !bots.contains(where: { $0.id == selectedBotID }) {
+            selectedBotID = bots.first?.id ?? "morph"
         }
         saveToDisk()
     }
@@ -600,10 +601,14 @@ public final class MorphConversationStore: ObservableObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         for bot in bots {
             let handle = "@\(bot.mentionHandle)"
-            if let range = trimmed.range(of: handle, options: [.caseInsensitive]) {
+            var searchStart = trimmed.startIndex
+            while searchStart < trimmed.endIndex,
+                  let range = trimmed.range(of: handle, options: [.caseInsensitive], range: searchStart..<trimmed.endIndex) {
+                let isLeadingBoundary = range.lowerBound == trimmed.startIndex
+                    || trimmed[trimmed.index(before: range.lowerBound)].isWhitespace
                 let afterMatch = range.upperBound
-                let isBoundary = afterMatch == trimmed.endIndex || trimmed[afterMatch].isWhitespace
-                if isBoundary {
+                let isTrailingBoundary = afterMatch == trimmed.endIndex || trimmed[afterMatch].isWhitespace
+                if isLeadingBoundary && isTrailingBoundary {
                     var stripped = trimmed
                     stripped.removeSubrange(range)
                     let clean = stripped
@@ -611,6 +616,7 @@ public final class MorphConversationStore: ObservableObject {
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     return (bot, clean.isEmpty ? trimmed : clean)
                 }
+                searchStart = range.upperBound
             }
         }
         return (activeBot, trimmed)
@@ -732,46 +738,110 @@ public final class MorphConversationStore: ObservableObject {
     }
 
     public static func relativeTimestamp(for date: Date, now: Date = Date()) -> String {
-        let seconds = max(0, Int(now.timeIntervalSince(date)))
-        if seconds < 60 { return "Just now" }
-        if seconds < 3600 { return "\(seconds / 60)m ago" }
-        if seconds < 86400 { return "\(seconds / 3600)h ago" }
-        if seconds < 172800 { return "Yesterday" }
+        let interval = now.timeIntervalSince(date)
+        if !interval.isFinite {
+            if interval == .infinity {
+                let formatter = DateFormatter()
+                formatter.dateFormat = "MMM d"
+                let formatted = formatter.string(from: date)
+                return formatted.isEmpty ? "Earlier" : formatted
+            }
+            return "Just now"
+        }
+        if interval <= 0 { return "Just now" }
+        if interval < 172800 {
+            let seconds = Int(interval)
+            if seconds < 60 { return "Just now" }
+            if seconds < 3600 { return "\(seconds / 60)m ago" }
+            if seconds < 86400 { return "\(seconds / 3600)h ago" }
+            return "Yesterday"
+        }
         let formatter = DateFormatter()
         formatter.dateFormat = "MMM d"
-        return formatter.string(from: date)
+        let formatted = formatter.string(from: date)
+        return formatted.isEmpty ? "Earlier" : formatted
     }
 
     // MARK: - Persistence
+
+    private func ensureDefaultBotsPresent() {
+        var existingByID: [String: MorphBot] = [:]
+        for bot in bots {
+            existingByID[bot.id] = bot
+        }
+        let defaultIDs = Set(Self.defaultBots.map(\.id))
+        var merged: [MorphBot] = Self.defaultBots.map { fallback in
+            if var loaded = existingByID[fallback.id] {
+                loaded.isBuiltIn = true
+                return loaded
+            }
+            return fallback
+        }
+        for bot in bots where !defaultIDs.contains(bot.id) {
+            merged.append(bot)
+        }
+        bots = merged
+    }
+
+    private func backupCorruptedFile(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.isEmpty ? "json" : url.pathExtension
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let uniqueSuffix = UUID().uuidString.prefix(8).lowercased()
+        let backupURL = url.deletingLastPathComponent()
+            .appendingPathComponent("\(stem).corrupt.\(timestamp)-\(uniqueSuffix).\(ext)")
+        do {
+            try fm.moveItem(at: url, to: backupURL)
+        } catch {
+            try? fm.copyItem(at: url, to: backupURL)
+        }
+    }
 
     private func loadFromDisk() {
         guard let dir = storageDirectoryURL else { return }
         let botsURL = dir.appendingPathComponent("bots.json")
         let convsURL = dir.appendingPathComponent("conversations.json")
 
-        if let data = try? Data(contentsOf: botsURL),
-           let decoded = try? JSONDecoder().decode([MorphBot].self, from: data),
-           !decoded.isEmpty {
-            bots = decoded
-        }
-        if let data = try? Data(contentsOf: convsURL),
-           let decoded = try? JSONDecoder().decode([MorphConversation].self, from: data) {
-            conversations = decoded
-            var didUpdateTitles = false
-            for index in conversations.indices {
-                let conv = conversations[index]
-                guard !conv.turns.isEmpty,
-                      conv.title.hasPrefix("@") || conv.title == "New Chat" else {
-                    continue
-                }
-                let updatedTitle = Self.deriveTitle(for: conv.turns)
-                if updatedTitle != conv.title {
-                    conversations[index].title = updatedTitle
-                    didUpdateTitles = true
-                }
+        if FileManager.default.fileExists(atPath: botsURL.path) {
+            do {
+                let data = try Data(contentsOf: botsURL)
+                let decoded = try JSONDecoder().decode([MorphBot].self, from: data)
+                bots = decoded
+            } catch {
+                backupCorruptedFile(at: botsURL)
+                bots = Self.defaultBots
             }
-            if didUpdateTitles {
-                saveToDisk()
+        }
+        ensureDefaultBotsPresent()
+        if !bots.contains(where: { $0.id == selectedBotID }) {
+            selectedBotID = bots.first?.id ?? "morph"
+        }
+
+        if FileManager.default.fileExists(atPath: convsURL.path) {
+            do {
+                let data = try Data(contentsOf: convsURL)
+                conversations = try JSONDecoder().decode([MorphConversation].self, from: data)
+                var didUpdateTitles = false
+                for index in conversations.indices {
+                    let conv = conversations[index]
+                    guard !conv.turns.isEmpty,
+                          conv.title.hasPrefix("@") || conv.title == "New Chat" else {
+                        continue
+                    }
+                    let updatedTitle = Self.deriveTitle(for: conv.turns)
+                    if updatedTitle != conv.title {
+                        conversations[index].title = updatedTitle
+                        didUpdateTitles = true
+                    }
+                }
+                if didUpdateTitles {
+                    saveToDisk()
+                }
+            } catch {
+                backupCorruptedFile(at: convsURL)
+                conversations = []
             }
         }
     }

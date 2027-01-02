@@ -182,18 +182,31 @@ public final class NotchPanel: NSPanel {
         let anchorFrame = screenFrame ?? visible
         let rawX = floor(anchorFrame.midX - (width / 2))
         let x = min(max(rawX, visible.minX), max(visible.minX, visible.maxX - width))
-        let topGap = min(max(18, floor(visible.height * 0.213)), max(18, visible.height - height - 16))
-        let y = max(visible.minY + 16, floor(visible.maxY - height - topGap))
-        return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: height.rounded())
+        let effectiveHeight = min(height, max(0, visible.height))
+        let topGap = min(max(18, floor(visible.height * 0.213)), max(18, visible.height - effectiveHeight - 16))
+        let rawY = floor(visible.maxY - effectiveHeight - topGap)
+        let y = min(max(visible.minY + 16, rawY), floor(visible.maxY - effectiveHeight))
+        return NSRect(x: x.rounded(), y: y.rounded(), width: width.rounded(), height: effectiveHeight.rounded())
     }
 
     /// Resolves a user-chosen top-left anchor to a concrete frame, clamped to the
     /// visible area so a bar dragged off-screen (e.g. after an external display is
     /// unplugged) is pulled back on-screen while keeping the user's chosen spot.
     public static func frame(forAnchor anchor: SpotlightAnchor, visible: NSRect, width: CGFloat, height: CGFloat) -> NSRect {
-        let x = min(max(anchor.x, visible.minX), visible.maxX - width)
-        let top = min(max(anchor.top, visible.minY + height), visible.maxY)
-        return NSRect(x: x.rounded(), y: (top - height).rounded(), width: width.rounded(), height: height.rounded())
+        guard anchor.isFinite else {
+            return defaultSpotlightFrame(visible: visible, width: width, height: height)
+        }
+        let maxVisibleWidth = max(0, visible.width)
+        let maxVisibleHeight = max(0, visible.height)
+        let effectiveWidth = min(width, maxVisibleWidth)
+        let effectiveHeight = min(height, maxVisibleHeight)
+        let finalWidth = min(effectiveWidth.rounded(), maxVisibleWidth)
+        let finalHeight = min(effectiveHeight.rounded(), maxVisibleHeight)
+        let x = min(max(anchor.x, visible.minX), max(visible.minX, visible.maxX - finalWidth))
+        let top = min(max(anchor.top, visible.minY + finalHeight), visible.maxY)
+        let finalX = min(max(x.rounded(), visible.minX), max(visible.minX, visible.maxX - finalWidth))
+        let finalY = min(max((top - finalHeight).rounded(), visible.minY), max(visible.minY, visible.maxY - finalHeight))
+        return NSRect(x: finalX, y: finalY, width: finalWidth, height: finalHeight)
     }
 
     /// Builds a top-left anchor from a concrete frame (used when the user drags the bar).
@@ -271,6 +284,9 @@ public final class NotchPanel: NSPanel {
     }
 
     public func dismissToBackground() {
+        isDraggingSpotlight = false
+        dragPressPoint = nil
+        dragStartOrigin = nil
         self.becomesKeyOnlyIfNeeded = true
         self.ignoresMouseEvents = true
         self.orderOut(nil)

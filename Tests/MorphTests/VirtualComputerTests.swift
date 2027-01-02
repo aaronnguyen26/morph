@@ -83,9 +83,13 @@ final class VirtualComputerTests: XCTestCase {
         let defaultTools = AgentToolRegistry.ollamaTools(includeUserDesktop: false, includeNOCA: true)
         let defaultNames = Set(defaultTools.map(\.function.name))
         let expected: Set<String> = AgentToolRegistry.nocaVirtualComputerToolNames
-            .union(["brain_remember", "brain_recall", "brain_list", "brain_forget", "delegate_subtask", "run_shell", "read_screen_vision", "get_screen_context"])
+            .union([
+                "brain_remember", "brain_recall", "brain_list", "brain_forget",
+                "delegate_subtask", "run_shell", "read_screen_vision", "get_screen_context",
+                "web_search", "schedule_task", "list_schedules", "cancel_schedule", "run_python"
+            ])
 
-        XCTAssertEqual(defaultTools.count, 29)
+        XCTAssertEqual(defaultTools.count, 34)
         XCTAssertEqual(defaultNames, expected)
 
         let allToolsWithDesktop = Set(AgentToolRegistry.ollamaTools(includeUserDesktop: true, includeNOCA: true).map(\.function.name))

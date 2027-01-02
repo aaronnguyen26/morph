@@ -117,11 +117,17 @@ public enum JSONValue: Codable, Sendable, Equatable {
             if CFGetTypeID(num) == CFBooleanGetTypeID() {
                 return .bool(num.boolValue)
             }
+            if !CFNumberIsFloatType(num) {
+                if num.doubleValue >= 0 && num.uint64Value > UInt64(Int.max) {
+                    return .double(num.doubleValue)
+                }
+                return .int(num.intValue)
+            }
             let doubleVal = num.doubleValue
             if floor(doubleVal) == doubleVal,
                doubleVal >= Double(Int.min),
-               doubleVal <= Double(Int.max) {
-                return .int(num.intValue)
+               doubleVal < Double(Int.max) {
+                return .int(Int(doubleVal))
             }
             return .double(doubleVal)
         case let arr as [Any]:

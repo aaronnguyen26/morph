@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import AppKit
+import Security
 
 public struct MorphProfileAccount: Identifiable, Codable, Equatable, Sendable {
     public let id: UUID
@@ -53,6 +54,9 @@ public final class MorphProfileStore: ObservableObject {
     private static let accountsDefaultsKey = "com.morph.profile.accounts"
     private static let activeAccountDefaultsKey = "com.morph.profile.activeAccountID"
     private static let supabaseSessionDefaultsKey = "com.morph.profile.supabaseSession"
+    private static let tokensKeychainService = "com.morph.profile.googleTokens"
+    private static let supabaseSessionKeychainService = "com.morph.profile.supabaseSession"
+    private static let supabaseSessionKeychainAccount = "session"
 
     @Published public private(set) var accounts: [MorphProfileAccount] = []
     @Published public private(set) var activeAccountID: UUID?
@@ -584,11 +588,16 @@ public final class MorphProfileStore: ObservableObject {
         guard let index = accounts.firstIndex(where: { $0.id == id }) else { return }
         accounts[index].isSignedIn = false
         accounts[index].signedInAt = nil
+        accounts[index].googleAccessToken = nil
+        accounts[index].googleRefreshToken = nil
         if pendingSignInAccountID == id {
             pendingSignInAccountID = nil
         }
         if activeAccountID == id {
             activeAccountID = accounts.first(where: { $0.id != id && $0.isSignedIn })?.id ?? id
+        }
+        if !accounts.contains(where: \.isSignedIn) {
+            supabaseSession = nil
         }
         persistToDefaults()
         if !MorphEnvironment.isTestingEnvironment {
@@ -599,11 +608,17 @@ public final class MorphProfileStore: ObservableObject {
     public func removeAccount(_ id: UUID) {
         let removedEmail = accounts.first(where: { $0.id == id })?.email
         accounts.removeAll { $0.id == id }
+        if !MorphEnvironment.isTestingEnvironment {
+            MorphProfileKeychain.delete(service: Self.tokensKeychainService, account: id.uuidString)
+        }
         if pendingSignInAccountID == id {
             pendingSignInAccountID = nil
         }
         if activeAccountID == id {
             activeAccountID = accounts.first(where: \.isSignedIn)?.id ?? accounts.first?.id
+        }
+        if !accounts.contains(where: \.isSignedIn) {
+            supabaseSession = nil
         }
         persistToDefaults()
         if !MorphEnvironment.isTestingEnvironment {
@@ -629,16 +644,50 @@ public final class MorphProfileStore: ObservableObject {
         lastErrorMessage = nil
     }
 
+    internal static func scrubbedAccountsForDefaults(_ accounts: [MorphProfileAccount]) -> [MorphProfileAccount] {
+        accounts.map { account in
+            var copy = account
+            copy.googleAccessToken = nil
+            copy.googleRefreshToken = nil
+            return copy
+        }
+    }
+
     private func loadFromDefaults() {
         let defaults = UserDefaults.standard
+        var needsMigrationPersist = false
+
         if let data = defaults.data(forKey: Self.accountsDefaultsKey),
            let decoded = try? JSONDecoder().decode([MorphProfileAccount].self, from: data) {
-            accounts = decoded.filter { $0.isSignedIn }
+            accounts = decoded.filter { $0.isSignedIn }.map { account in
+                var hydrated = account
+                if hydrated.googleAccessToken != nil || hydrated.googleRefreshToken != nil {
+                    needsMigrationPersist = true
+                }
+                if let tokenData = MorphProfileKeychain.loadData(
+                    service: Self.tokensKeychainService,
+                    account: account.id.uuidString
+                ),
+                   let tokens = try? JSONDecoder().decode(MorphProfileTokens.self, from: tokenData) {
+                    hydrated.googleAccessToken = tokens.googleAccessToken
+                    hydrated.googleRefreshToken = tokens.googleRefreshToken
+                }
+                return hydrated
+            }
         }
-        if let sessionData = defaults.data(forKey: Self.supabaseSessionDefaultsKey),
+
+        if let sessionData = MorphProfileKeychain.loadData(
+            service: Self.supabaseSessionKeychainService,
+            account: Self.supabaseSessionKeychainAccount
+        ),
            let decodedSession = try? JSONDecoder().decode(MorphSupabaseSession.self, from: sessionData) {
             supabaseSession = decodedSession
+        } else if let legacySessionData = defaults.data(forKey: Self.supabaseSessionDefaultsKey),
+                  let decodedSession = try? JSONDecoder().decode(MorphSupabaseSession.self, from: legacySessionData) {
+            supabaseSession = decodedSession
+            needsMigrationPersist = true
         }
+
         if let rawID = defaults.string(forKey: Self.activeAccountDefaultsKey),
            let uuid = UUID(uuidString: rawID),
            accounts.contains(where: { $0.id == uuid }) {
@@ -646,18 +695,139 @@ public final class MorphProfileStore: ObservableObject {
         } else {
             activeAccountID = accounts.first(where: \.isSignedIn)?.id ?? accounts.first?.id
         }
+
+        if needsMigrationPersist {
+            persistToDefaults()
+        }
     }
 
     private func persistToDefaults() {
         guard !MorphEnvironment.isTestingEnvironment else { return }
-        let defaults = UserDefaults.standard
-        if let data = try? JSONEncoder().encode(accounts) {
+        persistToDefaults(
+            defaults: .standard,
+            saveKeychainData: MorphProfileKeychain.saveData,
+            deleteKeychainData: MorphProfileKeychain.delete
+        )
+    }
+
+    internal func persistToDefaults(
+        defaults: UserDefaults,
+        saveKeychainData: (Data, String, String) -> Bool,
+        deleteKeychainData: (String, String) -> Void
+    ) {
+        var accountsForDefaults: [MorphProfileAccount] = []
+        accountsForDefaults.reserveCapacity(accounts.count)
+
+        for account in accounts {
+            let accountKey = account.id.uuidString
+            var copy = account
+
+            if account.isSignedIn,
+               account.googleAccessToken != nil || account.googleRefreshToken != nil {
+                let tokens = MorphProfileTokens(
+                    googleAccessToken: account.googleAccessToken,
+                    googleRefreshToken: account.googleRefreshToken
+                )
+                let savedToKeychain = MorphProfileKeychain.saveAccountTokens(
+                    tokens,
+                    service: Self.tokensKeychainService,
+                    account: accountKey,
+                    saveData: saveKeychainData
+                )
+                if savedToKeychain {
+                    copy.googleAccessToken = nil
+                    copy.googleRefreshToken = nil
+                }
+            } else {
+                deleteKeychainData(Self.tokensKeychainService, accountKey)
+                copy.googleAccessToken = nil
+                copy.googleRefreshToken = nil
+            }
+
+            accountsForDefaults.append(copy)
+        }
+
+        if let data = try? JSONEncoder().encode(accountsForDefaults) {
             defaults.set(data, forKey: Self.accountsDefaultsKey)
         }
+
+        if let supabaseSession,
+           let sessionData = try? JSONEncoder().encode(supabaseSession) {
+            let savedSession = saveKeychainData(
+                sessionData,
+                Self.supabaseSessionKeychainService,
+                Self.supabaseSessionKeychainAccount
+            )
+            if savedSession {
+                defaults.removeObject(forKey: Self.supabaseSessionDefaultsKey)
+            }
+        } else {
+            deleteKeychainData(
+                Self.supabaseSessionKeychainService,
+                Self.supabaseSessionKeychainAccount
+            )
+            defaults.removeObject(forKey: Self.supabaseSessionDefaultsKey)
+        }
+
         if let activeAccountID {
             defaults.set(activeAccountID.uuidString, forKey: Self.activeAccountDefaultsKey)
         } else {
             defaults.removeObject(forKey: Self.activeAccountDefaultsKey)
         }
+    }
+}
+
+internal struct MorphProfileTokens: Codable {
+    let googleAccessToken: String?
+    let googleRefreshToken: String?
+}
+
+internal enum MorphProfileKeychain {
+    @discardableResult
+    static func saveAccountTokens(
+        _ tokens: MorphProfileTokens,
+        service: String,
+        account: String,
+        saveData: (Data, String, String) -> Bool = saveData
+    ) -> Bool {
+        guard let tokenData = try? JSONEncoder().encode(tokens) else { return false }
+        return saveData(tokenData, service, account)
+    }
+
+    @discardableResult
+    static func saveData(_ data: Data, service: String, account: String) -> Bool {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
+        var attributes = query
+        attributes[kSecValueData as String] = data
+        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        return SecItemAdd(attributes as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func loadData(service: String, account: String) -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    static func delete(service: String, account: String) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(query as CFDictionary)
     }
 }

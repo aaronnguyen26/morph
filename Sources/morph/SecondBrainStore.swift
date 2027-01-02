@@ -353,7 +353,24 @@ public final class SecondBrainStore: @unchecked Sendable {
             let data = try Data(contentsOf: storeFileURL)
             memories = try Self.decoder.decode([BrainMemoryEntry].self, from: data)
         } catch {
+            backupCorruptedFileLocked(at: storeFileURL)
             memories = []
+        }
+    }
+
+    private func backupCorruptedFileLocked(at url: URL) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        let stem = url.deletingPathExtension().lastPathComponent
+        let ext = url.pathExtension.isEmpty ? "json" : url.pathExtension
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1000)
+        let uniqueSuffix = UUID().uuidString.prefix(8).lowercased()
+        let backupURL = url.deletingLastPathComponent()
+            .appendingPathComponent("\(stem).corrupt.\(timestamp)-\(uniqueSuffix).\(ext)")
+        do {
+            try fm.moveItem(at: url, to: backupURL)
+        } catch {
+            try? fm.copyItem(at: url, to: backupURL)
         }
     }
 

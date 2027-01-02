@@ -441,7 +441,8 @@ public final class AgentRunner: ObservableObject {
         toolExecutor: ToolExecutor? = nil,
         backend: (any LocalModelBackend)? = nil,
         launcher: MuseLauncher = .shared,
-        eventBus: ExecutionEventBus = ExecutionEventBus()
+        eventBus: ExecutionEventBus = ExecutionEventBus(),
+        registerIdleShutdownHandler: Bool = true
     ) {
         self.injectedClient = client
         self.injectedBackend = backend
@@ -468,11 +469,13 @@ public final class AgentRunner: ObservableObject {
                 allowUserDesktop: allowUserDesktop
             )
         }
-        Task { [weak self] in
-            guard let runner = self else { return }
-            await launcher.setOnIdleShutdown { [weak runner] in
-                Task { @MainActor [weak runner] in
-                    runner?.handleLauncherIdleShutdown()
+        if registerIdleShutdownHandler {
+            Task { [weak self] in
+                guard let runner = self else { return }
+                await launcher.setOnIdleShutdown { [weak runner] in
+                    Task { @MainActor [weak runner] in
+                        runner?.handleLauncherIdleShutdown()
+                    }
                 }
             }
         }
@@ -741,8 +744,29 @@ public final class AgentRunner: ObservableObject {
     }
 
     private func waitForUserSignIn() async -> Bool {
-        await withCheckedContinuation { continuation in
-            self.signInContinuation = continuation
+        if Task.isCancelled {
+            isAwaitingSignIn = false
+            return false
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    isAwaitingSignIn = false
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.signInContinuation = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let continuation = self.signInContinuation else {
+                    self?.isAwaitingSignIn = false
+                    return
+                }
+                self.signInContinuation = nil
+                self.isAwaitingSignIn = false
+                continuation.resume(returning: false)
+            }
         }
     }
 
@@ -826,7 +850,8 @@ public final class AgentRunner: ObservableObject {
             toolExecutor: workerExecutor,
             backend: injectedBackend ?? activeBackend,
             launcher: launcher,
-            eventBus: eventBus
+            eventBus: eventBus,
+            registerIdleShutdownHandler: false
         )
         childRunner.activeBackend = self.activeBackend
         childRunner.selectedModel = self.selectedModel
@@ -1023,6 +1048,10 @@ public final class AgentRunner: ObservableObject {
         }
         let memoryContext = brainStore.formattedContextBlock(for: goal, limit: 3)
         let activeMode = isCurrentRootRun() ? taskExecutionMode : TaskClassifier.classify(goal: goal)
+        let playbook = PStackPlaybookRouter.route(goal: goal, executionMode: activeMode)
+        if isCurrentRootRun() && planSteps.isEmpty {
+            planSteps = playbook.initialPlanSteps
+        }
         let basePrompt = Self.systemPrompt(allowUserDesktop: allowUserDesktop)
         let modeLine: String = {
             let baseMode: String
@@ -1034,15 +1063,16 @@ public final class AgentRunner: ObservableObject {
             case .virtualComputer:
                 baseMode = "[Task mode: Virtual Computer — use Virtual Computer tools as needed and summarize observed results in the Answer section]"
             }
+            let combined = "\(baseMode)\n\(playbook.compactDirective)"
             switch effortLevel {
             case .low:
-                return "\(baseMode)\n[Effort: Low — respond concisely without unnecessary steps]"
+                return "\(combined)\n[Effort: Low — respond concisely without unnecessary steps]"
             case .medium:
-                return baseMode
+                return combined
             case .high:
-                return "\(baseMode)\n[Effort: High — reason deeply and verify results]"
+                return "\(combined)\n[Effort: High — reason deeply and verify results]"
             case .max:
-                return "\(baseMode)\n[Effort: Max — perform exhaustive multi-step verification]"
+                return "\(combined)\n[Effort: Max — perform exhaustive multi-step verification]"
             }
         }()
         let accountContext: String? = {
@@ -1081,6 +1111,7 @@ public final class AgentRunner: ObservableObject {
         var lastToolCallName: String?
         var lastToolCallArgs: [String: JSONValue]?
         var consecutiveIdenticalCalls = 0
+        var recentToolSignatures: [ToolCallSignature] = []
         var consecutiveFailureCount = 0
         var failedToolsBySignature: [String: Int] = [:]
         var latestPlanSnapshot: String?
@@ -1339,8 +1370,35 @@ public final class AgentRunner: ObservableObject {
                     consecutiveIdenticalCalls = 1
                 }
 
+                recentToolSignatures.append(ToolCallSignature(name: toolName, args: args))
+                if recentToolSignatures.count > 12 {
+                    recentToolSignatures.removeFirst(recentToolSignatures.count - 12)
+                }
+                let detectedCycle = Self.detectToolCallCycle(in: recentToolSignatures)
+
                 if consecutiveIdenticalCalls >= Self.identicalCallStopThreshold {
                     let loopMsg = "Stopped after repeating identical tool call `\(toolName)` \(consecutiveIdenticalCalls) times consecutively without progress. Review the tool steps above for observed results."
+                    if isCurrentRootRun() {
+                        finalAnswer = loopMsg
+                        brainStore.recordTaskOutcome(
+                            goal: goal,
+                            outcome: loopMsg,
+                            success: false,
+                            stepCount: stepCounter,
+                            toolsUsed: toolsUsed
+                        )
+                    }
+                    return LoopOutcome(
+                        finalAnswer: loopMsg,
+                        errorMessage: nil,
+                        stepCount: stepCounter,
+                        verified: !evidenceLedger.hasPendingUnverifiedMutation && evidenceLedger.verifiedObservationCount > 0,
+                        hitStepLimit: false
+                    )
+                }
+
+                if let cycle = detectedCycle, cycle.repetitions >= Self.identicalCallStopThreshold {
+                    let loopMsg = "Stopped after repeating a \(cycle.period)-tool call cycle (\(cycle.repetitions) times) without progress. Review the tool steps above for observed results."
                     if isCurrentRootRun() {
                         finalAnswer = loopMsg
                         brainStore.recordTaskOutcome(
@@ -1530,7 +1588,9 @@ public final class AgentRunner: ObservableObject {
                                     return await self.executeClioWorker(context: context, depth: depth + 1, effortLevel: effortLevel)
                                 }
                             )
-                            let allVerified = outcome.results.allSatisfy { $0.status == .completed || $0.status == .skipped }
+                            let allVerified = outcome.results.allSatisfy {
+                                $0.status == .skipped || ($0.status == .completed && $0.verified)
+                            }
                             subOutcome = LoopOutcome(
                                 finalAnswer: outcome.summary,
                                 errorMessage: outcome.succeeded ? nil : outcome.summary,
@@ -1581,10 +1641,20 @@ public final class AgentRunner: ObservableObject {
                             yieldPanelForGUIInteraction()
                         }
                     }
-                    if isRoot && (AgentToolRegistry.nocaToolNames.contains(toolName) || toolName.hasPrefix("browser_")) {
-                        MorphSandboxBrowser.shared.liveStatusText = stepSummary
+                    let nodePaths = MorphMiniComputer.paths(at: nil)
+                    if let boundaryError = PStackBoundaryValidator.validateToolCall(
+                        name: toolName,
+                        arguments: args,
+                        workspaceRoot: nodePaths.homeURL,
+                        baseDirectory: nodePaths.workspaceURL
+                    ) {
+                        result = AgentToolResult(success: false, output: boundaryError)
+                    } else {
+                        if isRoot && (AgentToolRegistry.nocaToolNames.contains(toolName) || toolName.hasPrefix("browser_")) {
+                            MorphSandboxBrowser.shared.liveStatusText = stepSummary
+                        }
+                        result = await toolExecutor(toolName, args)
                     }
-                    result = await toolExecutor(toolName, args)
                 }
 
                 let elapsedMs = elapsedMsOverride ?? max(0, Int(Date().timeIntervalSince(startTime) * 1000))
@@ -1744,6 +1814,8 @@ public final class AgentRunner: ObservableObject {
 
                 if consecutiveIdenticalCalls == Self.identicalCallNudgeThreshold {
                     pendingIdenticalCallNudge = "You have called `\(toolName)` with identical arguments \(consecutiveIdenticalCalls) times consecutively. Try a different tool or arguments, or summarize what you have observed and conclude."
+                } else if let cycle = detectedCycle, cycle.repetitions == Self.identicalCallNudgeThreshold {
+                    pendingIdenticalCallNudge = "You have repeated a \(cycle.period)-tool call cycle \(cycle.repetitions) times consecutively without progress. Try a different approach, or summarize what you have observed and conclude."
                 }
             }
 
@@ -1849,6 +1921,10 @@ public final class AgentRunner: ObservableObject {
         argumentsSummary: String,
         reason: String
     ) async -> Bool {
+        if Task.isCancelled {
+            pendingApproval = nil
+            return false
+        }
         if !MorphEnvironment.isTestingEnvironment && didYieldPanelForGUI {
             didYieldPanelForGUI = false
             if let controller = MorphController.shared, controller.isAgentPopupOpen {
@@ -1861,13 +1937,25 @@ public final class AgentRunner: ObservableObject {
             reason: reason
         )
 
-        return await withCheckedContinuation { continuation in
-            if Task.isCancelled {
-                pendingApproval = nil
-                continuation.resume(returning: false)
-                return
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    pendingApproval = nil
+                    continuation.resume(returning: false)
+                    return
+                }
+                self.approvalContinuation = continuation
             }
-            self.approvalContinuation = continuation
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, let continuation = self.approvalContinuation else {
+                    self?.pendingApproval = nil
+                    return
+                }
+                self.approvalContinuation = nil
+                self.pendingApproval = nil
+                continuation.resume(returning: false)
+            }
         }
     }
 
@@ -2002,9 +2090,131 @@ public final class AgentRunner: ObservableObject {
         }
     }
 
+    public struct ToolCallSignature: Equatable, Sendable {
+        public let name: String
+        public let args: [String: JSONValue]
+
+        public init(name: String, args: [String: JSONValue]) {
+            self.name = name
+            self.args = args
+        }
+    }
+
+    public static func detectToolCallCycle(in history: [ToolCallSignature]) -> (period: Int, repetitions: Int)? {
+        let maxPeriod = min(6, history.count / 2)
+        guard maxPeriod >= 2 else { return nil }
+        for period in 2...maxPeriod {
+            let unit = Array(history.suffix(period))
+            if Set(unit.map(\.name)).count == 1 && unit.allSatisfy({ $0.args == unit[0].args }) {
+                continue
+            }
+            var reps = 1
+            var idx = history.count - period * 2
+            while idx >= 0 {
+                let slice = Array(history[idx..<(idx + period)])
+                if slice == unit {
+                    reps += 1
+                    idx -= period
+                } else {
+                    break
+                }
+            }
+            if reps >= 2 {
+                return (period, reps)
+            }
+        }
+        return nil
+    }
+
+    private static func splitShellSegmentsOutsideQuotes(_ command: String) -> [String]? {
+        var segments: [String] = []
+        var current = ""
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var escaped = false
+
+        let chars = Array(command)
+        var i = 0
+        while i < chars.count {
+            let ch = chars[i]
+
+            if escaped {
+                current.append(ch)
+                escaped = false
+                i += 1
+                continue
+            }
+
+            if !inSingleQuote && ch == "\\" {
+                current.append(ch)
+                escaped = true
+                i += 1
+                continue
+            }
+
+            if ch == "'" && !inDoubleQuote {
+                inSingleQuote.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+
+            if ch == "\"" && !inSingleQuote {
+                inDoubleQuote.toggle()
+                current.append(ch)
+                i += 1
+                continue
+            }
+
+            if !inSingleQuote && !inDoubleQuote {
+                if ch == "\n" || ch == ";" {
+                    let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { segments.append(trimmed) }
+                    current = ""
+                    i += 1
+                    continue
+                }
+                if ch == "&" {
+                    let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { segments.append(trimmed) }
+                    current = ""
+                    i += (i + 1 < chars.count && chars[i + 1] == "&") ? 2 : 1
+                    continue
+                }
+                if ch == "|" {
+                    let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { segments.append(trimmed) }
+                    current = ""
+                    i += (i + 1 < chars.count && chars[i + 1] == "|") ? 2 : 1
+                    continue
+                }
+            }
+
+            current.append(ch)
+            i += 1
+        }
+
+        if inSingleQuote || inDoubleQuote {
+            return nil
+        }
+
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            segments.append(trimmed)
+        }
+        return segments
+    }
+
     public static func isReadOnlyShellCommand(_ command: String) -> Bool {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
+
+        if trimmed.contains("$(")
+            || trimmed.contains("`")
+            || trimmed.contains("<(")
+            || trimmed.contains(">(") {
+            return false
+        }
 
         let sanitizedForStderr = trimmed.replacingOccurrences(of: "2>&1", with: "")
         if sanitizedForStderr.contains(">") {
@@ -2030,23 +2240,20 @@ public final class AgentRunner: ObservableObject {
             "cd", "ls", "pwd", "echo", "printf", "cat", "head", "tail",
             "grep", "egrep", "fgrep", "rg", "find", "which", "whereis",
             "whoami", "id", "uname", "date", "ps", "pgrep", "uptime",
-            "df", "du", "env", "printenv", "wc", "stat", "file",
+            "df", "du", "printenv", "wc", "stat", "file",
             "readlink", "realpath", "basename", "dirname", "sw_vers",
-            "sysctl", "pbpaste", "mdfind", "mdls", "lsof", "ifconfig",
-            "pmset", "ioreg", "system_profiler"
+            "sysctl", "pbpaste", "mdfind", "mdls", "lsof",
+            "ioreg", "system_profiler"
         ]
 
-        let segments = trimmed
-            .components(separatedBy: CharacterSet(charactersIn: ";|\n"))
-            .flatMap { $0.components(separatedBy: "&&") }
-            .flatMap { $0.components(separatedBy: "||") }
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-
-        guard !segments.isEmpty else { return false }
+        guard let segments = splitShellSegmentsOutsideQuotes(sanitizedForStderr),
+              !segments.isEmpty else {
+            return false
+        }
 
         for segment in segments {
-            let parts = segment.split(whereSeparator: { $0.isWhitespace }).map { String($0).lowercased() }
+            let rawParts = segment.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let parts = rawParts.map { $0.lowercased() }
             guard let first = parts.first else { return false }
 
             if first == "find" {
@@ -2057,15 +2264,71 @@ public final class AgentRunner: ObservableObject {
                 continue
             }
 
+            if first == "pmset" {
+                guard parts.count >= 2, parts[1] == "-g" else {
+                    return false
+                }
+                continue
+            }
+
+            if first == "ifconfig" {
+                let mutatingIfconfigTokens: Set<String> = [
+                    "down", "up", "inet", "inet6", "ether", "mtu", "alias", "-alias",
+                    "delete", "create", "destroy", "add", "remove"
+                ]
+                if parts.dropFirst().contains(where: { mutatingIfconfigTokens.contains($0) }) {
+                    return false
+                }
+                continue
+            }
+
+            if first == "rg" {
+                for arg in parts.dropFirst() {
+                    if arg == "--" { break }
+                    if arg == "--pre" || arg.hasPrefix("--pre=")
+                        || arg == "--pre-glob" || arg.hasPrefix("--pre-glob=") {
+                        return false
+                    }
+                }
+                continue
+            }
+
+            if first == "sysctl" {
+                for arg in parts.dropFirst() {
+                    if arg == "-w" || (arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains("w")) {
+                        return false
+                    }
+                    if !arg.hasPrefix("-") && arg.contains("=") {
+                        return false
+                    }
+                }
+                continue
+            }
+
             if readOnlyPrefixes.contains(first) {
                 continue
             }
 
-            if first == "git", parts.count >= 2 {
+            if first == "git", rawParts.count >= 2 {
+                let dangerousGitFlags = ["--exec-path", "--upload-pack", "--receive-pack"]
+                for rawArg in rawParts.dropFirst() {
+                    let lowerArg = rawArg.lowercased()
+                    if dangerousGitFlags.contains(where: { lowerArg == $0 || lowerArg.hasPrefix("\($0)=") }) {
+                        return false
+                    }
+                    if rawArg == "-c" || rawArg.hasPrefix("-c=") {
+                        return false
+                    }
+                }
+
                 var idx = 1
-                while idx < parts.count {
-                    let arg = parts[idx]
-                    if arg == "-c" || arg == "--git-dir" || arg == "--work-tree" {
+                let valueFlags: Set<String> = ["-C", "--git-dir", "--work-tree", "--namespace"]
+                while idx < rawParts.count {
+                    let arg = rawParts[idx]
+                    if arg == "-c" || arg.hasPrefix("-c=") || (arg.hasPrefix("-c") && arg.count > 2) {
+                        return false
+                    }
+                    if valueFlags.contains(arg) {
                         idx += 2
                         continue
                     }
@@ -2075,11 +2338,21 @@ public final class AgentRunner: ObservableObject {
                     }
                     break
                 }
-                if idx < parts.count {
-                    let sub = parts[idx]
-                    let readOnlyGit: Set<String> = ["status", "log", "diff", "branch", "show", "rev-parse", "ls-files", "describe", "tag"]
-                    if readOnlyGit.contains(sub) { continue }
+                guard idx < rawParts.count else { return false }
+                let sub = rawParts[idx].lowercased()
+                let readOnlyGit: Set<String> = ["status", "log", "diff", "branch", "show", "rev-parse", "ls-files", "describe", "tag"]
+                guard readOnlyGit.contains(sub) else { return false }
+                let rawRemaining = Array(rawParts[(idx + 1)...])
+                let remaining = rawRemaining.map { $0.lowercased() }
+                if remaining.contains(where: { $0 == "--output" || $0.hasPrefix("--output=") }) {
+                    return false
                 }
+                if sub == "branch" || sub == "tag" {
+                    if !isReadOnlyGitBranchOrTagArgs(subcommand: sub, args: rawRemaining) {
+                        return false
+                    }
+                }
+                continue
             }
 
             if first == "defaults", parts.count >= 2 {
@@ -2100,6 +2373,69 @@ public final class AgentRunner: ObservableObject {
             return false
         }
 
+        return true
+    }
+
+    private static func isReadOnlyGitBranchOrTagArgs(subcommand: String, args: [String]) -> Bool {
+        let sharedValueFlags: Set<String> = [
+            "--contains", "--no-contains", "--merged", "--no-merged",
+            "--points-at", "--sort", "--format", "--color", "--abbrev", "--column"
+        ]
+        let branchNoValueFlags: Set<String> = [
+            "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose",
+            "--show-current", "--no-color", "--no-abbrev", "--no-column",
+            "-i", "--ignore-case"
+        ]
+        let tagNoValueFlags: Set<String> = [
+            "-i", "--ignore-case", "--no-column", "--no-color", "-n"
+        ]
+        let listFlags: Set<String> = ["-l", "--list"]
+
+        var listMode = false
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            let lower = arg.lowercased()
+
+            if listFlags.contains(lower) {
+                listMode = true
+                idx += 1
+                continue
+            }
+
+            if subcommand == "branch" && branchNoValueFlags.contains(lower) {
+                idx += 1
+                continue
+            }
+
+            if subcommand == "tag" && (tagNoValueFlags.contains(lower) || lower.range(of: #"^-n\d+$"#, options: .regularExpression) != nil) {
+                idx += 1
+                continue
+            }
+
+            if sharedValueFlags.contains(lower) {
+                if idx + 1 < args.count && !args[idx + 1].hasPrefix("-") {
+                    idx += 2
+                } else {
+                    idx += 1
+                }
+                continue
+            }
+
+            if sharedValueFlags.contains(where: { lower.hasPrefix("\($0)=") }) {
+                idx += 1
+                continue
+            }
+
+            if arg.hasPrefix("-") {
+                return false
+            }
+
+            if !listMode {
+                return false
+            }
+            idx += 1
+        }
         return true
     }
 
@@ -2361,7 +2697,13 @@ public final class AgentRunner: ObservableObject {
             while tailStart < messages.count && messages[tailStart].role == "tool" {
                 tailStart += 1
             }
-            if tailStart > keepHead && tailStart <= messages.count {
+            if tailStart >= messages.count {
+                tailStart = messages.count - 1
+                while tailStart > keepHead && messages[tailStart].role == "tool" {
+                    tailStart -= 1
+                }
+            }
+            if tailStart > keepHead && tailStart < messages.count {
                 messages.removeSubrange(keepHead..<tailStart)
             }
         }
@@ -2545,7 +2887,7 @@ public final class AgentRunner: ObservableObject {
             2. Plan multi-step web tasks step-by-step. `noca_open`, `noca_click`, `noca_type`, `noca_scroll`, and `noca_key` already return `[observation_id: obs-N]` and compact `[idx]` elements, so do NOT call `noca_observe` redundantly unless you need more elements or a screenshot.
             3. Scroll (`noca_scroll`) when controls are offscreen, retry with ARIA label/CSS/visible text on selector miss, type directly into `contenteditable` editors via `noca_type`, and use `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout matters.
             4. Sign-in walls (`NEEDS_SIGN_IN`) pause automatically for the user to sign in inside Morph's Virtual Computer and resume autonomously once authenticated.
-            5. After any mutating action, verify once with a read-only check before concluding. Never invent output; cite only observed tool results and keep your final answer terse.
+            5. After any mutating action, verify once with a read-only check before concluding. Name the data shape first, fix root causes, never invent output, and keep your final answer terse and unslopped.
             6. When the user asks for a chart, graph, plot, trend, breakdown, or visual comparison, include a fenced ```chart JSON block with `type` (`"bar"`, `"line"`, `"area"`, `"pie"`, or `"donut"`), `title`, optional `xLabel`/`yLabel`/`unit`, and either `data` (`[{"label": "...", "value": 123}]`) or `series` (`[{"name": "...", "points": [{"label": "...", "value": 123}]}]`) so Morph renders a native visual chart directly in the UI. If you save or reference a local image file, embed it in the Answer with `![description](file:///absolute/path.png)`.
             """
         }
@@ -2582,7 +2924,7 @@ public final class AgentRunner: ObservableObject {
         3. When controls are offscreen, check scroll metrics and call `noca_scroll`. On selector miss, retry with ARIA label, CSS selector, or visible text—never repeat identical calls.
         4. Type directly into `contenteditable` editors (e.g. email compose bodies) via `noca_type`, and call `noca_snapshot` (or `noca_observe` with `include_screenshot: true`) when visual layout or icon disambiguation matters.
         5. After any mutating action, verify once with a read-only Virtual Computer check (`noca_observe`, `noca_file_read`, `noca_file_list`, or `noca_clipboard_read`) before concluding.
-        6. Never invent output; cite only observed tool results and keep your final answer terse.
+        6. Name the data shape first, fix root causes, never invent output, and keep your final answer terse and unslopped.
         7. When the user asks for a chart, graph, plot, trend, breakdown, or visual comparison, include a fenced ```chart JSON block with `type` (`"bar"`, `"line"`, `"area"`, `"pie"`, or `"donut"`), `title`, optional `xLabel`/`yLabel`/`unit`, and either `data` (`[{"label": "...", "value": 123}]`) or `series` (`[{"name": "...", "points": [{"label": "...", "value": 123}]}]`) so Morph renders a native visual chart directly in the UI. If you save or reference a local image file, embed it in the Answer with `![description](file:///absolute/path.png)`.
         """
     }

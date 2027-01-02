@@ -16,6 +16,10 @@ public struct SpotlightAnchor: Codable, Equatable, Sendable {
         self.x = x
         self.top = top
     }
+
+    public var isFinite: Bool {
+        x.isFinite && top.isFinite
+    }
 }
 
 /// A concise, non-technical quick workflow chip shown in the idle Spotlight bar.
@@ -73,8 +77,11 @@ public final class NotchModel: ObservableObject {
     @Published public var selectedWorkflowID: String?
     @Published public var autoHideOnSubmit: Bool = false {
         didSet {
-            guard !MorphEnvironment.isTestingEnvironment else { return }
-            UserDefaults.standard.set(autoHideOnSubmit, forKey: Self.autoHideOnSubmitDefaultsKey)
+            guard !isSyncingAutoHideFromDefaults,
+                  let userDefaults,
+                  autoHideOnSubmit != oldValue,
+                  userDefaults.bool(forKey: Self.autoHideOnSubmitDefaultsKey) != autoHideOnSubmit else { return }
+            userDefaults.set(autoHideOnSubmit, forKey: Self.autoHideOnSubmitDefaultsKey)
         }
     }
     @Published public var theme: MorphTheme = MorphTheme.shared
@@ -104,10 +111,14 @@ public final class NotchModel: ObservableObject {
     private static let spotlightAnchorDefaultsKey = "com.morph.spotlight.anchor"
     private static let autoHideOnSubmitDefaultsKey = "morph.autoHideOnSubmit"
 
+    private let userDefaults: UserDefaults?
+    private var isSyncingAutoHideFromDefaults = false
+
     /// The current anchor, read by the controller when positioning the panel.
     public var spotlightAnchorValue: SpotlightAnchor? { spotlightAnchor }
 
-    public init() {
+    public init(userDefaults: UserDefaults? = MorphEnvironment.isTestingEnvironment ? nil : .standard) {
+        self.userDefaults = userDefaults
         bindActiveRunnerObjectWillChange()
 
         theme.objectWillChange
@@ -122,27 +133,52 @@ public final class NotchModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        conversationStore.$conversations
+            .sink { [weak self] conversations in
+                self?.pruneRunners(keeping: Set(conversations.map(\.id)))
+            }
+            .store(in: &cancellables)
+
         // Restore a previously dragged position and auto-hide preference.
-        // Suppressed in the test harness so tests start from a clean baseline.
-        if !MorphEnvironment.isTestingEnvironment {
-            autoHideOnSubmit = UserDefaults.standard.bool(forKey: Self.autoHideOnSubmitDefaultsKey)
-            if let data = UserDefaults.standard.data(forKey: Self.spotlightAnchorDefaultsKey),
-               let anchor = try? JSONDecoder().decode(SpotlightAnchor.self, from: data) {
+        // Suppressed in the test harness by default so tests start from a clean baseline.
+        if let userDefaults = self.userDefaults {
+            syncAutoHideOnSubmitFromDefaults(userDefaults)
+            if let data = userDefaults.data(forKey: Self.spotlightAnchorDefaultsKey),
+               let anchor = try? JSONDecoder().decode(SpotlightAnchor.self, from: data),
+               anchor.isFinite {
                 spotlightAnchor = anchor
             }
+            NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification, object: userDefaults)
+                .receive(on: RunLoop.main)
+                .sink { [weak self] _ in
+                    self?.syncAutoHideOnSubmitFromDefaults(userDefaults)
+                }
+                .store(in: &cancellables)
         }
     }
 
-    /// Sets the bar's anchor and (outside the test harness) persists it to `UserDefaults`.
+    public func syncAutoHideOnSubmitFromDefaults(_ defaults: UserDefaults? = nil) {
+        guard let targetDefaults = defaults ?? userDefaults else { return }
+        let stored = targetDefaults.bool(forKey: Self.autoHideOnSubmitDefaultsKey)
+        guard autoHideOnSubmit != stored else { return }
+        isSyncingAutoHideFromDefaults = true
+        defer { isSyncingAutoHideFromDefaults = false }
+        autoHideOnSubmit = stored
+    }
+
+    /// Sets the bar's anchor and (when a `UserDefaults` store is configured) persists it.
     /// The in-memory value is always updated so callers in tests still observe it.
     public func setSpotlightAnchor(_ anchor: SpotlightAnchor?) {
+        if let anchor, !anchor.isFinite {
+            return
+        }
         spotlightAnchor = anchor
-        guard !MorphEnvironment.isTestingEnvironment else { return }
+        guard let userDefaults else { return }
         if let anchor = anchor,
            let data = try? JSONEncoder().encode(anchor) {
-            UserDefaults.standard.set(data, forKey: Self.spotlightAnchorDefaultsKey)
+            userDefaults.set(data, forKey: Self.spotlightAnchorDefaultsKey)
         } else {
-            UserDefaults.standard.removeObject(forKey: Self.spotlightAnchorDefaultsKey)
+            userDefaults.removeObject(forKey: Self.spotlightAnchorDefaultsKey)
         }
     }
 
@@ -292,7 +328,18 @@ public final class NotchModel: ObservableObject {
                 agentRunner = existing
                 return
             }
+            existing.cancel()
         }
+
+        let priorConversationIDs = runnersByConversationID.compactMap { id, runner in
+            (id != conversationID && runner === agentRunner) ? id : nil
+        }
+        for priorID in priorConversationIDs {
+            runnersByConversationID.removeValue(forKey: priorID)
+            runnerCompletionObservers.removeValue(forKey: priorID)?.cancel()
+        }
+
+        runnerCompletionObservers.removeValue(forKey: conversationID)?.cancel()
         runnersByConversationID[conversationID] = agentRunner
         observeRunnerCompletion(agentRunner, conversationID: conversationID)
     }
@@ -307,6 +354,32 @@ public final class NotchModel: ObservableObject {
 
     public func detachToIdleRunner() {
         agentRunner = makeInheritedRunner()
+    }
+
+    internal var runnerCompletionObserverIDs: Set<UUID> {
+        Set(runnerCompletionObservers.keys)
+    }
+
+    public func pruneRunners(keeping activeIDs: Set<UUID>) {
+        let staleIDs = Set(runnersByConversationID.keys)
+            .union(runnerCompletionObservers.keys)
+            .subtracting(activeIDs)
+        guard !staleIDs.isEmpty else { return }
+
+        var detachedActiveRunner = false
+        for id in staleIDs {
+            if let runner = runnersByConversationID.removeValue(forKey: id) {
+                runner.cancel()
+                if runner === agentRunner {
+                    detachedActiveRunner = true
+                }
+            }
+            runnerCompletionObservers.removeValue(forKey: id)?.cancel()
+        }
+
+        if detachedActiveRunner {
+            detachToIdleRunner()
+        }
     }
 
     private func makeInheritedRunner() -> AgentRunner {
@@ -340,23 +413,39 @@ public final class NotchModel: ObservableObject {
                 let previouslyRunning = wasRunning
                 wasRunning = isRunning
                 guard previouslyRunning && !isRunning, let self, let runner else { return }
-                guard let answer = runner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !answer.isEmpty else {
-                    return
+                if let answer = runner.finalAnswer?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !answer.isEmpty {
+                    let stepCount = runner.steps.count
+                    let summary: String?
+                    if stepCount > 0 {
+                        let durationText = runner.lastDurationSeconds.map { String(format: "%.1fs", $0) }
+                        summary = durationText.map { "Completed \(stepCount) steps · \($0)" } ?? "Completed \(stepCount) steps"
+                    } else {
+                        summary = nil
+                    }
+                    self.conversationStore.appendAssistantTurn(
+                        answer,
+                        stepSummary: summary,
+                        conversationID: conversationID
+                    )
                 }
-                let stepCount = runner.steps.count
-                let summary: String?
-                if stepCount > 0 {
-                    let durationText = runner.lastDurationSeconds.map { String(format: "%.1fs", $0) }
-                    summary = durationText.map { "Completed \(stepCount) steps · \($0)" } ?? "Completed \(stepCount) steps"
+
+                guard runner !== self.agentRunner else { return }
+                let error = runner.errorMessage
+                let wasCancelled = error == "Cancelled."
+                guard !wasCancelled else { return }
+
+                self.hasUnreadCompletion = true
+                if let error, !error.isEmpty {
+                    MorphNotificationManager.shared.notifyTaskFailed(error: error)
                 } else {
-                    summary = nil
+                    let summary = runner.finalAnswer ?? "Your task is ready to view."
+                    MorphNotificationManager.shared.notifyTaskCompleted(
+                        summary: summary,
+                        durationSeconds: runner.lastDurationSeconds,
+                        stepCount: runner.steps.count
+                    )
                 }
-                self.conversationStore.appendAssistantTurn(
-                    answer,
-                    stepSummary: summary,
-                    conversationID: conversationID
-                )
             }
     }
 }

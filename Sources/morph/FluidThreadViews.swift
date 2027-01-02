@@ -1927,7 +1927,6 @@ struct FluidSettingsView: View {
     @ObservedObject var model: NotchModel
     @ObservedObject var agentRunner: AgentRunner
     @ObservedObject private var theme = MorphTheme.shared
-    @AppStorage("morph.autoHideOnSubmit") private var autoHideOnSubmit: Bool = false
     @AppStorage("morph.completionNotificationsEnabled") private var completionNotificationsEnabled: Bool = true
 
     let onBack: () -> Void
@@ -2020,7 +2019,7 @@ struct FluidSettingsView: View {
                             icon: "eye.slash",
                             title: "Auto-Hide on Submit",
                             subtitle: "Collapse island after sending a prompt",
-                            isOn: $autoHideOnSubmit
+                            isOn: $model.autoHideOnSubmit
                         )
                     }
 

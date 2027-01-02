@@ -515,12 +515,25 @@ public struct MuseBackend: LocalModelBackend {
         var pendingToolResultBlocks: [[String: Any]] = []
         var generatedCounter = 0
 
+        func appendMergedUserTurn(blocks newBlocks: [[String: Any]]) {
+            if let lastRole = anthropicMessages.last?["role"] as? String, lastRole == "user" {
+                let lastIndex = anthropicMessages.count - 1
+                var merged: [[String: Any]] = []
+                if let existingBlocks = anthropicMessages[lastIndex]["content"] as? [[String: Any]] {
+                    merged.append(contentsOf: existingBlocks)
+                } else if let existingText = anthropicMessages[lastIndex]["content"] as? String, !existingText.isEmpty {
+                    merged.append(["type": "text", "text": existingText])
+                }
+                merged.append(contentsOf: newBlocks)
+                anthropicMessages[lastIndex]["content"] = merged
+            } else {
+                anthropicMessages.append(["role": "user", "content": newBlocks])
+            }
+        }
+
         func flushPendingToolResults() {
             guard !pendingToolResultBlocks.isEmpty else { return }
-            anthropicMessages.append([
-                "role": "user",
-                "content": pendingToolResultBlocks
-            ])
+            appendMergedUserTurn(blocks: pendingToolResultBlocks)
             pendingToolResultBlocks.removeAll(keepingCapacity: true)
         }
 
@@ -533,6 +546,7 @@ public struct MuseBackend: LocalModelBackend {
 
             case "assistant":
                 flushPendingToolResults()
+                pendingToolUseIDs.removeAll(keepingCapacity: true)
                 var blocks: [[String: Any]] = []
                 if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     blocks.append(["type": "text", "text": message.content])
@@ -573,23 +587,27 @@ public struct MuseBackend: LocalModelBackend {
                 ])
 
             default: // "user" and anything else
+                pendingToolUseIDs.removeAll(keepingCapacity: true)
                 let imgBlocks = imageContentBlocks(from: message.images)
                 if !pendingToolResultBlocks.isEmpty {
-                    // Maintain strict role alternation by appending any trailing user content
-                    // into the same `user` turn as the pending `tool_result` blocks.
                     var combined = pendingToolResultBlocks
                     pendingToolResultBlocks.removeAll(keepingCapacity: true)
                     combined.append(contentsOf: imgBlocks)
                     if !message.content.isEmpty {
                         combined.append(["type": "text", "text": message.content])
                     }
-                    anthropicMessages.append(["role": "user", "content": combined])
+                    appendMergedUserTurn(blocks: combined)
                 } else if !imgBlocks.isEmpty {
                     var blocks: [[String: Any]] = imgBlocks
                     if !message.content.isEmpty {
                         blocks.append(["type": "text", "text": message.content])
                     }
-                    anthropicMessages.append(["role": "user", "content": blocks])
+                    appendMergedUserTurn(blocks: blocks)
+                } else if let lastRole = anthropicMessages.last?["role"] as? String, lastRole == "user" {
+                    let blocks: [[String: Any]] = message.content.isEmpty
+                        ? []
+                        : [["type": "text", "text": message.content]]
+                    appendMergedUserTurn(blocks: blocks)
                 } else {
                     anthropicMessages.append(["role": "user", "content": message.content])
                 }

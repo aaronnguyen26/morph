@@ -111,15 +111,19 @@ public final class MorphGoogleWorkspaceClient: Sendable {
 
         var summaries: [String] = []
         for msg in messages.prefix(10) {
-            guard let id = msg["id"] as? String else { continue }
-            var detailComponents = URLComponents(string: "https://gmail.googleapis.com/gmail/v1/users/me/messages/\(id)")!
+            guard let id = msg["id"] as? String,
+                  Self.isValidGmailMessageID(id),
+                  var detailComponents = URLComponents(string: "https://gmail.googleapis.com/gmail/v1/users/me/messages/\(id)") else {
+                continue
+            }
             detailComponents.queryItems = [
                 URLQueryItem(name: "format", value: "metadata"),
                 URLQueryItem(name: "metadataHeaders", value: "Subject"),
                 URLQueryItem(name: "metadataHeaders", value: "From"),
                 URLQueryItem(name: "metadataHeaders", value: "Date")
             ]
-            var detailReq = URLRequest(url: detailComponents.url!)
+            guard let detailURL = detailComponents.url else { continue }
+            var detailReq = URLRequest(url: detailURL)
             detailReq.httpMethod = "GET"
             detailReq.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
             guard let (detailData, detailResp) = try? await transport(detailReq),
@@ -158,7 +162,7 @@ public final class MorphGoogleWorkspaceClient: Sendable {
             URLQueryItem(name: "fields", value: "files(id,name,mimeType,modifiedTime,webViewLink)")
         ]
         if let query = query?.trimmingCharacters(in: .whitespacesAndNewlines), !query.isEmpty {
-            let escaped = query.replacingOccurrences(of: "'", with: "\\'")
+            let escaped = Self.escapeDriveQueryLiteral(query)
             items.append(URLQueryItem(name: "q", value: "name contains '\(escaped)' and trashed = false"))
         } else {
             items.append(URLQueryItem(name: "q", value: "trashed = false"))
@@ -191,5 +195,15 @@ public final class MorphGoogleWorkspaceClient: Sendable {
             return "- \(name)\(modified.isEmpty ? "" : " (modified \(modified))")\(link)"
         }
         return "Google Drive files:\n" + lines.joined(separator: "\n")
+    }
+
+    static func isValidGmailMessageID(_ id: String) -> Bool {
+        !id.isEmpty && id.range(of: "^[A-Za-z0-9_-]+$", options: .regularExpression) != nil
+    }
+
+    static func escapeDriveQueryLiteral(_ query: String) -> String {
+        query
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
     }
 }

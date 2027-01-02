@@ -167,7 +167,12 @@ final class AgentAutomationTests: XCTestCase {
             "brain_recall",
             "brain_list",
             "brain_forget",
-            "delegate_subtask"
+            "delegate_subtask",
+            "web_search",
+            "run_python",
+            "schedule_task",
+            "list_schedules",
+            "cancel_schedule"
         ]
         let expectedNonInterruptingHostTools: Set<String> = [
             "run_shell",
@@ -186,7 +191,7 @@ final class AgentAutomationTests: XCTestCase {
         let defaultTools = AgentToolRegistry.ollamaTools()
         let defaultNames = Set(defaultTools.map(\.function.name))
         XCTAssertEqual(defaultNames, expectedDefault)
-        XCTAssertEqual(defaultNames.count, 29)
+        XCTAssertEqual(defaultNames.count, 34)
         XCTAssertEqual(AgentToolRegistry.ollamaToolDefinitions().count, expectedDefault.count)
         XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.userDesktopToolNames))
         XCTAssertTrue(defaultNames.isDisjoint(with: AgentToolRegistry.legacySandboxBrowserToolNames))
@@ -523,6 +528,7 @@ final class AgentAutomationTests: XCTestCase {
 
         let runner = AgentRunner(
             client: client,
+            maxSteps: 20,
             toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
             irreversibleChecker: { name, args in
                 AgentToolRegistry.isIrreversible(toolName: name, arguments: args)
@@ -725,6 +731,7 @@ final class AgentAutomationTests: XCTestCase {
 
         let runner = AgentRunner(
             client: client,
+            maxSteps: 20,
             toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
             irreversibleChecker: { _, _ in nil },
             toolExecutor: { name, args in
@@ -785,6 +792,7 @@ final class AgentAutomationTests: XCTestCase {
 
         let runner = AgentRunner(
             client: client,
+            maxSteps: 20,
             toolDefinitionsProvider: { AgentToolRegistry.ollamaTools() },
             irreversibleChecker: { _, _ in nil },
             toolExecutor: { _, _ in

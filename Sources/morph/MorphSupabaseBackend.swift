@@ -54,13 +54,18 @@ public struct MorphSupabaseConfig: Equatable, Sendable {
 
         let resolvedURL: URL? = {
             if let parsed = URL(string: rawURL),
-               let scheme = parsed.scheme,
-               (scheme == "https" || scheme == "http"),
-               parsed.host?.isEmpty == false,
+               let scheme = parsed.scheme?.lowercased(),
+               let host = parsed.host?.lowercased(),
+               !host.isEmpty,
                !rawURL.contains("your-project-ref") {
-                return parsed
+                let isLoopback = (host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]")
+                if scheme == "https" || (scheme == "http" && isLoopback) {
+                    return parsed
+                }
             }
-            if !projectRef.isEmpty, !projectRef.contains("your-supabase-project-ref") {
+            if !projectRef.isEmpty,
+               !projectRef.contains("your-supabase-project-ref"),
+               projectRef.range(of: "^[A-Za-z0-9-]+$", options: .regularExpression) != nil {
                 return URL(string: "https://\(projectRef).supabase.co")
             }
             return nil
@@ -84,16 +89,30 @@ public struct MorphSupabaseConfig: Equatable, Sendable {
         googleClientID: String,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
+        let fm = FileManager.default
         let dir = homeDirectory.appendingPathComponent(".config/morph", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try fm.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+
         let envURL = dir.appendingPathComponent(".env", isDirectory: false)
         var existingLines = ((try? String(contentsOf: envURL, encoding: .utf8)) ?? "")
             .components(separatedBy: .newlines)
 
+        func sanitizeEnvValue(_ raw: String) -> String {
+            raw
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
         let updates: [String: String] = [
-            "MORPH_SUPABASE_URL": supabaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            "MORPH_SUPABASE_ANON_KEY": supabaseAnonKey.trimmingCharacters(in: .whitespacesAndNewlines),
-            "MORPH_GOOGLE_CLIENT_ID": googleClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+            "MORPH_SUPABASE_URL": sanitizeEnvValue(supabaseURL),
+            "MORPH_SUPABASE_ANON_KEY": sanitizeEnvValue(supabaseAnonKey),
+            "MORPH_GOOGLE_CLIENT_ID": sanitizeEnvValue(googleClientID)
         ]
 
         for (key, value) in updates where !value.isEmpty {
@@ -106,6 +125,7 @@ public struct MorphSupabaseConfig: Equatable, Sendable {
         }
         let cleaned = existingLines.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }.joined(separator: "\n") + "\n"
         try cleaned.write(to: envURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: envURL.path)
     }
 
     private static func parseDotEnv(at url: URL) -> [String: String] {
@@ -237,13 +257,21 @@ public final class MorphSupabaseBackend: Sendable {
         config.isAnyAuthConfigured
     }
 
-    public static func generatePKCE() -> (verifier: String, challenge: String) {
-        var bytes = [UInt8](repeating: 0, count: 32)
+    private static func randomURLSafeToken(byteCount: Int = 32) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
         _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        let verifier = Data(bytes).base64EncodedString()
+        return Data(bytes).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+
+    public static func generateOAuthState() -> String {
+        randomURLSafeToken()
+    }
+
+    public static func generatePKCE() -> (verifier: String, challenge: String) {
+        let verifier = randomURLSafeToken()
         let digest = SHA256.hash(data: Data(verifier.utf8))
         let challenge = Data(digest).base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
@@ -255,6 +283,7 @@ public final class MorphSupabaseBackend: Sendable {
     public func googleAuthorizeURL(
         redirectTo: URL,
         codeChallenge: String? = nil,
+        state: String? = nil,
         promptAccountSelection: Bool = true,
         scopes: String = "https://www.googleapis.com/auth/calendar.readonly https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly"
     ) -> URL? {
@@ -272,6 +301,9 @@ public final class MorphSupabaseBackend: Sendable {
             items.append(URLQueryItem(name: "code_challenge", value: codeChallenge))
             items.append(URLQueryItem(name: "code_challenge_method", value: "s256"))
         }
+        if let state, !state.isEmpty {
+            items.append(URLQueryItem(name: "state", value: state))
+        }
         if promptAccountSelection {
             items.append(URLQueryItem(name: "prompt", value: "consent select_account"))
         }
@@ -282,6 +314,7 @@ public final class MorphSupabaseBackend: Sendable {
     public func directGoogleAuthorizeURL(
         redirectTo: URL,
         codeChallenge: String,
+        state: String? = nil,
         promptAccountSelection: Bool = true
     ) -> URL? {
         guard !config.googleClientID.isEmpty else { return nil }
@@ -295,6 +328,9 @@ public final class MorphSupabaseBackend: Sendable {
             URLQueryItem(name: "code_challenge_method", value: "S256"),
             URLQueryItem(name: "access_type", value: "offline")
         ]
+        if let state, !state.isEmpty {
+            items.append(URLQueryItem(name: "state", value: state))
+        }
         if promptAccountSelection {
             items.append(URLQueryItem(name: "prompt", value: "select_account"))
         }
@@ -500,6 +536,7 @@ public struct OAuthCallbackPayload: Equatable, Sendable {
     public let providerToken: String?
     public let providerRefreshToken: String?
     public let errorDescription: String?
+    public let state: String?
 
     public init(
         code: String? = nil,
@@ -507,7 +544,8 @@ public struct OAuthCallbackPayload: Equatable, Sendable {
         refreshToken: String? = nil,
         providerToken: String? = nil,
         providerRefreshToken: String? = nil,
-        errorDescription: String? = nil
+        errorDescription: String? = nil,
+        state: String? = nil
     ) {
         self.code = code
         self.accessToken = accessToken
@@ -515,6 +553,7 @@ public struct OAuthCallbackPayload: Equatable, Sendable {
         self.providerToken = providerToken
         self.providerRefreshToken = providerRefreshToken
         self.errorDescription = errorDescription
+        self.state = state
     }
 }
 
@@ -522,14 +561,20 @@ public struct OAuthCallbackPayload: Equatable, Sendable {
 public final class MorphLoopbackCallbackServer {
     private var listener: NWListener?
     private var onCallback: ((OAuthCallbackPayload) -> Void)?
+    private var expectedState: String?
 
     public init() {}
 
-    public func start(onCallback: @escaping (OAuthCallbackPayload) -> Void) throws -> URL {
+    public func start(
+        expectedState: String? = nil,
+        onCallback: @escaping (OAuthCallbackPayload) -> Void
+    ) throws -> URL {
         stop()
+        self.expectedState = expectedState
         self.onCallback = onCallback
         let parameters = NWParameters.tcp
-        let listener = try NWListener(using: parameters, on: .any)
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
         self.listener = listener
 
         let portBox = LockedPortBox()
@@ -572,9 +617,11 @@ public final class MorphLoopbackCallbackServer {
         listener?.cancel()
         listener = nil
         onCallback = nil
+        expectedState = nil
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let requiredState = expectedState
         connection.start(queue: .global(qos: .userInitiated))
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, _, _ in
             guard let data, let rawRequest = String(data: data, encoding: .utf8) else {
@@ -587,6 +634,15 @@ public final class MorphLoopbackCallbackServer {
 
             if target.hasPrefix("/auth/fragment") {
                 let payload = Self.parsePayload(fromPathAndQuery: target)
+                if let requiredState, !requiredState.isEmpty, payload.state != requiredState {
+                    Self.sendHTMLResponse(
+                        on: connection,
+                        statusCode: 403,
+                        statusText: "Forbidden",
+                        html: Self.errorHTML("Invalid or missing OAuth state.")
+                    )
+                    return
+                }
                 Self.sendHTMLResponse(
                     on: connection,
                     html: Self.successHTML
@@ -600,6 +656,15 @@ public final class MorphLoopbackCallbackServer {
 
             let payload = Self.parsePayload(fromPathAndQuery: target)
             if payload.code != nil || payload.accessToken != nil || payload.errorDescription != nil {
+                if let requiredState, !requiredState.isEmpty, payload.state != requiredState {
+                    Self.sendHTMLResponse(
+                        on: connection,
+                        statusCode: 403,
+                        statusText: "Forbidden",
+                        html: Self.errorHTML("Invalid or missing OAuth state.")
+                    )
+                    return
+                }
                 Self.sendHTMLResponse(
                     on: connection,
                     html: payload.errorDescription == nil ? Self.successHTML : Self.errorHTML(payload.errorDescription!)
@@ -631,13 +696,19 @@ public final class MorphLoopbackCallbackServer {
             refreshToken: items["refresh_token"],
             providerToken: items["provider_token"],
             providerRefreshToken: items["provider_refresh_token"],
-            errorDescription: items["error_description"] ?? items["error"]
+            errorDescription: items["error_description"] ?? items["error"],
+            state: items["state"]
         )
     }
 
-    nonisolated private static func sendHTMLResponse(on connection: NWConnection, html: String) {
+    nonisolated private static func sendHTMLResponse(
+        on connection: NWConnection,
+        statusCode: Int = 200,
+        statusText: String = "OK",
+        html: String
+    ) {
         let body = Data(html.utf8)
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let header = "HTTP/1.1 \(statusCode) \(statusText)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)
         connection.send(content: response, completion: .contentProcessed { _ in
@@ -667,8 +738,18 @@ public final class MorphLoopbackCallbackServer {
     </body></html>
     """
 
-    nonisolated private static func errorHTML(_ message: String) -> String {
-        "<!doctype html><html><body style=\"font-family:-apple-system,sans-serif;padding:48px;text-align:center;\"><h2>Sign-In Failed</h2><p>\(message)</p></body></html>"
+    nonisolated private static func htmlEscaped(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    nonisolated static func errorHTML(_ message: String) -> String {
+        let escaped = htmlEscaped(message)
+        return "<!doctype html><html><body style=\"font-family:-apple-system,sans-serif;padding:48px;text-align:center;\"><h2>Sign-In Failed</h2><p>\(escaped)</p></body></html>"
     }
 }
 

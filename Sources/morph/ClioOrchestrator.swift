@@ -387,6 +387,7 @@ public struct SubtaskExecutionResult: Identifiable, Sendable, Equatable {
     public let stepCount: Int
     public let attempts: Int
     public let usedFallback: Bool
+    public let verified: Bool
     public let nodeHomePath: String
 
     public init(
@@ -398,6 +399,7 @@ public struct SubtaskExecutionResult: Identifiable, Sendable, Equatable {
         stepCount: Int,
         attempts: Int,
         usedFallback: Bool = false,
+        verified: Bool = false,
         nodeHomePath: String
     ) {
         self.nodeID = nodeID
@@ -408,6 +410,7 @@ public struct SubtaskExecutionResult: Identifiable, Sendable, Equatable {
         self.stepCount = stepCount
         self.attempts = attempts
         self.usedFallback = usedFallback
+        self.verified = verified
         self.nodeHomePath = nodeHomePath
     }
 }
@@ -537,10 +540,37 @@ public final class ClioOrchestrator: Sendable {
     }
 
     public static func sanitizeWorkerID(_ rawID: String) -> String {
+        let maxBaseBytes = 64
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
         let mapped = rawID.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" }
         let collapsed = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-        return collapsed.isEmpty ? "worker" : collapsed
+        let base = collapsed.isEmpty ? "worker" : collapsed
+        if base == rawID && rawID.utf8.count <= maxBaseBytes {
+            return base
+        }
+
+        var truncated = ""
+        var byteCount = 0
+        for ch in base {
+            let chBytes = ch.utf8.count
+            if byteCount + chBytes > maxBaseBytes {
+                break
+            }
+            truncated.append(ch)
+            byteCount += chBytes
+        }
+        let cleanPrefix = truncated.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let prefix = cleanPrefix.isEmpty ? "worker" : cleanPrefix
+        return "\(prefix)-\(shortHash(rawID))"
+    }
+
+    private static func shortHash(_ input: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return String(format: "%012llx", hash & 0xffff_ffff_ffff)
     }
 
     public func execute(
@@ -799,6 +829,7 @@ public final class ClioOrchestrator: Sendable {
                     output: workerResult.output,
                     stepCount: totalSteps,
                     attempts: attemptsRun,
+                    verified: workerResult.verified,
                     nodeHomePath: nodeHome.path
                 )
             }
@@ -877,6 +908,7 @@ public final class ClioOrchestrator: Sendable {
                     stepCount: totalSteps,
                     attempts: fallbackAttempt,
                     usedFallback: true,
+                    verified: fallbackResult.verified,
                     nodeHomePath: nodeHome.path
                 )
             }
@@ -908,6 +940,7 @@ public final class ClioOrchestrator: Sendable {
                 output: lastOutput,
                 stepCount: totalSteps,
                 attempts: attemptsRun,
+                verified: true,
                 nodeHomePath: nodeHome.path
             )
 

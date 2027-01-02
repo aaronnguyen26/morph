@@ -6,22 +6,42 @@
 
 set -euo pipefail
 
+if [[ "${1:-}" == "--" ]]; then
+    shift
+fi
+
 if [[ $# -eq 0 ]]; then
-    echo "Usage: morph-stage <file-path...>"
+    echo "Usage: morph-stage [--] <file-path...>" >&2
     exit 1
 fi
 
+printf 'Warning: Morph does not currently observe "com.morph.dropShelf.stage"; drag files onto the Drop Shelf notch in Morph to stage them.\n' >&2
+
+EXIT_CODE=0
+
 for file in "$@"; do
-    ABSPATH=$(cd "$(dirname "$file")" && pwd)/$(basename "$file")
-    if [[ -e "$ABSPATH" ]]; then
-        osascript -l JavaScript -e "
-            var notif = $.NSDistributedNotificationCenter.defaultCenter;
-            var dict = $.NSMutableDictionary.alloc.init;
-            dict.setObjectForKey(\"$ABSPATH\", \"path\");
-            notif.postNotificationNameObjectUserInfoDeliverImmediately(\"com.morph.dropShelf.stage\", null, dict, true);
-        " 2>/dev/null || true
-        echo "📥 Staged to Morph Drop Shelf: $ABSPATH"
-    else
-        echo "⚠️  File not found: $file"
+    if [[ ! -e "$file" ]]; then
+        printf '⚠️  File not found: %s\n' "$file" >&2
+        EXIT_CODE=1
+        continue
+    fi
+    if ! osascript -l JavaScript - "$file" <<'EOF'
+ObjC.import("Foundation");
+var args = $.NSProcessInfo.processInfo.arguments;
+var raw = args.objectAtIndex(args.count - 1);
+var abs = raw.isAbsolutePath
+    ? raw
+    : $.NSFileManager.defaultManager.currentDirectoryPath.stringByAppendingPathComponent(raw);
+abs = abs.stringByStandardizingPath;
+var notif = $.NSDistributedNotificationCenter.defaultCenter;
+var dict = $.NSMutableDictionary.alloc.init;
+dict.setObjectForKey(abs, "path");
+notif.postNotificationNameObjectUserInfoDeliverImmediately("com.morph.dropShelf.stage", $(), dict, true);
+"📥 Staged to Morph Drop Shelf: " + ObjC.unwrap(abs);
+EOF
+    then
+        EXIT_CODE=1
     fi
 done
+
+exit "$EXIT_CODE"

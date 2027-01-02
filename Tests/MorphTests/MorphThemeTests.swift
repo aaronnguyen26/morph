@@ -42,15 +42,24 @@ final class MorphThemeTests: XCTestCase {
     }
     
     func testThemeModePersistence() {
-        let theme = MorphTheme.shared
+        let suiteName = "morph.theme.test.\(UUID().uuidString)"
+        guard let suite = UserDefaults(suiteName: suiteName) else {
+            XCTFail("Failed to create isolated UserDefaults suite")
+            return
+        }
+        defer { suite.removePersistentDomain(forName: suiteName) }
+
+        let theme = MorphTheme(userDefaults: suite)
         theme.setMode(.light)
         
-        let saved = UserDefaults.standard.string(forKey: "MorphThemeMode")
+        let saved = suite.string(forKey: "MorphThemeMode")
         XCTAssertEqual(saved, MorphThemeMode.light.rawValue)
+        XCTAssertEqual(MorphTheme(userDefaults: suite).mode, .light)
         
         theme.setMode(.dark)
-        let savedDark = UserDefaults.standard.string(forKey: "MorphThemeMode")
+        let savedDark = suite.string(forKey: "MorphThemeMode")
         XCTAssertEqual(savedDark, MorphThemeMode.dark.rawValue)
+        XCTAssertEqual(MorphTheme(userDefaults: suite).mode, .dark)
     }
     
     func testNotchModelThemeIntegration() {

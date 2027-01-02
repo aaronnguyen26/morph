@@ -67,6 +67,8 @@ public struct MorphPendingAttachment: Identifiable, Equatable, Sendable {
 }
 
 public enum MorphAttachmentProcessor {
+    public static let maxFileSizeBytes: Int64 = 25 * 1024 * 1024
+
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "heic", "webp", "gif"
     ]
@@ -77,14 +79,47 @@ public enum MorphAttachmentProcessor {
         "html", "css", "sh", "log", "rtf", "toml", "ini", "sql"
     ]
 
+    public static func validatedFileSize(
+        at url: URL,
+        maxBytes: Int64 = maxFileSizeBytes
+    ) -> Int64? {
+        guard maxBytes >= 0 else { return nil }
+        let resolvedURL = url.resolvingSymlinksInPath()
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
+            return nil
+        }
+        let fileSizeBytes: Int64
+        if let size = values.fileSize {
+            fileSizeBytes = Int64(size)
+        } else if let attrs = try? FileManager.default.attributesOfItem(atPath: resolvedURL.path),
+                  let size = (attrs[.size] as? NSNumber)?.int64Value {
+            fileSizeBytes = size
+        } else {
+            return nil
+        }
+        guard fileSizeBytes >= 0, fileSizeBytes <= maxBytes else {
+            return nil
+        }
+        return fileSizeBytes
+    }
+
     public static func loadAttachment(
         from url: URL,
         maxExtractedCharacters: Int = 24_000
     ) -> MorphPendingAttachment {
         let id = UUID()
         let fileName = url.lastPathComponent
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        let fileSizeBytes = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+        guard let fileSizeBytes = validatedFileSize(at: url) else {
+            return MorphPendingAttachment(
+                id: id,
+                url: url,
+                fileName: fileName,
+                fileSizeBytes: 0,
+                kind: .other,
+                extractedText: nil
+            )
+        }
         let kind = classifyKind(for: url)
 
         var resolvedURL = url

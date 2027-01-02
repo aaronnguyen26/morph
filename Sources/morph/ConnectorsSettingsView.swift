@@ -10,12 +10,32 @@ public struct ConnectorsSettingsView: View {
     @ObservedObject private var notificationManager = MorphNotificationManager.shared
     @ObservedObject private var profileStore = MorphProfileStore.shared
     @ObservedObject private var agentRunner: AgentRunner
+    private var model: NotchModel?
     @AppStorage("morph.autoHideOnSubmit") private var autoHideOnSubmit: Bool = false
     @AppStorage("morph.completionNotificationsEnabled") private var completionNotificationsEnabled: Bool = true
 
-    public init(agentRunner: AgentRunner? = nil) {
-        let resolvedRunner = agentRunner ?? MorphController.shared?.model.agentRunner ?? AgentRunner()
+    internal var boundAgentRunner: AgentRunner { agentRunner }
+
+    public init(agentRunner: AgentRunner? = nil, model: NotchModel? = nil) {
+        let resolvedModel = model ?? MorphController.shared?.model
+        let resolvedRunner = agentRunner ?? resolvedModel?.agentRunner ?? AgentRunner()
+        self.model = resolvedModel
         self._agentRunner = ObservedObject(wrappedValue: resolvedRunner)
+    }
+
+    private var autoHideBinding: Binding<Bool> {
+        if let targetModel = model ?? MorphController.shared?.model {
+            return Binding(
+                get: { targetModel.autoHideOnSubmit },
+                set: { newValue in
+                    targetModel.autoHideOnSubmit = newValue
+                    if !MorphEnvironment.isTestingEnvironment {
+                        autoHideOnSubmit = newValue
+                    }
+                }
+            )
+        }
+        return $autoHideOnSubmit
     }
 
     public var body: some View {
@@ -553,7 +573,7 @@ public struct ConnectorsSettingsView: View {
 
                 Spacer(minLength: 8)
 
-                Toggle("Auto-hide into Notch when running", isOn: $autoHideOnSubmit)
+                Toggle("Auto-hide into Notch when running", isOn: autoHideBinding)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)

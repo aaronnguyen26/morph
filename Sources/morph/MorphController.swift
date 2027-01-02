@@ -33,7 +33,9 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private var cancellables = Set<AnyCancellable>()
     private var clickOutsideMonitor: Any?
     private var wasRunning: Bool = false
+    private var observedRunningRunnerID: ObjectIdentifier?
     private var wasAwaitingSignIn: Bool = false
+    private var observedSignInRunnerID: ObjectIdentifier?
     private var wasInteractiveWindowPresented: Bool = false
     private var didAutoCollapsePreviewForViewer: Bool = false
     private var shouldRestoreSpotlightAfterSettings: Bool = false
@@ -41,13 +43,16 @@ public final class MorphController: NSObject, NSWindowDelegate {
     private var shouldRestoreSpotlightAfterVisualPreview: Bool = false
     private var isFinalizingLiveResize: Bool = false
     public private(set) var settingsWindow: NSWindow?
+    public private(set) var settingsHostingView: NSHostingView<ConnectorsSettingsView>?
 
     public init(model: NotchModel? = nil) {
         self.model = model ?? NotchModel()
         super.init()
         Self.shared = self
         self.wasRunning = self.model.agentRunner.isRunning
+        self.observedRunningRunnerID = ObjectIdentifier(self.model.agentRunner)
         self.wasAwaitingSignIn = self.model.agentRunner.isAwaitingSignIn
+        self.observedSignInRunnerID = ObjectIdentifier(self.model.agentRunner)
         self.wasInteractiveWindowPresented = MorphSandboxBrowser.shared.isInteractiveWindowPresented
         setupPanel()
         setupObservers()
@@ -106,16 +111,25 @@ public final class MorphController: NSObject, NSWindowDelegate {
             return Self.agentPopupSheetHeight + offlineExtra
         }
 
-        if (model.isBotSwitcherPresented || model.activeMentionQuery != nil) && isAgentPopupIdle {
-            return Self.agentPopupBotSwitcherHeight + offlineExtra
+        if model.isBotSwitcherPresented || model.activeMentionQuery != nil {
+            if model.islandMode == .idle && isAgentPopupIdle {
+                return Self.agentPopupBotSwitcherHeight + offlineExtra
+            }
         }
 
         guard !isAgentPopupIdle else {
+            if model.isBotSwitcherPresented || model.activeMentionQuery != nil {
+                return Self.agentPopupBotSwitcherHeight + offlineExtra
+            }
             return Self.agentPopupCompactHeight + offlineExtra
         }
 
         let runner = model.agentRunner
         let trimmedAnswer = (runner.finalAnswer ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if model.islandMode == .idle && (model.isBotSwitcherPresented || model.activeMentionQuery != nil) {
+            return Self.agentPopupBotSwitcherHeight + offlineExtra
+        }
+
         let isErrorOnly = model.islandMode == .idle
             && !runner.isRunning
             && !runner.isAwaitingSignIn
@@ -154,7 +168,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
             let turnCount = model.conversationStore.activeConversation?.turns.count ?? 0
             let baseThreadHeight: CGFloat = turnCount <= 1 ? 240 : min(340, CGFloat(turnCount) * 86 + 110)
             height += baseThreadHeight
-            if model.isBotSwitcherPresented {
+            if model.isBotSwitcherPresented || model.activeMentionQuery != nil {
                 height = max(height, Self.agentPopupBotSwitcherHeight + offlineExtra)
             }
         } else if !trimmedAnswer.isEmpty {
@@ -167,6 +181,10 @@ public final class MorphController: NSObject, NSWindowDelegate {
                 : (hasVirtualComputerPreview ? 260 : 358)
             let estimatedAnswer = min(maxAnswerHeight, max(72, CGFloat(wrappedLines) * 20 + 28))
             height += estimatedAnswer
+        }
+
+        if model.islandMode == .idle && (model.isBotSwitcherPresented || model.activeMentionQuery != nil) {
+            height = max(height, Self.agentPopupBotSwitcherHeight + offlineExtra)
         }
 
         let maxAllowed = (hasVirtualComputerPreview
@@ -263,20 +281,27 @@ public final class MorphController: NSObject, NSWindowDelegate {
             .store(in: &cancellables)
 
         model.$agentRunner
-            .map { $0.$isRunning }
+            .map { runner in
+                let runnerID = ObjectIdentifier(runner)
+                return runner.$isRunning.map { [weak runner] isRunning in
+                    (runnerID, runner, isRunning)
+                }
+            }
             .switchToLatest()
             .receive(on: RunLoop.main)
-            .sink { [weak self] isRunning in
-                self?.handleRunningTransition(isRunning: isRunning)
+            .sink { [weak self] runnerID, runner, isRunning in
+                self?.handleRunningTransition(runnerID: runnerID, runner: runner, isRunning: isRunning)
             }
             .store(in: &cancellables)
 
         model.$agentRunner
-            .map { $0.$isAwaitingSignIn }
+            .map { runner in
+                runner.$isAwaitingSignIn.map { (ObjectIdentifier(runner), $0) }
+            }
             .switchToLatest()
             .receive(on: RunLoop.main)
-            .sink { [weak self] isAwaitingSignIn in
-                self?.handleAwaitingSignInTransition(isAwaitingSignIn: isAwaitingSignIn)
+            .sink { [weak self] runnerID, isAwaitingSignIn in
+                self?.handleAwaitingSignInTransition(runnerID: runnerID, isAwaitingSignIn: isAwaitingSignIn)
             }
             .store(in: &cancellables)
 
@@ -331,7 +356,12 @@ public final class MorphController: NSObject, NSWindowDelegate {
         return runner.finalAnswer ?? runner.errorMessage ?? "Completed."
     }
 
-    private func handleRunningTransition(isRunning: Bool) {
+    private func handleRunningTransition(runnerID: ObjectIdentifier, runner: AgentRunner?, isRunning: Bool) {
+        if observedRunningRunnerID != runnerID {
+            observedRunningRunnerID = runnerID
+            wasRunning = isRunning
+            return
+        }
         let previous = wasRunning
         wasRunning = isRunning
         guard previous != isRunning else { return }
@@ -345,29 +375,41 @@ public final class MorphController: NSObject, NSWindowDelegate {
             return
         }
 
-        let error = model.agentRunner.errorMessage
+        guard let runner else { return }
+        if runner !== model.agentRunner,
+           model.runnersByConversationID.values.contains(where: { $0 === runner }) {
+            return
+        }
+
+        let error = runner.errorMessage
         let wasCancelled = error == "Cancelled."
-        if !model.isCommandBarPresented && !wasCancelled {
+        if (!model.isCommandBarPresented || runner !== model.agentRunner) && !wasCancelled {
             model.hasUnreadCompletion = true
         }
 
         let shouldNotify = !model.isCommandBarPresented
+            || runner !== model.agentRunner
             || (!MorphEnvironment.isTestingEnvironment && !NSApp.isActive)
         guard shouldNotify, !wasCancelled else { return }
 
         if let error, !error.isEmpty {
             MorphNotificationManager.shared.notifyTaskFailed(error: error)
         } else {
-            let summary = model.agentRunner.finalAnswer ?? "Your task is ready to view."
+            let summary = runner.finalAnswer ?? "Your task is ready to view."
             MorphNotificationManager.shared.notifyTaskCompleted(
                 summary: summary,
-                durationSeconds: model.agentRunner.lastDurationSeconds,
-                stepCount: model.agentRunner.steps.count
+                durationSeconds: runner.lastDurationSeconds,
+                stepCount: runner.steps.count
             )
         }
     }
 
-    private func handleAwaitingSignInTransition(isAwaitingSignIn: Bool) {
+    private func handleAwaitingSignInTransition(runnerID: ObjectIdentifier, isAwaitingSignIn: Bool) {
+        if observedSignInRunnerID != runnerID {
+            observedSignInRunnerID = runnerID
+            wasAwaitingSignIn = isAwaitingSignIn
+            return
+        }
         let previous = wasAwaitingSignIn
         wasAwaitingSignIn = isAwaitingSignIn
         guard !previous, isAwaitingSignIn else { return }
@@ -465,11 +507,16 @@ public final class MorphController: NSObject, NSWindowDelegate {
         visible: NSRect,
         screenFrame: NSRect,
         width: CGFloat,
-        height: CGFloat
+        height: CGFloat,
+        widthDelta: CGFloat = 0
     ) -> (frame: NSRect, updatedAnchor: SpotlightAnchor?) {
         if let anchor, NotchPanel.isAnchor(anchor, onScreen: screenFrame) {
+            let adjustedAnchor = SpotlightAnchor(
+                x: max(screenFrame.minX, anchor.x - widthDelta / 2),
+                top: anchor.top
+            )
             return (
-                NotchPanel.frame(forAnchor: anchor, visible: visible, width: width, height: height),
+                NotchPanel.frame(forAnchor: adjustedAnchor, visible: visible, width: width, height: height),
                 nil
             )
         }
@@ -494,15 +541,13 @@ public final class MorphController: NSObject, NSWindowDelegate {
         }
         let width = currentAgentPopupWidth
         let widthDelta = width - Self.agentPopupWidth
-        let adjustedAnchor = model.spotlightAnchorValue.map {
-            SpotlightAnchor(x: $0.x - widthDelta / 2, top: $0.top)
-        }
         let resolution = Self.resolvedSpotlightFrame(
-            anchor: adjustedAnchor,
+            anchor: model.spotlightAnchorValue,
             visible: screen.visibleFrame,
             screenFrame: screen.frame,
             width: width,
-            height: currentAgentPopupHeight
+            height: currentAgentPopupHeight,
+            widthDelta: widthDelta
         )
         if model.spotlightAnchorValue == nil, let updatedAnchor = resolution.updatedAnchor {
             let baseAnchor = SpotlightAnchor(x: updatedAnchor.x + widthDelta / 2, top: updatedAnchor.top)
@@ -571,12 +616,13 @@ public final class MorphController: NSObject, NSWindowDelegate {
     /// Returns the bar to the default centered-near-top position and clears any
     /// persisted custom position.
     public func recenterSpotlight() {
+        model.isFullScreenExpanded = false
         model.resetSpotlightPosition()
         guard let screen = currentTargetScreen ?? targetScreen() else { return }
         let frame = NotchPanel.defaultSpotlightFrame(
             visible: screen.visibleFrame,
             screenFrame: screen.frame,
-            width: Self.agentPopupWidth,
+            width: currentAgentPopupWidth,
             height: currentAgentPopupHeight
         )
         panel.setSpotlightFrame(frame, animate: true)
@@ -644,6 +690,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
         let window: NSWindow
         if let existing = settingsWindow {
             window = existing
+            settingsHostingView?.rootView = ConnectorsSettingsView(agentRunner: model.agentRunner, model: model)
         } else {
             let rect = NSRect(x: 0, y: 0, width: 480, height: 600)
             let newWindow = NSWindow(
@@ -668,7 +715,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
             glassRoot.state = .active
             glassRoot.autoresizingMask = [.width, .height]
 
-            let contentView = ConnectorsSettingsView(agentRunner: model.agentRunner)
+            let contentView = ConnectorsSettingsView(agentRunner: model.agentRunner, model: model)
             let hosting = NSHostingView(rootView: contentView)
             hosting.translatesAutoresizingMaskIntoConstraints = false
             glassRoot.addSubview(hosting)
@@ -681,6 +728,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
 
             newWindow.contentView = glassRoot
             newWindow.center()
+            self.settingsHostingView = hosting
             self.settingsWindow = newWindow
             window = newWindow
         }

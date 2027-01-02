@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import CoreGraphics
+import Darwin
 import Foundation
 import ImageIO
 import Security
@@ -1018,8 +1019,13 @@ public enum OSAutomationTools {
 
         let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome)
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        proc.arguments = allowUserDesktop ? ["-lc", command] : ["-c", command]
+        if !allowUserDesktop && FileManager.default.isExecutableFile(atPath: VirtualTerminalPolicy.sandboxExecPath) {
+            proc.executableURL = URL(fileURLWithPath: VirtualTerminalPolicy.sandboxExecPath)
+            proc.arguments = ["-p", VirtualTerminalPolicy.seatbeltProfile(for: nodePaths), "/bin/zsh", "-c", command]
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            proc.arguments = allowUserDesktop ? ["-lc", command] : ["-c", command]
+        }
         proc.currentDirectoryURL = nodePaths.workspaceURL
         proc.environment = allowUserDesktop
             ? MorphMiniComputer.shellEnvironment(for: nodePaths)
@@ -1060,9 +1066,7 @@ public enum OSAutomationTools {
         let boundedTimeout = max(0.1, min(timeout, 120))
         let waitResult = semaphore.wait(timeout: .now() + boundedTimeout)
         if waitResult == .timedOut {
-            if proc.isRunning {
-                proc.terminate()
-            }
+            terminateProcessGracefully(proc, semaphore: semaphore)
             _ = readGroup.wait(timeout: .now() + 0.5)
             let partialOut = String(data: stdoutBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let partialErr = String(data: stderrBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -2865,6 +2869,10 @@ public enum OSAutomationTools {
             return AgentToolResult(success: false, output: "Invalid URL for noca_http_fetch (only http/https supported).")
         }
 
+        if let ssrfError = validatePublicHTTPURL(url) {
+            return AgentToolResult(success: false, output: ssrfError)
+        }
+
         let normalizedMethod = method.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let allowedMethods: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE"]
         guard allowedMethods.contains(normalizedMethod) else {
@@ -2904,9 +2912,19 @@ public enum OSAutomationTools {
             config.timeoutIntervalForResource = 15
             activeSession = URLSession(configuration: config)
         }
+        defer {
+            if session == nil {
+                activeSession.finishTasksAndInvalidate()
+            }
+        }
+
+        let redirectDelegate = SSRFRedirectDelegate()
 
         do {
-            let (data, response) = try await activeSession.data(for: request)
+            let (data, response) = try await activeSession.data(for: request, delegate: redirectDelegate)
+            if let blockedReason = redirectDelegate.blockedReason {
+                return AgentToolResult(success: false, output: blockedReason)
+            }
             guard let http = response as? HTTPURLResponse else {
                 return AgentToolResult(success: false, output: "Non-HTTP response from \(trimmed).")
             }
@@ -2940,14 +2958,229 @@ public enum OSAutomationTools {
             let suffix = data.count > cappedBytes ? "\n... [truncated at \(cappedBytes) of \(data.count) bytes]" : ""
             return AgentToolResult(success: true, output: "HTTP \(http.statusCode) (\(url.absoluteString))\n\(responseBody)\(suffix)")
         } catch {
+            if let blockedReason = redirectDelegate.blockedReason {
+                return AgentToolResult(success: false, output: blockedReason)
+            }
             return AgentToolResult(success: false, output: "HTTP fetch failed: \(error.localizedDescription)")
         }
+    }
+
+    private final class SSRFRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _blockedReason: String?
+
+        var blockedReason: String? {
+            lock.lock()
+            defer { lock.unlock() }
+            return _blockedReason
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            guard let redirectURL = request.url else {
+                lock.lock()
+                _blockedReason = "Blocked HTTP redirect to missing URL."
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+            if let reason = OSAutomationTools.validatePublicHTTPURL(redirectURL) {
+                lock.lock()
+                _blockedReason = reason
+                lock.unlock()
+                completionHandler(nil)
+                return
+            }
+            completionHandler(request)
+        }
+    }
+
+    public static func validatePublicHTTPURL(_ url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return "Blocked URL with unsupported scheme '\(url.scheme ?? "")' (only http/https supported)."
+        }
+        guard let rawHost = url.host, !rawHost.isEmpty else {
+            return "Blocked URL without a valid host."
+        }
+
+        var host = rawHost
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            .lowercased()
+        while host.hasSuffix(".") {
+            host.removeLast()
+        }
+        guard !host.isEmpty else {
+            return "Blocked URL without a valid host."
+        }
+
+        if host == "localhost" || host.hasSuffix(".localhost") || host == "local" || host.hasSuffix(".local") {
+            return "Blocked SSRF target host '\(host)'."
+        }
+
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false)
+        if !labels.isEmpty && labels.allSatisfy({ label in
+            guard !label.isEmpty else { return false }
+            if label.hasPrefix("0x") || label.hasPrefix("0X") {
+                return label.dropFirst(2).allSatisfy(\.isHexDigit)
+            }
+            return label.allSatisfy(\.isNumber)
+        }) {
+            if labels.count != 4 || labels.contains(where: { $0.count > 1 && $0.hasPrefix("0") }) {
+                return "Blocked non-canonical numeric IP host '\(host)'."
+            }
+        }
+
+        var ipv4 = in_addr()
+        if inet_pton(AF_INET, host, &ipv4) == 1 {
+            if isBlockedIPv4(ipv4) {
+                return "Blocked SSRF target private/loopback IPv4 '\(host)'."
+            }
+            return nil
+        }
+
+        var ipv6 = in6_addr()
+        if inet_pton(AF_INET6, host, &ipv6) == 1 {
+            if isBlockedIPv6(ipv6) {
+                return "Blocked SSRF target private/loopback IPv6 '\(host)'."
+            }
+            return nil
+        }
+
+        var hints = addrinfo(
+            ai_flags: AI_ADDRCONFIG,
+            ai_family: AF_UNSPEC,
+            ai_socktype: SOCK_STREAM,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            ai_canonname: nil,
+            ai_addr: nil,
+            ai_next: nil
+        )
+        var results: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, nil, &hints, &results)
+        guard status == 0, let first = results else {
+            return "Blocked SSRF target host '\(host)' (DNS resolution failed)."
+        }
+        defer { freeaddrinfo(first) }
+        var resolvedAnyAddress = false
+        var current: UnsafeMutablePointer<addrinfo>? = first
+        while let entry = current {
+            if let addr = entry.pointee.ai_addr {
+                if entry.pointee.ai_family == AF_INET {
+                    resolvedAnyAddress = true
+                    let sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    if isBlockedIPv4(sin.sin_addr) {
+                        return "Blocked SSRF target host '\(host)' resolving to private/loopback IPv4."
+                    }
+                } else if entry.pointee.ai_family == AF_INET6 {
+                    resolvedAnyAddress = true
+                    let sin6 = addr.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                    if isBlockedIPv6(sin6.sin6_addr) {
+                        return "Blocked SSRF target host '\(host)' resolving to private/loopback IPv6."
+                    }
+                }
+            }
+            current = entry.pointee.ai_next
+        }
+
+        if !resolvedAnyAddress {
+            return "Blocked SSRF target host '\(host)' (no valid IPv4/IPv6 addresses resolved)."
+        }
+
+        return nil
+    }
+
+    private static func isBlockedIPv4(_ addr: in_addr) -> Bool {
+        let value = UInt32(bigEndian: addr.s_addr)
+        let b0 = UInt8((value >> 24) & 0xFF)
+        let b1 = UInt8((value >> 16) & 0xFF)
+
+        if b0 == 0 { return true }
+        if b0 == 10 { return true }
+        if b0 == 100 && (64...127).contains(b1) { return true }
+        if b0 == 127 { return true }
+        if b0 == 169 && b1 == 254 { return true }
+        if b0 == 172 && (16...31).contains(b1) { return true }
+        if b0 == 192 && b1 == 168 { return true }
+        if b0 == 198 && (b1 == 18 || b1 == 19) { return true }
+        if b0 >= 224 { return true }
+        return false
+    }
+
+    private static func isBlockedIPv6(_ addr: in6_addr) -> Bool {
+        let bytes = withUnsafeBytes(of: addr) { Array($0) }
+        guard bytes.count == 16 else { return true }
+
+        let isUnspecified = bytes.allSatisfy { $0 == 0 }
+        if isUnspecified { return true }
+
+        let isLoopback = bytes[0..<15].allSatisfy { $0 == 0 } && bytes[15] == 1
+        if isLoopback { return true }
+
+        let embeddedIPv4: () -> in_addr = {
+            let raw = (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return in_addr(s_addr: raw.bigEndian)
+        }
+
+        let isIPv4Mapped = bytes[0..<10].allSatisfy { $0 == 0 } && bytes[10] == 0xFF && bytes[11] == 0xFF
+        if isIPv4Mapped {
+            return isBlockedIPv4(embeddedIPv4())
+        }
+
+        let isIPv4Translated = bytes[0..<8].allSatisfy { $0 == 0 }
+            && bytes[8] == 0xFF && bytes[9] == 0xFF
+            && bytes[10] == 0x00 && bytes[11] == 0x00
+        if isIPv4Translated {
+            return isBlockedIPv4(embeddedIPv4())
+        }
+
+        let is6to4 = bytes[0] == 0x20 && bytes[1] == 0x02
+        if is6to4 {
+            let raw = (UInt32(bytes[2]) << 24)
+                | (UInt32(bytes[3]) << 16)
+                | (UInt32(bytes[4]) << 8)
+                | UInt32(bytes[5])
+            if isBlockedIPv4(in_addr(s_addr: raw.bigEndian)) {
+                return true
+            }
+        }
+
+        let isIPv4Compatible = bytes[0..<12].allSatisfy { $0 == 0 }
+        if isIPv4Compatible {
+            return isBlockedIPv4(embeddedIPv4())
+        }
+
+        let isNAT64WellKnown = bytes[0] == 0x00 && bytes[1] == 0x64
+            && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4..<12].allSatisfy { $0 == 0 }
+        if isNAT64WellKnown {
+            return isBlockedIPv4(embeddedIPv4())
+        }
+
+        let isNAT64Local = bytes[0] == 0x00 && bytes[1] == 0x64
+            && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4] == 0x00 && bytes[5] == 0x01
+        if isNAT64Local { return true }
+
+        if (bytes[0] & 0xFE) == 0xFC { return true }
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true }
+        if bytes[0] == 0xFF { return true }
+        return false
     }
 
     public static func runPython(
         code: String,
         timeoutSeconds: Double = 30,
-        nodeHome: URL? = nil
+        nodeHome: URL? = nil,
+        allowUserDesktop: Bool = false
     ) async -> AgentToolResult {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -2958,14 +3191,29 @@ public enum OSAutomationTools {
         let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome)
 
         return await Task.detached(priority: .userInitiated) {
-            runPythonSync(code: code, boundedTimeout: boundedTimeout, nodePaths: nodePaths)
+            runPythonSync(
+                code: code,
+                boundedTimeout: boundedTimeout,
+                nodePaths: nodePaths,
+                allowUserDesktop: allowUserDesktop
+            )
         }.value
+    }
+
+    private static func terminateProcessGracefully(_ proc: Process, semaphore: DispatchSemaphore) {
+        guard proc.isRunning else { return }
+        proc.terminate()
+        if semaphore.wait(timeout: .now() + 0.5) == .timedOut, proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+            _ = semaphore.wait(timeout: .now() + 0.25)
+        }
     }
 
     private static func runPythonSync(
         code: String,
         boundedTimeout: Double,
-        nodePaths: MorphNodePaths
+        nodePaths: MorphNodePaths,
+        allowUserDesktop: Bool
     ) -> AgentToolResult {
         let workspaceURL = nodePaths.workspaceURL
         let fm = FileManager.default
@@ -2989,10 +3237,23 @@ public enum OSAutomationTools {
         }
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        proc.arguments = ["python3", scriptURL.path]
+        if !allowUserDesktop && fm.isExecutableFile(atPath: VirtualTerminalPolicy.sandboxExecPath) {
+            proc.executableURL = URL(fileURLWithPath: VirtualTerminalPolicy.sandboxExecPath)
+            proc.arguments = [
+                "-p",
+                VirtualTerminalPolicy.seatbeltProfile(for: nodePaths),
+                "/usr/bin/env",
+                "python3",
+                scriptURL.path
+            ]
+        } else {
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            proc.arguments = ["python3", scriptURL.path]
+        }
         proc.currentDirectoryURL = workspaceURL
-        proc.environment = VirtualTerminalPolicy.sanitizedEnvironment(for: nodePaths)
+        proc.environment = allowUserDesktop
+            ? ProcessInfo.processInfo.environment
+            : VirtualTerminalPolicy.sanitizedEnvironment(for: nodePaths)
 
         let outPipe = Pipe()
         let errPipe = Pipe()
@@ -3028,9 +3289,7 @@ public enum OSAutomationTools {
 
         let waitResult = semaphore.wait(timeout: .now() + boundedTimeout)
         if waitResult == .timedOut {
-            if proc.isRunning {
-                proc.terminate()
-            }
+            terminateProcessGracefully(proc, semaphore: semaphore)
             _ = readGroup.wait(timeout: .now() + 0.5)
             let partialOut = String(data: stdoutBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let partialErr = String(data: stderrBuffer.get(), encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

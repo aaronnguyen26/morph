@@ -85,9 +85,21 @@ public enum VirtualTerminalPolicy {
         "OPENAI_",
         "AWS_",
         "NVIDIA_",
-        "MORPH_NOCA_",
-        "MORPH_GOOGLE_",
-        "AZURE_"
+        "MORPH_",
+        "AZURE_",
+        "GCP_",
+        "GOOGLE_APPLICATION_",
+        "STRIPE_",
+        "SLACK_",
+        "DISCORD_",
+        "TWILIO_",
+        "SENDGRID_",
+        "SUPABASE_",
+        "FIREBASE_",
+        "VERCEL_",
+        "CLOUDFLARE_",
+        "SSH_",
+        "GPG_"
     ]
 
     public static let blockedSecretNames: Set<String> = [
@@ -97,8 +109,36 @@ public enum VirtualTerminalPolicy {
         "HF_TOKEN",
         "HUGGINGFACE_TOKEN",
         "NPM_TOKEN",
+        "NPM_CONFIG_TOKEN",
+        "PYPI_TOKEN",
         "GEMINI_API_KEY",
-        "GOOGLE_API_KEY"
+        "GOOGLE_API_KEY",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "POSTGRES_URL",
+        "MYSQL_URL",
+        "MONGO_URL",
+        "MONGODB_URL",
+        "BEARER_TOKEN",
+        "JWT_SECRET",
+        "SESSION_SECRET",
+        "COOKIE_SECRET",
+        "ENCRYPTION_KEY",
+        "SIGNING_KEY",
+        "MASTER_KEY",
+        "PASSWORD",
+        "SECRET",
+        "TOKEN",
+        "API_KEY",
+        "PRIVATE_KEY",
+        "ACCESS_KEY",
+        "AUTH_TOKEN",
+        "CLIENT_SECRET",
+        "WEBHOOK_SECRET",
+        "DOCKER_PASSWORD",
+        "SSH_AUTH_SOCK",
+        "PGPASSWORD",
+        "MYSQL_PWD"
     ]
 
     public static let blockedSecretSuffixes: [String] = [
@@ -107,7 +147,45 @@ public enum VirtualTerminalPolicy {
         "_SECRET_KEY",
         "_ACCESS_KEY",
         "_PRIVATE_KEY",
-        "_AUTH_TOKEN"
+        "_PUBLIC_KEY",
+        "_SIGNING_KEY",
+        "_ENCRYPTION_KEY",
+        "_AUTH_TOKEN",
+        "_TOKEN",
+        "_PASSWORD",
+        "_PASSWD",
+        "_PWD",
+        "_CREDENTIAL",
+        "_CREDENTIALS",
+        "_DSN",
+        "_COOKIE",
+        "_BEARER",
+        "_CLIENT_SECRET"
+    ]
+
+    private static let allowedEnvironmentKeys: Set<String> = [
+        "PATH",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_NUMERIC",
+        "LC_TIME",
+        "LC_COLLATE",
+        "LC_MONETARY",
+        "LC_MESSAGES",
+        "TERM",
+        "TZ",
+        "SHELL",
+        "USER",
+        "LOGNAME",
+        "COLORTERM",
+        "NO_COLOR",
+        "CLICOLOR",
+        "FORCE_COLOR",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR"
     ]
 
     /// Commands that must never appear in any position inside the Virtual Computer terminal.
@@ -149,7 +227,11 @@ public enum VirtualTerminalPolicy {
         baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
         var env: [String: String] = [:]
-        for (key, value) in baseEnvironment where !shouldStripEnvironmentKey(key) {
+        for (key, value) in baseEnvironment {
+            let upper = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            guard allowedEnvironmentKeys.contains(upper), !shouldStripEnvironmentKey(key) else {
+                continue
+            }
             env[key] = value
         }
         if env["PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
@@ -161,6 +243,110 @@ public enum VirtualTerminalPolicy {
         env["MORPH_NODE_WORKSPACE"] = nodePaths.workspaceURL.path
         env["MORPH_VIRTUAL_COMPUTER"] = "1"
         return env
+    }
+
+    public static let sandboxExecPath = "/usr/bin/sandbox-exec"
+
+    /// Builds a macOS Seatbelt profile that confines Virtual Computer processes to `nodePaths.homeURL`,
+    /// blocks reads/writes in the host user's home directory, and denies AppleEvents, screen capture,
+    /// and host pasteboard access.
+    public static func seatbeltProfile(
+        for nodePaths: MorphNodePaths,
+        fileManager: FileManager = .default
+    ) -> String {
+        let hostHome = fileManager.homeDirectoryForCurrentUser.path
+        let resolvedHostHome = fileManager.homeDirectoryForCurrentUser.resolvingSymlinksInPath().path
+        let hostHomePaths = Array(Set([hostHome, resolvedHostHome])).sorted()
+
+        let nodeHome = nodePaths.homeURL.path
+        let resolvedNodeHome = nodePaths.homeURL.resolvingSymlinksInPath().path
+        var nodeHomeSet = Set([nodeHome, resolvedNodeHome])
+        for path in [nodeHome, resolvedNodeHome] {
+            if path.hasPrefix("/tmp/") || path.hasPrefix("/var/folders/") {
+                nodeHomeSet.insert("/private" + path)
+            } else if path.hasPrefix("/private/tmp/") || path.hasPrefix("/private/var/folders/") {
+                nodeHomeSet.insert(String(path.dropFirst("/private".count)))
+            }
+        }
+        let nodeHomePaths = Array(nodeHomeSet).sorted()
+
+        let hostHomeSubpaths = hostHomePaths.map { "(subpath \"\(escapeSBPL($0))\")" }.joined(separator: " ")
+        let hostHomeLiterals = hostHomePaths.map { "(literal \"\(escapeSBPL($0))\")" }.joined(separator: " ")
+        let nodeHomeSubpaths = nodeHomePaths.map { "(subpath \"\(escapeSBPL($0))\")" }.joined(separator: " ")
+        let nodeHomeExclusion = nodeHomePaths.map { "(require-not (subpath \"\(escapeSBPL($0))\"))" }.joined(separator: " ")
+
+        return """
+        (version 1)
+        (allow default)
+        (deny network*)
+        (deny appleevent-send)
+        (deny process-exec
+            (literal "/usr/bin/osascript")
+            (literal "/usr/sbin/screencapture")
+            (literal "/usr/bin/pbcopy")
+            (literal "/usr/bin/pbpaste")
+            (literal "/usr/bin/open")
+            (literal "/usr/bin/say")
+            (literal "/usr/bin/tccutil")
+            (literal "/bin/launchctl"))
+        (deny mach-lookup
+            (global-name "com.apple.pasteboard.1")
+            (global-name "com.apple.pboard")
+            (global-name-prefix "com.apple.screencapture"))
+        (deny file-write*
+            (require-all
+                (require-any
+                    (subpath "/Users")
+                    (subpath "/Applications")
+                    (subpath "/Library")
+                    (subpath "/System")
+                    (subpath "/etc")
+                    (subpath "/private/etc")
+                    (subpath "/usr")
+                    (subpath "/bin")
+                    (subpath "/sbin")
+                    (subpath "/opt"))
+                \(nodeHomeExclusion)))
+        (deny file-read-data
+            (literal "/Users"))
+        (allow file-read-metadata
+            (literal "/Users"))
+        (deny file-read*
+            (literal "/private/etc/passwd")
+            (literal "/private/etc/master.passwd")
+            (literal "/private/etc/sudoers")
+            (literal "/etc/passwd")
+            (subpath "/private/etc/ssh")
+            (subpath "/private/var/db/dslocal"))
+        (deny file-read* file-write*
+            (require-all
+                (require-any
+                    (subpath "/private/tmp")
+                    (subpath "/tmp")
+                    (subpath "/private/var/tmp")
+                    (subpath "/private/var/folders")
+                    (subpath "/var/folders"))
+                \(nodeHomeExclusion)))
+        (allow file-read*
+            (literal "/tmp")
+            (literal "/var/folders"))
+        (allow file-read-metadata
+            (literal "/private/tmp")
+            (literal "/private/var/tmp")
+            (literal "/private/var/folders"))
+        (deny file-read* file-write*
+            (require-all
+                (require-any \(hostHomeSubpaths))
+                \(nodeHomeExclusion)))
+        (allow file-read-metadata \(hostHomeLiterals))
+        (allow file-read* file-write* \(nodeHomeSubpaths) (subpath "/dev"))
+        """
+    }
+
+    private static func escapeSBPL(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 
     /// Deterministically checks whether `command` attempts a host-screen, host-GUI,
@@ -241,7 +427,7 @@ public enum MorphVirtualComputer {
         fileManager: FileManager = .default
     ) throws -> URL {
         let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome, fileManager: fileManager)
-        let canonicalRoot = canonicalizeURL(nodePaths.homeURL, fileManager: fileManager)
+        let canonicalRoot = try canonicalizeURL(nodePaths.homeURL, fileManager: fileManager)
 
         let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
         let baseDir: URL
@@ -275,7 +461,7 @@ public enum MorphVirtualComputer {
                 : baseDir.appendingPathComponent(relative)
         }
 
-        let canonicalTarget = canonicalizeURL(candidate, fileManager: fileManager)
+        let canonicalTarget = try canonicalizeURL(candidate, fileManager: fileManager)
         guard isContained(canonicalTarget, within: canonicalRoot) else {
             throw MorphVirtualComputerError.pathOutsideJail(rawPath)
         }
@@ -300,9 +486,13 @@ public enum MorphVirtualComputer {
         let clampedTimeout = max(1.0, min(timeout, 60.0))
 
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        // Use `-c` (not `-lc`) so host user login profiles/secrets are never sourced.
-        process.arguments = ["-c", command]
+        if FileManager.default.isExecutableFile(atPath: VirtualTerminalPolicy.sandboxExecPath) {
+            process.executableURL = URL(fileURLWithPath: VirtualTerminalPolicy.sandboxExecPath)
+            process.arguments = ["-p", VirtualTerminalPolicy.seatbeltProfile(for: nodePaths), "/bin/zsh", "-c", command]
+        } else {
+            process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            process.arguments = ["-c", command]
+        }
         process.currentDirectoryURL = nodePaths.workspaceURL
         process.environment = env
 
@@ -418,8 +608,8 @@ public enum MorphVirtualComputer {
             let resolved = try resolvePath(trimmed, nodeHome: nodeHome, fileManager: fileManager)
             let parentDir = resolved.deletingLastPathComponent()
             let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome, fileManager: fileManager)
-            let canonicalRoot = canonicalizeURL(nodePaths.homeURL, fileManager: fileManager)
-            guard isContained(canonicalizeURL(parentDir, fileManager: fileManager), within: canonicalRoot) else {
+            let canonicalRoot = try canonicalizeURL(nodePaths.homeURL, fileManager: fileManager)
+            guard isContained(try canonicalizeURL(parentDir, fileManager: fileManager), within: canonicalRoot) else {
                 return (false, MorphVirtualComputerError.pathOutsideJail(trimmed).localizedDescription)
             }
             try fileManager.createDirectory(at: parentDir, withIntermediateDirectories: true)
@@ -477,11 +667,21 @@ public enum MorphVirtualComputer {
         fileManager: FileManager = .default
     ) -> (ok: Bool, output: String) {
         let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome, fileManager: fileManager)
-        guard fileManager.fileExists(atPath: nodePaths.clipboardURL.path) else {
-            return (true, "")
-        }
         do {
-            let text = try String(contentsOf: nodePaths.clipboardURL, encoding: .utf8)
+            let resolved = try resolvePath(
+                nodePaths.clipboardURL.lastPathComponent,
+                nodeHome: nodePaths.homeURL,
+                defaultSubdirectory: "",
+                fileManager: fileManager
+            )
+            let resourceValues = try? nodePaths.clipboardURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if resourceValues?.isSymbolicLink == true {
+                return (false, "Refused to read virtual clipboard: symbolic link is not allowed.")
+            }
+            guard fileManager.fileExists(atPath: resolved.path) else {
+                return (true, "")
+            }
+            let text = try String(contentsOf: resolved, encoding: .utf8)
             return (true, text)
         } catch {
             return (false, "Failed to read virtual clipboard: \(error.localizedDescription)")
@@ -497,7 +697,17 @@ public enum MorphVirtualComputer {
     ) -> (ok: Bool, output: String) {
         let nodePaths = MorphMiniComputer.provisionNode(at: nodeHome, fileManager: fileManager)
         do {
-            try Data(text.utf8).write(to: nodePaths.clipboardURL, options: .atomic)
+            let resolved = try resolvePath(
+                nodePaths.clipboardURL.lastPathComponent,
+                nodeHome: nodePaths.homeURL,
+                defaultSubdirectory: "",
+                fileManager: fileManager
+            )
+            let resourceValues = try? nodePaths.clipboardURL.resourceValues(forKeys: [.isSymbolicLinkKey])
+            if resourceValues?.isSymbolicLink == true {
+                return (false, "Refused to write virtual clipboard: symbolic link is not allowed.")
+            }
+            try Data(text.utf8).write(to: resolved, options: .atomic)
             return (true, "Wrote \(text.count) chars to Morph Virtual Computer clipboard.")
         } catch {
             return (false, "Failed to write virtual clipboard: \(error.localizedDescription)")
@@ -512,9 +722,9 @@ public enum MorphVirtualComputer {
         _ url: URL,
         fileManager: FileManager,
         depth: Int = 0
-    ) -> URL {
+    ) throws -> URL {
         guard depth < 16 else {
-            return url.standardizedFileURL
+            throw MorphVirtualComputerError.pathOutsideJail(url.path)
         }
         let standardized = url.standardizedFileURL
         var trailing: [String] = []
@@ -534,7 +744,7 @@ public enum MorphVirtualComputer {
                 for component in trailing.reversed() {
                     rebuilt.appendPathComponent(component)
                 }
-                return canonicalizeURL(rebuilt, fileManager: fileManager, depth: depth + 1)
+                return try canonicalizeURL(rebuilt, fileManager: fileManager, depth: depth + 1)
             }
 
             if fileManager.fileExists(atPath: path) {

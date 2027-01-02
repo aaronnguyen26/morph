@@ -45,7 +45,11 @@ public actor MuseLauncher {
     public static let defaultPollIntervalNanoseconds: UInt64 = 500_000_000
     public static let defaultTimeoutSeconds: TimeInterval = 30.0
     public static let defaultIdleTimeoutSeconds: TimeInterval = 300.0
-    public static let defaultLogPath = "/tmp/morph-backend.log"
+    public static var defaultLogPath: String {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Morph/morph-backend.log")
+            .path
+    }
 
     public nonisolated let autoStartEnabled: Bool
 
@@ -60,6 +64,8 @@ public actor MuseLauncher {
 
     private var inFlightTask: Task<[String]?, Never>?
     private var inFlightTaskID: UUID?
+    private var inFlightWaiters: [UUID: CheckedContinuation<[String]?, Never>] = [:]
+    private var spawnedByInFlightTask = false
     private var ownedPID: Int32?
     private let syncOwnedPID = LockedPID()
     private var idleTask: Task<Void, Never>?
@@ -193,18 +199,24 @@ public actor MuseLauncher {
         }
     }
 
-    private static func openLogFileHandle(atPath path: String) -> FileHandle? {
+    static func openLogFileHandle(atPath path: String) -> FileHandle? {
         let fm = FileManager.default
-        if !fm.fileExists(atPath: path) {
-            guard fm.createFile(atPath: path, contents: nil) else {
-                return nil
-            }
-        }
-        guard let handle = FileHandle(forWritingAtPath: path) else {
+        let parentURL = URL(fileURLWithPath: path).deletingLastPathComponent()
+        do {
+            try fm.createDirectory(
+                at: parentURL,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
             return nil
         }
-        _ = try? handle.seekToEnd()
-        return handle
+
+        let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            return nil
+        }
+        return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     /// Ensures the local backend is running and ready to serve requests.
@@ -218,88 +230,146 @@ public actor MuseLauncher {
     public func ensureRunning(
         probe overrideProbe: ReadinessProbe? = nil
     ) async -> [String]? {
-        if let existing = inFlightTask {
-            return await existing.value
-        }
-
-        let activeProbe = overrideProbe ?? readinessProbe
-        let enabled = autoStartEnabled
-        let locator = binaryLocator
-        let spawner = processSpawner
-        let pollNs = pollIntervalNanoseconds
-        let timeout = timeoutSeconds
-
-        let taskID = UUID()
-        let task = Task<[String]?, Never> {
-            // 1. Check if already running before spawning anything.
-            if let models = await activeProbe(), !models.isEmpty {
-                return models
-            }
-
-            guard enabled else {
-                return nil
-            }
-
-            guard let binaryURL = locator() else {
-                return nil
-            }
-
-            let spawnedPID: Int32?
-            do {
-                spawnedPID = try spawner(binaryURL, ["serve"])
-            } catch {
-                return nil
-            }
-            if let spawnedPID {
-                self.setOwnedPID(spawnedPID)
-            }
-
-            // 2. Poll until ready or timeout expires.
-            let deadline = Date().addingTimeInterval(timeout)
-            while Date() < deadline {
-                if Task.isCancelled {
-                    if spawnedPID != nil {
-                        self.stopOwnedProcess()
-                    }
-                    return nil
-                }
-                do {
-                    try await Task.sleep(nanoseconds: pollNs)
-                } catch {
-                    if spawnedPID != nil {
-                        self.stopOwnedProcess()
-                    }
-                    return nil
-                }
-                if let models = await activeProbe(), !models.isEmpty {
-                    return models
-                }
-            }
-
-            if spawnedPID != nil {
-                self.stopOwnedProcess()
-            }
+        if Task.isCancelled {
             return nil
         }
 
-        inFlightTask = task
-        inFlightTaskID = taskID
+        let activeTaskID: UUID
+        if let existingID = inFlightTaskID, inFlightTask != nil {
+            activeTaskID = existingID
+        } else {
+            let activeProbe = overrideProbe ?? readinessProbe
+            let enabled = autoStartEnabled
+            let locator = binaryLocator
+            let spawner = processSpawner
+            let pollNs = pollIntervalNanoseconds
+            let timeout = timeoutSeconds
 
-        let result = await task.value
-        if inFlightTaskID == taskID {
-            inFlightTask = nil
-            inFlightTaskID = nil
+            let taskID = UUID()
+            let task = Task<[String]?, Never> {
+                let result: [String]? = await {
+                    if let models = await activeProbe(), !models.isEmpty {
+                        return models
+                    }
+
+                    guard enabled else {
+                        return nil
+                    }
+
+                    guard let binaryURL = locator() else {
+                        return nil
+                    }
+
+                    let spawnedPID: Int32?
+                    do {
+                        spawnedPID = try spawner(binaryURL, ["serve"])
+                    } catch {
+                        return nil
+                    }
+                    if let spawnedPID {
+                        self.setOwnedPID(spawnedPID, forTaskID: taskID)
+                    }
+
+                    let deadline = Date().addingTimeInterval(timeout)
+                    while Date() < deadline {
+                        if Task.isCancelled {
+                            if spawnedPID != nil {
+                                self.stopOwnedProcess()
+                            }
+                            return nil
+                        }
+                        do {
+                            try await Task.sleep(nanoseconds: pollNs)
+                        } catch {
+                            if spawnedPID != nil {
+                                self.stopOwnedProcess()
+                            }
+                            return nil
+                        }
+                        if let models = await activeProbe(), !models.isEmpty {
+                            return models
+                        }
+                    }
+
+                    if spawnedPID != nil {
+                        self.stopOwnedProcess()
+                    }
+                    return nil
+                }()
+
+                self.finishInFlightTask(id: taskID, result: result)
+                return result
+            }
+
+            spawnedByInFlightTask = false
+            inFlightTask = task
+            inFlightTaskID = taskID
+            activeTaskID = taskID
         }
-        return result
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled {
+                    if inFlightWaiters.isEmpty {
+                        inFlightTask?.cancel()
+                        inFlightTask = nil
+                        inFlightTaskID = nil
+                        if spawnedByInFlightTask {
+                            spawnedByInFlightTask = false
+                            stopOwnedProcess()
+                        }
+                    }
+                    continuation.resume(returning: nil)
+                    return
+                }
+                inFlightWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(waiterID, taskID: activeTaskID)
+            }
+        }
     }
 
-    private func setOwnedPID(_ pid: Int32) {
+    private func cancelWaiter(_ waiterID: UUID, taskID: UUID) {
+        guard inFlightTaskID == taskID else { return }
+        guard let continuation = inFlightWaiters.removeValue(forKey: waiterID) else { return }
+        if inFlightWaiters.isEmpty {
+            inFlightTask?.cancel()
+            inFlightTask = nil
+            inFlightTaskID = nil
+            if spawnedByInFlightTask {
+                spawnedByInFlightTask = false
+                stopOwnedProcess()
+            }
+        }
+        continuation.resume(returning: nil)
+    }
+
+    private func finishInFlightTask(id taskID: UUID, result: [String]?) {
+        guard inFlightTaskID == taskID else { return }
+        let waiters = inFlightWaiters
+        inFlightWaiters.removeAll()
+        inFlightTask = nil
+        inFlightTaskID = nil
+        spawnedByInFlightTask = false
+        for (_, continuation) in waiters {
+            continuation.resume(returning: result)
+        }
+    }
+
+    private func setOwnedPID(_ pid: Int32, forTaskID taskID: UUID) {
         ownedPID = pid
         syncOwnedPID.set(pid)
+        if inFlightTaskID == taskID {
+            spawnedByInFlightTask = true
+        }
     }
 
     /// Stops any Morph-spawned `magnitude serve` process and clears the idle timer.
     public func stopOwnedProcess() {
+        spawnedByInFlightTask = false
         idleTask?.cancel()
         idleTask = nil
         ownedPID = nil

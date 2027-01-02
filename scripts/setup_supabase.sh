@@ -27,12 +27,10 @@ for p in projects:
     if p.get("name", "").lower() == "morph":
         print(p["id"])
         sys.exit(0)
-if projects:
-    print(projects[0]["id"])
 ')"
 
 if [ -z "$PROJECT_REF" ]; then
-    echo "❌ No Supabase project found in your account. Create one in Supabase or run: supabase projects create morph"
+    echo "❌ No Supabase project named '\''morph'\'' found in your account. Create it in Supabase or run: supabase projects create morph"
     exit 1
 fi
 

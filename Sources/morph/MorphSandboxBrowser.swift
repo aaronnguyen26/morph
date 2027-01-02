@@ -35,6 +35,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     internal let webView: WKWebView
+    private let userContentController: WKUserContentController
     internal let snapshotURL: URL?
     internal var onStateChange: (@MainActor () -> Void)?
     internal var shouldSuppressLivePreview: (@MainActor () -> Bool)?
@@ -46,6 +47,9 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     private var lastDialogMessage: String?
     private var sessionGeneration: Int = 0
     private var lastReadObservationGeneration: Int?
+    private var lastPageObservedGeneration: Int?
+    private var lastObservedURL: String?
+    private var lastObservedSPARouteVersion: Int = 0
     private var progressObservation: NSKeyValueObservation?
     nonisolated(unsafe) private var willTerminateObserver: NSObjectProtocol?
 
@@ -59,6 +63,38 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
         let config = WKWebViewConfiguration()
         config.websiteDataStore = websiteDataStore
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let spaRouteHookJS = """
+        (() => {
+            if (window.__morphSPARouteHooked) return;
+            window.__morphSPARouteHooked = true;
+            window.__morphSPARouteVersion = window.__morphSPARouteVersion || 0;
+            const bump = () => { window.__morphSPARouteVersion = (window.__morphSPARouteVersion || 0) + 1; };
+            const origPush = history.pushState;
+            if (typeof origPush === 'function') {
+                history.pushState = function(...args) {
+                    const res = origPush.apply(this, args);
+                    bump();
+                    return res;
+                };
+            }
+            const origReplace = history.replaceState;
+            if (typeof origReplace === 'function') {
+                history.replaceState = function(...args) {
+                    const res = origReplace.apply(this, args);
+                    bump();
+                    return res;
+                };
+            }
+            window.addEventListener('popstate', bump, true);
+            window.addEventListener('hashchange', bump, true);
+        })();
+        """
+        config.userContentController.addUserScript(WKUserScript(
+            source: spaRouteHookJS,
+            injectionTime: .atDocumentStart,
+            forMainFrameOnly: true
+        ))
+        self.userContentController = config.userContentController
         self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 1280, height: 800), configuration: config)
         self.webView.customUserAgent = MorphSandboxBrowser.defaultSafariUserAgent
         self.webView.allowsBackForwardNavigationGestures = false
@@ -174,7 +210,12 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
         }
 
         let targetURL: URL
-        if scheme == "file" {
+        if scheme == "http" || scheme == "https" {
+            if let ssrfError = OSAutomationTools.validatePublicHTTPURL(url) {
+                return (false, ssrfError)
+            }
+            targetURL = url
+        } else if scheme == "file" {
             if let host = url.host?.lowercased(), !host.isEmpty, host != "localhost" {
                 return (false, "Refused to open remote file URL '\(urlString)'.")
             }
@@ -193,6 +234,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
 
         isShowingHomeScreen = false
         lastDialogMessage = nil
+        await ensureSSRFContentRuleListInstalled()
         let navResult = await loadAndWait(url: targetURL, timeoutSeconds: 12.0)
         if case .failure(let error) = navResult {
             let currentURL = webView.url?.absoluteString ?? targetURL.absoluteString
@@ -215,6 +257,9 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     public func loadHTML(_ html: String, baseURL: URL? = nil) async -> (ok: Bool, summary: String) {
         isShowingHomeScreen = (html == MorphSandboxBrowser.virtualComputerHomeHTML)
         lastDialogMessage = nil
+        await ensureSSRFContentRuleListInstalled()
+        pendingSyntheticHTMLBaseURL = baseURL?.absoluteString
+        defer { pendingSyntheticHTMLBaseURL = nil }
         let navResult = await awaitNavigation(timeoutSeconds: 10.0) {
             webView.loadHTMLString(html, baseURL: baseURL)
         }
@@ -287,7 +332,49 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     private func bumpObservationGeneration() {
         observationGeneration += 1
         lastReadObservationGeneration = nil
+        lastPageObservedGeneration = nil
+        lastObservedURL = nil
         onStateChange?()
+    }
+
+    private func currentSPARouteVersion() async -> Int {
+        if let val = try? await webView.evaluateJavaScript("window.__morphSPARouteVersion || 0") as? Int {
+            return val
+        }
+        if let num = try? await webView.evaluateJavaScript("window.__morphSPARouteVersion || 0") as? NSNumber {
+            return num.intValue
+        }
+        return lastObservedSPARouteVersion
+    }
+
+    private func recordPageObservation(url: String?, includeElements: Bool) async {
+        lastPageObservedGeneration = observationGeneration
+        if includeElements {
+            lastReadObservationGeneration = observationGeneration
+        }
+        lastObservedURL = url ?? webView.url?.absoluteString
+        lastObservedSPARouteVersion = await currentSPARouteVersion()
+        _ = try? await webView.evaluateJavaScript("if (document.documentElement && document.documentElement.dataset) { document.documentElement.dataset.morphObsToken = '\(observationGeneration)'; }")
+    }
+
+    private func checkAndBumpForSPAChange() async {
+        if let observedURL = lastObservedURL,
+           let currentURL = webView.url?.absoluteString,
+           currentURL != observedURL {
+            bumpObservationGeneration()
+            return
+        }
+        if lastPageObservedGeneration == observationGeneration {
+            let currentVersion = await currentSPARouteVersion()
+            if currentVersion != lastObservedSPARouteVersion {
+                bumpObservationGeneration()
+                return
+            }
+            let tokenMatches = (try? await webView.evaluateJavaScript("(document.documentElement && document.documentElement.dataset && document.documentElement.dataset.morphObsToken === '\(observationGeneration)') ? '1' : '0'") as? String) == "1"
+            if !tokenMatches {
+                bumpObservationGeneration()
+            }
+        }
     }
 
     private func validateObservationBinding(target: String, observationID: String?) -> String? {
@@ -295,6 +382,9 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
             if expectedID != currentObservationID {
                 return "Stale observation_id '\(expectedID)' (current is '\(currentObservationID)'). Call noca_observe / readPage() before acting."
             }
+        }
+        if lastPageObservedGeneration != observationGeneration {
+            return "Stale page observation for '\(target)' after navigation (current observation_id: \(currentObservationID)). Call noca_observe / readPage() before acting."
         }
         if Self.isIndexedSelector(target), lastReadObservationGeneration != observationGeneration {
             return "Stale element index '\(target)' after navigation (current observation_id: \(currentObservationID)). Call noca_observe / readPage() to refresh element indices."
@@ -363,6 +453,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
                 hasAuthenticatedCues: hasAuthenticatedCues,
                 visibleTextLength: textLength
             )
+            await recordPageObservation(url: finalURL, includeElements: false)
             let signInPrefix = needsUserSignIn ? "\(Self.signInGuidanceText)\n" : ""
             let suffix = truncated ? "\n... [truncated]" : ""
             return (true, "\(obsHeader)\(signInPrefix)Title: \(title)\nURL: \(finalURL)\n\nVisible Text:\n\(text)\(suffix)")
@@ -553,9 +644,8 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
                 return (false, "Failed to parse page content.")
             }
 
-            lastReadObservationGeneration = observationGeneration
-
             let url = (obj["url"] as? String) ?? (webView.url?.absoluteString ?? "about:blank")
+            await recordPageObservation(url: url, includeElements: true)
             let title = (obj["title"] as? String) ?? (webView.title ?? "")
             let text = (obj["text"] as? String) ?? ""
             let truncated = (obj["truncated"] as? Bool) ?? false
@@ -723,7 +813,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return (currentObservationID, "", [])
         }
-        lastReadObservationGeneration = observationGeneration
+        await recordPageObservation(url: nil, includeElements: true)
         let snippet = (obj["snippet"] as? String) ?? ""
         let elements = (obj["elements"] as? [String]) ?? []
         return (currentObservationID, snippet, elements)
@@ -795,6 +885,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
         guard !trimmed.isEmpty else {
             return (false, "Click target cannot be empty.")
         }
+        await checkAndBumpForSPAChange()
         if let staleError = validateObservationBinding(target: trimmed, observationID: observationID) {
             return (false, staleError)
         }
@@ -932,6 +1023,7 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
         guard !trimmedSelector.isEmpty else {
             return (false, "Selector cannot be empty.")
         }
+        await checkAndBumpForSPAChange()
         if let staleError = validateObservationBinding(target: trimmedSelector, observationID: observationID) {
             return (false, staleError)
         }
@@ -1114,7 +1206,12 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
 
     /// Scrolls the sandbox browser vertically by `deltaY` pixels.
     /// Falls back to scrolling the largest visible inner scrollable container when `window.scrollY` does not change.
-    public func scroll(deltaY: Int) async -> (ok: Bool, summary: String) {
+    public func scroll(deltaY: Int, observationID: String? = nil) async -> (ok: Bool, summary: String) {
+        await checkAndBumpForSPAChange()
+        if let staleError = validateObservationBinding(target: "scroll", observationID: observationID) {
+            return (false, staleError)
+        }
+
         let js = """
         (() => {
             const deltaY = \(deltaY);
@@ -1212,10 +1309,14 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     /// Dispatches a keyboard event (`Enter`, `Escape`, `Tab`, `Cmd+Enter`, `Ctrl+K`, `Alt+ArrowLeft`, `Shift+Tab`, etc.) to the focused element in the offscreen browser.
-    public func pressKey(key: String) async -> (ok: Bool, summary: String) {
+    public func pressKey(key: String, observationID: String? = nil) async -> (ok: Bool, summary: String) {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return (false, "Key cannot be empty.")
+        }
+        await checkAndBumpForSPAChange()
+        if let staleError = validateObservationBinding(target: trimmed, observationID: observationID) {
+            return (false, staleError)
         }
 
         let urlBefore = webView.url?.absoluteString ?? ""
@@ -1719,7 +1820,94 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
         resolvePendingNavigation(with: result)
     }
 
+    private static var cachedSSRFContentRuleList: WKContentRuleList?
+    private var hasInstalledSSRFContentRuleList = false
+    private var pendingSyntheticHTMLBaseURL: String?
+
+    private func ensureSSRFContentRuleListInstalled() async {
+        guard !hasInstalledSSRFContentRuleList else { return }
+        if let cached = Self.cachedSSRFContentRuleList {
+            userContentController.add(cached)
+            hasInstalledSSRFContentRuleList = true
+            return
+        }
+        let ssrfRulesJSON = """
+        [
+          {"trigger":{"url-filter":"^https?://localhost[:/?#]"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://localhost$"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://[^/]+\\\\.localhost[:/?#]"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://[^/]+\\\\.local[:/?#]"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://127\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://10\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://192\\\\.168\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://169\\\\.254\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://0\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://172\\\\.1[6-9]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://172\\\\.2[0-9]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://172\\\\.3[01]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://100\\\\.6[4-9]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://100\\\\.[7-9][0-9]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://100\\\\.1[01][0-9]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://100\\\\.12[0-7]\\\\."},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://\\\\[::1\\\\]"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://\\\\[::\\\\]"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://\\\\[fc"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://\\\\[fd"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://\\\\[fe[89ab]"},"action":{"type":"block"}},
+          {"trigger":{"url-filter":"^https?://\\\\[::ffff:"},"action":{"type":"block"}}
+        ]
+        """
+        if let compiled = try? await WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "morph-sandbox-ssrf-block-v3",
+            encodedContentRuleList: ssrfRulesJSON
+        ) {
+            Self.cachedSSRFContentRuleList = compiled
+            userContentController.add(compiled)
+            hasInstalledSSRFContentRuleList = true
+        }
+    }
+
     // MARK: - WKNavigationDelegate
+
+    internal static func isAllowedNavigationURL(_ url: URL?) -> Bool {
+        guard let url else {
+            return true
+        }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "http" || scheme == "https" {
+            return OSAutomationTools.validatePublicHTTPURL(url) == nil
+        }
+        guard scheme == "file" else {
+            return true
+        }
+        if let host = url.host?.lowercased(), !host.isEmpty, host != "localhost" {
+            return false
+        }
+        let filePath = url.path
+        guard !filePath.isEmpty else {
+            return false
+        }
+        return (try? MorphVirtualComputer.resolvePath(filePath)) != nil
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        if let syntheticBase = pendingSyntheticHTMLBaseURL,
+           navigationAction.targetFrame?.isMainFrame == true,
+           navigationAction.request.url?.absoluteString == syntheticBase {
+            pendingSyntheticHTMLBaseURL = nil
+            decisionHandler(.allow)
+            return
+        }
+        guard Self.isAllowedNavigationURL(navigationAction.request.url) else {
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         bumpObservationGeneration()
@@ -1772,6 +1960,9 @@ public final class MorphSandboxSession: NSObject, WKNavigationDelegate, WKUIDele
     ) -> WKWebView? {
         // Route target="_blank" and window.open() navigations in-place without opening a visible window.
         if navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false {
+            guard Self.isAllowedNavigationURL(navigationAction.request.url) else {
+                return nil
+            }
             webView.load(navigationAction.request)
         }
         return nil
@@ -2836,12 +3027,12 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
         await activeSession.typeText(selector: selector, text: text, submit: submit, observationID: observationID)
     }
 
-    public func scroll(deltaY: Int) async -> (ok: Bool, summary: String) {
-        await activeSession.scroll(deltaY: deltaY)
+    public func scroll(deltaY: Int, observationID: String? = nil) async -> (ok: Bool, summary: String) {
+        await activeSession.scroll(deltaY: deltaY, observationID: observationID)
     }
 
-    public func pressKey(key: String) async -> (ok: Bool, summary: String) {
-        await activeSession.pressKey(key: key)
+    public func pressKey(key: String, observationID: String? = nil) async -> (ok: Bool, summary: String) {
+        await activeSession.pressKey(key: key, observationID: observationID)
     }
 
     public func wait(milliseconds: Int) async -> (ok: Bool, summary: String) {
@@ -2877,6 +3068,14 @@ public final class MorphSandboxBrowser: NSObject, WKNavigationDelegate, WKUIDele
     }
 
     // MARK: - WKNavigationDelegate & WKUIDelegate Forwarding
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping @MainActor (WKNavigationActionPolicy) -> Void
+    ) {
+        defaultSession.webView(webView, decidePolicyFor: navigationAction, decisionHandler: decisionHandler)
+    }
 
     public func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         defaultSession.webView(webView, didCommit: navigation)

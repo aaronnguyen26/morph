@@ -60,10 +60,11 @@ public final class MorphTheme: ObservableObject {
     public static let shared = MorphTheme()
     
     private let kThemeModeKey = "MorphThemeMode"
+    private let userDefaults: UserDefaults?
     
     @Published public var mode: MorphThemeMode {
         didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: kThemeModeKey)
+            userDefaults?.set(mode.rawValue, forKey: kThemeModeKey)
             updateEffectiveAppearance()
         }
     }
@@ -72,8 +73,9 @@ public final class MorphTheme: ObservableObject {
     
     private var cancellables = Set<AnyCancellable>()
     
-    public init() {
-        let saved = UserDefaults.standard.string(forKey: kThemeModeKey)
+    public init(userDefaults: UserDefaults? = MorphEnvironment.isTestingEnvironment ? nil : .standard) {
+        self.userDefaults = userDefaults
+        let saved = userDefaults?.string(forKey: kThemeModeKey)
         let initialMode = saved.flatMap(MorphThemeMode.init(rawValue:)) ?? .dark
         self.mode = initialMode
 
