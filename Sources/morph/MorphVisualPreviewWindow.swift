@@ -3,12 +3,15 @@ import Charts
 import SwiftUI
 
 @MainActor
-public final class MorphVisualPreviewController {
+public final class MorphVisualPreviewController: NSObject, ObservableObject, NSWindowDelegate {
     public static let shared = MorphVisualPreviewController()
 
+    @Published public private(set) var isPresented: Bool = false
     public private(set) var window: NSWindow?
 
-    private init() {}
+    private override init() {
+        super.init()
+    }
 
     public func showChart(_ spec: MarkdownFormatting.ChartSpec) {
         present(.chart(spec))
@@ -20,6 +23,18 @@ public final class MorphVisualPreviewController {
 
     public func close() {
         window?.orderOut(nil)
+        if isPresented {
+            isPresented = false
+            MorphController.shared?.restoreAfterVisualPreview()
+        }
+    }
+
+    public func windowWillClose(_ notification: Notification) {
+        guard (notification.object as? NSWindow) === window else { return }
+        if isPresented {
+            isPresented = false
+            MorphController.shared?.restoreAfterVisualPreview()
+        }
     }
 
     private func present(_ content: MorphVisualPreviewContent) {
@@ -39,9 +54,15 @@ public final class MorphVisualPreviewController {
             created.titleVisibility = .hidden
             created.isReleasedWhenClosed = false
             created.isMovableByWindowBackground = true
+            created.delegate = self
             created.center()
             self.window = created
             previewWindow = created
+        }
+
+        if !isPresented {
+            isPresented = true
+            MorphController.shared?.prepareForVisualPreview()
         }
 
         let theme = MorphTheme.shared

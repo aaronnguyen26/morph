@@ -326,21 +326,11 @@ final class FluidThreadTests: XCTestCase {
         model.islandMode = .history
         try capture(model: model, width: 680, height: 456, filename: "test_shot_7_history.png")
 
-        // 8b. Hub Schedules tab
+        // 8b. Hub Schedules tab (Concept 5A daily buckets + Concept 4A bottom input)
         let testScheduleStore = MorphScheduleStore.shared
-        let s1 = testScheduleStore.schedule(
-            title: "Morning Weather Brief",
-            kind: .task,
-            goalOrMessage: "Check LA weather and summarize",
-            delaySeconds: 3600,
-            intervalSeconds: 86400
-        )
-        let s2 = testScheduleStore.schedule(
-            title: "Submit Expense Report",
-            kind: .reminder,
-            goalOrMessage: "Remember to submit Q1 receipts",
-            delaySeconds: 900
-        )
+        let s1 = testScheduleStore.scheduleFromNaturalLanguage("At 8:00 a.m., give me a morning brief")!
+        let s2 = testScheduleStore.scheduleFromNaturalLanguage("At 2:00 p.m., run repo healthcheck")!
+        let s3 = testScheduleStore.scheduleFromNaturalLanguage("At 5:00 p.m., I want you to pull up my calendar and summarize what I have done for today")!
         let schedulesHub = ZStack {
             Color(red: 0.06, green: 0.07, blue: 0.11)
             FluidHistoryView(
@@ -351,7 +341,7 @@ final class FluidThreadTests: XCTestCase {
                 initialTab: .schedules
             )
             .frame(width: 680, height: 456)
-            .background(Color(red: 0.085, green: 0.088, blue: 0.10))
+            .background(Color(red: 0.078, green: 0.078, blue: 0.090))
             .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         }
         let hubHosting = NSHostingView(rootView: schedulesHub)
@@ -366,6 +356,7 @@ final class FluidThreadTests: XCTestCase {
         }
         _ = testScheduleStore.cancel(id: s1.id)
         _ = testScheduleStore.cancel(id: s2.id)
+        _ = testScheduleStore.cancel(id: s3.id)
 
         // 10. Parallel Sub-Agents Vertical Timeline (Option 1)
         model.conversationStore.startNewConversation()
@@ -1164,5 +1155,274 @@ final class FluidThreadTests: XCTestCase {
         XCTAssertEqual(MorphScheduleStore.intervalLabel(for: 900), "Every 15m")
         XCTAssertEqual(MorphScheduleStore.intervalLabel(for: 14400), "Every 4h")
         XCTAssertEqual(MorphScheduleStore.intervalLabel(for: 86400), "Daily")
+    }
+
+    func testDynamicIslandResetCreatesNewConversationWithoutMutatingPrevious() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-island-isolation-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let model = NotchModel()
+        model.conversationStore = MorphConversationStore(storageDirectoryURL: tempDir)
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        let first = model.conversationStore.resolveMentionedBotAndPrompt(from: "@Researcher Compare Q3 pricing notes")
+        model.conversationStore.selectBot(first.bot.id)
+        let researcherConv = model.conversationStore.appendUserTurn(first.cleanPrompt, botID: first.bot.id)
+        model.islandMode = .conversation
+
+        XCTAssertEqual(model.conversationStore.conversations.count, 1)
+        XCTAssertEqual(researcherConv.botID, "researcher")
+
+        controller.resetToCompactDynamicIsland()
+        XCTAssertEqual(model.islandMode, .idle)
+        XCTAssertNil(model.conversationStore.activeConversationID)
+
+        let second = model.conversationStore.resolveMentionedBotAndPrompt(from: "@Coder Write unit tests")
+        model.conversationStore.selectBot(second.bot.id)
+        let coderConv = model.conversationStore.appendUserTurn(second.cleanPrompt, botID: second.bot.id)
+        model.islandMode = .conversation
+
+        XCTAssertEqual(model.conversationStore.conversations.count, 2)
+        XCTAssertNotEqual(coderConv.id, researcherConv.id)
+        XCTAssertEqual(coderConv.botID, "coder")
+        XCTAssertEqual(coderConv.turns.map(\.text), ["Write unit tests"])
+
+        let preservedResearcher = try XCTUnwrap(
+            model.conversationStore.conversations.first(where: { $0.id == researcherConv.id })
+        )
+        XCTAssertEqual(preservedResearcher.botID, "researcher")
+        XCTAssertEqual(preservedResearcher.turns.map(\.text), ["Compare Q3 pricing notes"])
+    }
+
+    func testNaturalLanguageScheduleParsingSmartTitleAndBuckets() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-nl-sched-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let store = MorphScheduleStore(storageURL: tempURL)
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone.current
+        let baseNow = calendar.date(from: DateComponents(year: 2027, month: 1, day: 1, hour: 7, minute: 0))!
+
+        let calItem = try XCTUnwrap(
+            store.scheduleFromNaturalLanguage(
+                "At 5:00 p.m., I want you to pull up my calendar and summarize what I have done for today",
+                now: baseNow,
+                calendar: calendar
+            )
+        )
+        XCTAssertEqual(calItem.title, "Calendar Summary")
+        XCTAssertEqual(calItem.kind, .task)
+        XCTAssertEqual(calendar.component(.hour, from: calItem.nextRunAt), 17)
+        XCTAssertEqual(MorphScheduleStore.dailyBucket(for: calItem.nextRunAt, calendar: calendar), .evening)
+        XCTAssertEqual(MorphScheduleStore.clockTimeLabel(for: calItem.nextRunAt), "5:00 PM")
+
+        let okSixItem = try XCTUnwrap(
+            store.scheduleFromNaturalLanguage(
+                "OK, give me a morning update at 6am",
+                now: baseNow,
+                calendar: calendar
+            )
+        )
+        XCTAssertEqual(okSixItem.title, "Morning Update")
+        XCTAssertEqual(MorphScheduleStore.clockTimeLabel(for: okSixItem.nextRunAt), "6:00 AM")
+
+        let contextFallback = try XCTUnwrap(
+            store.scheduleFromNaturalLanguage(
+                "OK give me that at 6",
+                recentConversationTitles: ["Q3 Pricing Research"],
+                now: baseNow,
+                calendar: calendar
+            )
+        )
+        XCTAssertEqual(contextFallback.title, "Q3 Pricing Research")
+
+        let morningItem = try XCTUnwrap(
+            store.scheduleFromNaturalLanguage(
+                "Every morning at 8:00 a.m. give me a morning brief",
+                now: baseNow,
+                calendar: calendar
+            )
+        )
+        XCTAssertEqual(morningItem.title, "Morning Brief")
+        XCTAssertEqual(morningItem.intervalSeconds, 86400)
+        XCTAssertEqual(MorphScheduleStore.dailyBucket(for: morningItem.nextRunAt, calendar: calendar), .morning)
+
+        let afternoonItem = try XCTUnwrap(
+            store.scheduleFromNaturalLanguage(
+                "Remind me at 2:30 p.m. to submit expense report",
+                now: baseNow,
+                calendar: calendar
+            )
+        )
+        XCTAssertEqual(afternoonItem.title, "Expense Report")
+        XCTAssertEqual(afternoonItem.kind, .reminder)
+        XCTAssertEqual(MorphScheduleStore.dailyBucket(for: afternoonItem.nextRunAt, calendar: calendar), .afternoon)
+
+        let attachedItem = try XCTUnwrap(
+            store.scheduleFromNaturalLanguage(
+                "At 5:00 p.m., summarize my calendar",
+                goalOverride: "At 5:00 p.m., summarize my calendar\n\n[Attached File: notes.md]",
+                now: baseNow,
+                calendar: calendar
+            )
+        )
+        XCTAssertEqual(attachedItem.title, "Calendar Summary")
+        XCTAssertTrue(attachedItem.goalOrMessage.contains("[Attached File: notes.md]"))
+
+        XCTAssertEqual(MorphScheduleStore.recommendedEffortLevel(for: "Summarize my calendar"), .low)
+        XCTAssertEqual(MorphScheduleStore.recommendedEffortLevel(for: "Analyze and debug the auth worker logs"), .medium)
+    }
+
+    func testBackgroundConversationKeepsRunningAcrossNewChatSettingsAndOnlyEscStopsActive() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-bg-runner-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let model = NotchModel()
+        model.conversationStore = MorphConversationStore(storageDirectoryURL: tempDir)
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        // 1. Start Conversation A and submit a running task
+        let convA = model.conversationStore.appendUserTurn("Research Q3 pricing", botID: "researcher")
+        model.bindActiveRunner(to: convA.id)
+        let runnerA = model.agentRunner
+        model.islandMode = .conversation
+        _ = runnerA.submit(goal: "Research Q3 pricing")
+        XCTAssertTrue(runnerA.isRunning)
+
+        // 2. Create a new chat (Conversation B) — runnerA must keep running
+        let convB = model.conversationStore.startNewConversation(botID: "coder")
+        model.switchToConversationRunner(for: convB.id)
+        let runnerB = model.agentRunner
+        XCTAssertTrue(runnerB !== runnerA)
+        XCTAssertTrue(runnerA.isRunning)
+
+        // 3. Open Settings and press ESC to exit Settings — runnerA must keep running
+        model.islandMode = .settings
+        controller.handleEscapeKey()
+        XCTAssertEqual(model.islandMode, .conversation)
+        XCTAssertTrue(runnerA.isRunning)
+
+        // 4. Return to Dynamic Island — runnerA must STILL keep running
+        controller.resetToCompactDynamicIsland()
+        XCTAssertEqual(model.islandMode, .idle)
+        XCTAssertTrue(runnerA.isRunning)
+
+        // 5. Start a prompt on Conversation B while Conversation A runs in background
+        model.conversationStore.selectConversation(convB.id)
+        model.switchToConversationRunner(for: convB.id)
+        model.islandMode = .conversation
+        _ = model.agentRunner.submit(goal: "Write unit tests")
+        XCTAssertTrue(runnerB.isRunning)
+        XCTAssertTrue(runnerA.isRunning)
+
+        // 6. Switch back to Conversation A and press ESC — stops ONLY runnerA, runnerB keeps running
+        model.conversationStore.selectConversation(convA.id)
+        model.switchToConversationRunner(for: convA.id)
+        XCTAssertTrue(model.agentRunner === runnerA)
+        controller.handleEscapeKey()
+        XCTAssertFalse(runnerA.isRunning)
+        XCTAssertTrue(runnerB.isRunning)
+
+        runnerB.cancel()
+    }
+
+    func testWindowTrafficLightFullScreenAndResizableCustomSize() throws {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer { controller.teardown() }
+
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.panel.styleMask.contains(.resizable))
+
+        _ = model.conversationStore.appendUserTurn("Test full screen and resize")
+        model.islandMode = .conversation
+        let defaultWidth = controller.currentAgentPopupWidth
+        let defaultHeight = controller.currentAgentPopupHeight
+
+        // Custom stretch resize
+        model.customExpandedSize = NSSize(width: 920, height: 640)
+        XCTAssertEqual(controller.currentAgentPopupWidth, 920)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 640)
+
+        // Minimum clamp when shrinking smaller
+        model.customExpandedSize = NSSize(width: 200, height: 100)
+        XCTAssertEqual(controller.currentAgentPopupWidth, MorphController.agentPopupWidth)
+        XCTAssertEqual(controller.currentAgentPopupHeight, 280)
+
+        model.customExpandedSize = nil
+        XCTAssertEqual(controller.currentAgentPopupWidth, defaultWidth)
+        XCTAssertEqual(controller.currentAgentPopupHeight, defaultHeight)
+
+        // Green button: toggle full screen on and off
+        controller.toggleFullScreen()
+        XCTAssertTrue(model.isFullScreenExpanded)
+        if let screen = controller.targetScreen() {
+            XCTAssertEqual(controller.currentAgentPopupWidth, screen.visibleFrame.width)
+            XCTAssertEqual(controller.currentAgentPopupHeight, screen.visibleFrame.height)
+        }
+
+        // ESC exits full screen first without closing
+        controller.handleEscapeKey()
+        XCTAssertFalse(model.isFullScreenExpanded)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+    }
+
+    func testVisualPreviewHidesMorphUIAndRestoresOnClose() throws {
+        let model = NotchModel()
+        let controller = MorphController(model: model)
+        defer {
+            MorphVisualPreviewController.shared.close()
+            controller.teardown()
+        }
+
+        controller.presentAgentPopup()
+        XCTAssertTrue(controller.isAgentPopupOpen)
+
+        let spec = MarkdownFormatting.ChartSpec(
+            type: .line,
+            title: "NVDA Closing Price",
+            xLabel: "Month",
+            yLabel: "USD",
+            unit: "$",
+            data: [.init(label: "Jan", value: 180), .init(label: "Feb", value: 195)],
+            series: nil
+        )
+        MorphVisualPreviewController.shared.showChart(spec)
+        XCTAssertTrue(MorphVisualPreviewController.shared.isPresented)
+        XCTAssertFalse(controller.isAgentPopupOpen)
+
+        MorphVisualPreviewController.shared.close()
+        XCTAssertFalse(MorphVisualPreviewController.shared.isPresented)
+        XCTAssertTrue(controller.isAgentPopupOpen)
+    }
+
+    func testBaseSpotlightAnchorPreventsPostResizeJump() throws {
+        let screenFrame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let visibleFrame = NSRect(x: 0, y: 25, width: 1440, height: 850)
+        let resizedFrame = NSRect(x: 200, y: 210, width: 920, height: 640)
+
+        let baseAnchor = MorphController.baseSpotlightAnchor(fromPanelFrame: resizedFrame)
+        let widthDelta = resizedFrame.width - MorphController.agentPopupWidth
+        let adjustedAnchor = SpotlightAnchor(x: baseAnchor.x - widthDelta / 2, top: baseAnchor.top)
+
+        let resolved = MorphController.resolvedSpotlightFrame(
+            anchor: adjustedAnchor,
+            visible: visibleFrame,
+            screenFrame: screenFrame,
+            width: resizedFrame.width,
+            height: resizedFrame.height
+        )
+
+        XCTAssertEqual(resolved.frame.origin.x, resizedFrame.origin.x, accuracy: 0.5)
+        XCTAssertEqual(resolved.frame.origin.y, resizedFrame.origin.y, accuracy: 0.5)
+        XCTAssertEqual(resolved.frame.width, resizedFrame.width, accuracy: 0.5)
+        XCTAssertEqual(resolved.frame.height, resizedFrame.height, accuracy: 0.5)
     }
 }
