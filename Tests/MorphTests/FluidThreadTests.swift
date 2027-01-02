@@ -358,6 +358,32 @@ final class FluidThreadTests: XCTestCase {
         _ = testScheduleStore.cancel(id: s2.id)
         _ = testScheduleStore.cancel(id: s3.id)
 
+        // 8c. Hub Bots tab
+        let botsHub = ZStack {
+            Color(red: 0.06, green: 0.07, blue: 0.11)
+            FluidHistoryView(
+                model: model,
+                onBack: {},
+                onNewChat: {},
+                onSelectConversation: { _ in },
+                onCreateBot: {},
+                initialTab: .bots
+            )
+            .frame(width: 680, height: 456)
+            .background(Color(red: 0.078, green: 0.078, blue: 0.090))
+            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+        }
+        let botsHosting = NSHostingView(rootView: botsHub)
+        botsHosting.frame = NSRect(x: 0, y: 0, width: 680, height: 456)
+        botsHosting.appearance = NSAppearance(named: .darkAqua)
+        botsHosting.layoutSubtreeIfNeeded()
+        if let rep = botsHosting.bitmapImageRepForCachingDisplay(in: botsHosting.bounds) {
+            botsHosting.cacheDisplay(in: botsHosting.bounds, to: rep)
+            if let png = rep.representation(using: .png, properties: [:]) {
+                try png.write(to: dirURL.appendingPathComponent("test_shot_17_hub_bots.png"))
+            }
+        }
+
         // 10. Parallel Sub-Agents Vertical Timeline (Option 1)
         model.conversationStore.startNewConversation()
         model.conversationStore.appendUserTurn("Compare NVDA vs AMD Q1–Q4 and plot a chart")
@@ -1424,5 +1450,43 @@ final class FluidThreadTests: XCTestCase {
         XCTAssertEqual(resolved.frame.origin.y, resizedFrame.origin.y, accuracy: 0.5)
         XCTAssertEqual(resolved.frame.width, resizedFrame.width, accuracy: 0.5)
         XCTAssertEqual(resolved.frame.height, resizedFrame.height, accuracy: 0.5)
+    }
+
+    func testUpdateAndDeleteCustomBotPreservesBuiltIns() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("morph-bot-edit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = MorphConversationStore(storageDirectoryURL: tempDir)
+        let custom = store.createBot(
+            name: "Travel",
+            subtitle: "Flights and hotels",
+            instructions: "Compare flight options",
+            tools: [],
+            keepOngoingConversation: true
+        )
+        XCTAssertEqual(store.selectedBotID, custom.id)
+
+        store.updateBot(
+            id: custom.id,
+            name: "Travel Planner",
+            subtitle: "Flights, hotels, and itineraries",
+            instructions: "Present prices in a table"
+        )
+        let updated = try XCTUnwrap(store.bots.first(where: { $0.id == custom.id }))
+        XCTAssertEqual(updated.name, "Travel Planner")
+        XCTAssertEqual(updated.subtitle, "Flights, hotels, and itineraries")
+        XCTAssertEqual(updated.instructions, "Present prices in a table")
+
+        // Built-in bot cannot be deleted
+        let initialCount = store.bots.count
+        store.deleteBot(id: "morph")
+        XCTAssertEqual(store.bots.count, initialCount)
+
+        // Custom bot deletes cleanly and resets selectedBotID
+        store.deleteBot(id: custom.id)
+        XCTAssertFalse(store.bots.contains(where: { $0.id == custom.id }))
+        XCTAssertEqual(store.selectedBotID, "morph")
     }
 }
