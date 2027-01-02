@@ -126,6 +126,8 @@ struct MentionBotPopover: View {
     let bots: [MorphBot]
     @ObservedObject private var theme = MorphTheme.shared
     let onSelectBot: (MorphBot) -> Void
+    var onCreateBot: (() -> Void)? = nil
+    var onManageBots: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -171,6 +173,58 @@ struct MentionBotPopover: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("mention-bot-item-\(bot.id)")
+                }
+            }
+
+            if onCreateBot != nil || onManageBots != nil {
+                Divider()
+                    .overlay(theme.hairlineSubtle)
+                    .padding(.vertical, 4)
+
+                HStack(spacing: 6) {
+                    if let onCreateBot {
+                        Button(action: onCreateBot) {
+                            HStack(spacing: 5) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("New Bot")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(theme.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("mention-create-bot-button")
+                    }
+
+                    if let onManageBots {
+                        Button(action: onManageBots) {
+                            Text("Manage Bots")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(theme.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(theme.cardBackgroundSubtle.opacity(0.65))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("mention-manage-bots-button")
+                    }
                 }
             }
         }
@@ -605,6 +659,7 @@ struct FluidHistoryView: View {
     enum HubTab: String, CaseIterable {
         case chats = "Chats"
         case schedules = "Schedules"
+        case bots = "Bots"
     }
 
     private static let emeraldDot = Color(red: 0.28, green: 0.78, blue: 0.58)
@@ -618,28 +673,55 @@ struct FluidHistoryView: View {
     @State private var schedulePromptText: String = ""
     @State private var pendingScheduleAttachments: [MorphPendingAttachment] = []
     @State private var expandedScheduleID: UUID? = nil
+    @State private var editingBot: MorphBot? = nil
     @StateObject private var scheduleVoiceInput = MorphVoiceInputController()
     @FocusState private var isScheduleInputFocused: Bool
 
     let onBack: () -> Void
     let onNewChat: () -> Void
     let onSelectConversation: (MorphConversation) -> Void
+    var onCreateBot: () -> Void = {}
 
     init(
         model: NotchModel,
         onBack: @escaping () -> Void,
         onNewChat: @escaping () -> Void,
         onSelectConversation: @escaping (MorphConversation) -> Void,
-        initialTab: HubTab = .chats
+        onCreateBot: @escaping () -> Void = {},
+        initialTab: HubTab? = nil
     ) {
         self.model = model
         self.onBack = onBack
         self.onNewChat = onNewChat
         self.onSelectConversation = onSelectConversation
-        self._selectedTab = State(initialValue: initialTab)
+        self.onCreateBot = onCreateBot
+        let resolvedTab = initialTab ?? HubTab(rawValue: model.preferredHistoryTab) ?? .chats
+        self._selectedTab = State(initialValue: resolvedTab)
     }
 
     var body: some View {
+        Group {
+            if let botToEdit = editingBot {
+                FluidEditBotView(
+                    model: model,
+                    bot: botToEdit,
+                    onBack: {
+                        editingBot = nil
+                    },
+                    onClose: onBack
+                )
+            } else {
+                mainHubContent
+            }
+        }
+        .onChange(of: model.preferredHistoryTab) { _, newValue in
+            if let tab = HubTab(rawValue: newValue) {
+                selectedTab = tab
+            }
+        }
+    }
+
+    private var mainHubContent: some View {
         VStack(spacing: 0) {
             ZStack {
                 hubTabSegmentedPill
@@ -690,7 +772,7 @@ struct FluidHistoryView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("history-new-chat-button")
-                    } else {
+                    } else if selectedTab == .schedules {
                         Button {
                             isScheduleInputFocused = true
                         } label: {
@@ -703,20 +785,47 @@ struct FluidHistoryView: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("schedules-new-button")
                         .help("New Schedule")
+                    } else {
+                        Button(action: onCreateBot) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "plus")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("New Bot")
+                                    .font(.system(size: 11.5, weight: .medium))
+                            }
+                            .foregroundColor(theme.textPrimary)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                Capsule(style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                Capsule(style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("hub-new-bot-button")
                     }
                 }
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
+            .background(SpotlightDragHandle())
 
             Divider().overlay(theme.hairlineSubtle)
 
-            if selectedTab == .chats {
+            switch selectedTab {
+            case .chats:
                 chatsContent
-            } else {
+            case .schedules:
                 schedulesContent
+            case .bots:
+                botsContent
             }
         }
+        .background(SpotlightDragHandle())
         .background(theme.isDark ? Color(red: 0.078, green: 0.078, blue: 0.090) : theme.cardBackground)
     }
 
@@ -748,7 +857,9 @@ struct FluidHistoryView: View {
                     )
                 }
                 .buttonStyle(.plain)
-                .accessibilityIdentifier(tab == .chats ? "hub-tab-chats" : "hub-tab-schedules")
+                .accessibilityIdentifier(
+                    tab == .chats ? "hub-tab-chats" : (tab == .schedules ? "hub-tab-schedules" : "hub-tab-bots")
+                )
             }
         }
         .padding(2)
@@ -760,6 +871,65 @@ struct FluidHistoryView: View {
             Capsule(style: .continuous)
                 .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
         )
+    }
+
+    @ViewBuilder
+    private var botsContent: some View {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("CLICK ANY BOT TO EDIT")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(1.1)
+                    .foregroundColor(theme.textTertiary)
+                    .padding(.bottom, 2)
+
+                ForEach(model.conversationStore.bots) { bot in
+                    Button {
+                        editingBot = bot
+                    } label: {
+                        HStack(spacing: 12) {
+                            BotAvatarBadge(bot: bot, size: 32)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(bot.name)
+                                        .font(.system(size: 13.5, weight: .semibold))
+                                        .foregroundColor(theme.textPrimary)
+                                    Text("@\(bot.mentionHandle)")
+                                        .font(.system(size: 12, weight: .regular))
+                                        .foregroundColor(theme.textTertiary)
+                                }
+                                Text(bot.subtitle)
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(theme.textSecondary)
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 8)
+
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(theme.textTertiary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(theme.cardBackgroundSubtle)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("hub-bot-row-\(bot.id)")
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder
@@ -1338,14 +1508,25 @@ struct FluidCreateBotView: View {
     @ObservedObject private var theme = MorphTheme.shared
 
     @State private var name: String = ""
+    @State private var roleSummary: String = ""
     @State private var instructions: String = ""
     @State private var selectedStyle: PlushBudStyle = .peachSprout
-    @State private var selectedTools: Set<MorphBotTool> = [.mail, .calendar]
-    @State private var keepOngoingConversation: Bool = true
 
     let onBack: () -> Void
     let onClose: () -> Void
     let onCreated: (MorphBot) -> Void
+
+    private var derivedMentionHandle: String {
+        let cleaned = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "@", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        return cleaned.isEmpty ? "" : "@\(cleaned)"
+    }
+
+    private var canSubmit: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1357,7 +1538,7 @@ struct FluidCreateBotView: View {
                     action: onBack
                 )
                 Spacer()
-                Text("New Agent")
+                Text("Create New Bot")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundColor(theme.textPrimary)
                 Spacer()
@@ -1370,90 +1551,143 @@ struct FluidCreateBotView: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
+            .background(SpotlightDragHandle())
 
             Divider().overlay(theme.hairlineSubtle)
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 12) {
-                            PlushBudAvatarView(style: selectedStyle, size: 42)
-
-                            TextField(
-                                "",
-                                text: $name,
-                                prompt: Text("Agent name (e.g. Inbox Triage)").foregroundColor(theme.textTertiary)
-                            )
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(theme.textPrimary)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(theme.cardBackgroundSubtle)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                            )
-                            .accessibilityIdentifier("create-bot-name-field")
-                        }
+                VStack(alignment: .leading, spacing: 15) {
+                    VStack(alignment: .leading, spacing: 7) {
+                        Text("AVATAR")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.textTertiary)
 
                         ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 12) {
                                 ForEach(PlushBudStyle.allCases, id: \.self) { style in
                                     let isSelected = selectedStyle == style
                                     Button {
                                         selectedStyle = style
                                         MorphHaptics.alignment()
                                     } label: {
-                                        VStack(spacing: 3) {
-                                            PlushBudAvatarView(style: style, size: 28)
-                                            Text(style.label)
-                                                .font(.system(size: 9.5, weight: isSelected ? .semibold : .regular))
-                                                .foregroundColor(isSelected ? theme.textPrimary : theme.textTertiary)
-                                        }
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 5)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .fill(isSelected ? theme.cardBackgroundElevated : Color.clear)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                                                .opacity(isSelected ? 1 : 0)
-                                        )
+                                        PlushBudAvatarView(style: style, size: 36)
+                                            .opacity(isSelected ? 1.0 : 0.72)
+                                            .padding(3)
+                                            .overlay(
+                                                Circle()
+                                                    .strokeBorder(Color.white, lineWidth: isSelected ? 2 : 0)
+                                            )
                                     }
                                     .buttonStyle(.plain)
                                     .accessibilityIdentifier("create-bot-style-\(style.rawValue)")
                                 }
                             }
                             .padding(.vertical, 2)
+                            .padding(.horizontal, 2)
+                        }
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("BOT NAME")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(0.8)
+                                .foregroundColor(theme.textTertiary)
+
+                            TextField(
+                                "",
+                                text: $name,
+                                prompt: Text("e.g. Travel Planner").foregroundColor(theme.textTertiary)
+                            )
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .foregroundColor(theme.textPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                            .accessibilityIdentifier("create-bot-name-field")
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("MENTION HANDLE")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .tracking(0.8)
+                                .foregroundColor(theme.textTertiary)
+
+                            Text(derivedMentionHandle.isEmpty ? "@travel" : derivedMentionHandle)
+                                .font(.system(size: 13))
+                                .foregroundColor(derivedMentionHandle.isEmpty ? theme.textTertiary : theme.textPrimary)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(theme.cardBackgroundSubtle)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                                )
+                                .accessibilityIdentifier("create-bot-handle-preview")
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("What should this agent do?")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
+                        Text("ROLE SUMMARY")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.textTertiary)
+
+                        TextField(
+                            "",
+                            text: $roleSummary,
+                            prompt: Text("Short description shown in @ mentions...").foregroundColor(theme.textTertiary)
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .foregroundColor(theme.textPrimary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(theme.cardBackgroundSubtle)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                        )
+                        .accessibilityIdentifier("create-bot-role-field")
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("INSTRUCTIONS")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.textTertiary)
 
                         ZStack(alignment: .topLeading) {
                             if instructions.isEmpty {
-                                Text("Describe its role, tone, and what you want it to handle...")
-                                    .font(.system(size: 12))
+                                Text("How should this bot behave, what tools should it prioritize, and what tone should it use?")
+                                    .font(.system(size: 12.5))
                                     .foregroundColor(theme.textTertiary)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 8)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 10)
                                     .allowsHitTesting(false)
                             }
                             TextEditor(text: $instructions)
-                                .font(.system(size: 12))
+                                .font(.system(size: 12.5))
                                 .foregroundColor(theme.textPrimary)
                                 .scrollContentBackground(.hidden)
-                                .padding(6)
-                                .frame(height: 76)
+                                .padding(7)
+                                .frame(height: 88)
                                 .accessibilityIdentifier("create-bot-instructions-field")
                         }
                         .background(
@@ -1465,99 +1699,227 @@ struct FluidCreateBotView: View {
                                 .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
                         )
                     }
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
+            }
+
+            Divider().overlay(theme.hairlineSubtle)
+
+            HStack(spacing: 12) {
+                Spacer()
+
+                Button("Cancel", action: onBack)
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(theme.textSecondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+
+                Button {
+                    let trimmedRole = roleSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let created = model.conversationStore.createBot(
+                        name: name,
+                        subtitle: trimmedRole.isEmpty ? "Custom bot" : trimmedRole,
+                        instructions: instructions,
+                        accent: selectedStyle.defaultAccent,
+                        budStyle: selectedStyle,
+                        tools: MorphBotTool.allCases,
+                        keepOngoingConversation: true
+                    )
+                    onCreated(created)
+                } label: {
+                    Text("Create Bot")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(canSubmit ? (theme.isDark ? Color(red: 0.05, green: 0.05, blue: 0.07) : .white) : theme.textTertiary)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(canSubmit ? (theme.isDark ? Color.white.opacity(0.92) : theme.activePillBackground) : theme.cardBackgroundElevated)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSubmit)
+                .accessibilityIdentifier("create-bot-submit-button")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+        }
+        .background(theme.isDark ? Color(red: 0.078, green: 0.078, blue: 0.090) : theme.cardBackground)
+    }
+}
+
+struct FluidEditBotView: View {
+    @ObservedObject var model: NotchModel
+    let bot: MorphBot
+    let onBack: () -> Void
+    let onClose: () -> Void
+
+    @ObservedObject private var theme = MorphTheme.shared
+    @State private var name: String
+    @State private var roleSummary: String
+    @State private var instructions: String
+
+    init(
+        model: NotchModel,
+        bot: MorphBot,
+        onBack: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.model = model
+        self.bot = bot
+        self.onBack = onBack
+        self.onClose = onClose
+        self._name = State(initialValue: bot.name)
+        self._roleSummary = State(initialValue: bot.subtitle)
+        self._instructions = State(initialValue: bot.instructions)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                IslandCircleIconButton(
+                    systemName: "chevron.left",
+                    accessibilityLabelText: "Back",
+                    identifier: "edit-bot-back",
+                    action: onBack
+                )
+                Spacer()
+                Text("Edit @\(bot.mentionHandle)")
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .foregroundColor(theme.textPrimary)
+                Spacer()
+                IslandCircleIconButton(
+                    systemName: "xmark",
+                    accessibilityLabelText: "Close",
+                    identifier: "edit-bot-close",
+                    action: onClose
+                )
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .background(SpotlightDragHandle())
+
+            Divider().overlay(theme.hairlineSubtle)
+
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("BOT NAME")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.textTertiary)
+
+                        TextField("", text: $name)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
+                            .foregroundColor(theme.textPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                            .accessibilityIdentifier("edit-bot-name-field")
+                    }
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("Tools")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
+                        Text("ROLE SUMMARY")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.textTertiary)
 
-                        HStack(spacing: 6) {
-                            ForEach(MorphBotTool.allCases, id: \.self) { tool in
-                                let isOn = selectedTools.contains(tool)
-                                Button {
-                                    if isOn {
-                                        selectedTools.remove(tool)
-                                    } else {
-                                        selectedTools.insert(tool)
-                                    }
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Text(tool.rawValue)
-                                        if isOn {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 9, weight: .bold))
-                                        }
-                                    }
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(isOn ? theme.textPrimary : theme.textSecondary)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule(style: .continuous)
-                                            .fill(isOn ? theme.cardBackgroundElevated : theme.cardBackgroundSubtle)
-                                    )
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
-                                            .opacity(isOn ? 1 : 0)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-
-                    HStack {
-                        Text("Keep ongoing conversation")
-                            .font(.system(size: 12, weight: .medium))
+                        TextField("", text: $roleSummary)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 13))
                             .foregroundColor(theme.textPrimary)
-                        Spacer()
-                        Toggle("", isOn: $keepOngoingConversation)
-                            .labelsHidden()
-                            .toggleStyle(.switch)
-                            .controlSize(.small)
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(theme.cardBackgroundSubtle)
-                    )
-
-                    VStack(spacing: 8) {
-                        Button {
-                            let created = model.conversationStore.createBot(
-                                name: name,
-                                instructions: instructions,
-                                accent: selectedStyle.defaultAccent,
-                                budStyle: selectedStyle,
-                                tools: Array(selectedTools),
-                                keepOngoingConversation: keepOngoingConversation
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
                             )
-                            onCreated(created)
-                        } label: {
-                            Text("Create Agent")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(theme.isDark ? Color(red: 0.05, green: 0.05, blue: 0.07) : .white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(
-                                    Capsule(style: .continuous)
-                                        .fill(theme.isDark ? Color.white.opacity(0.94) : theme.activePillBackground)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("create-bot-submit-button")
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                            .accessibilityIdentifier("edit-bot-role-field")
+                    }
 
-                        Button("Cancel", action: onBack)
-                            .buttonStyle(.plain)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundColor(theme.textSecondary)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("INSTRUCTIONS & DESCRIPTION")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .tracking(0.8)
+                            .foregroundColor(theme.textTertiary)
+
+                        TextEditor(text: $instructions)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(theme.textPrimary)
+                            .scrollContentBackground(.hidden)
+                            .padding(7)
+                            .frame(height: 112)
+                            .background(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(theme.cardBackgroundSubtle)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .strokeBorder(theme.islandSpecularRim, lineWidth: 0.5)
+                            )
+                            .accessibilityIdentifier("edit-bot-instructions-field")
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
             }
+
+            Divider().overlay(theme.hairlineSubtle)
+
+            HStack {
+                if !bot.isBuiltIn {
+                    Button("Delete Bot") {
+                        model.conversationStore.deleteBot(id: bot.id)
+                        onBack()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(theme.semanticError)
+                    .accessibilityIdentifier("edit-bot-delete-button")
+                }
+
+                Spacer()
+
+                Button {
+                    model.conversationStore.updateBot(
+                        id: bot.id,
+                        name: name,
+                        subtitle: roleSummary,
+                        instructions: instructions
+                    )
+                    onBack()
+                } label: {
+                    Text("Save Changes")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(theme.isDark ? Color(red: 0.05, green: 0.05, blue: 0.07) : .white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 7)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(theme.isDark ? Color.white.opacity(0.92) : theme.activePillBackground)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("edit-bot-save-button")
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
         }
+        .background(theme.isDark ? Color(red: 0.078, green: 0.078, blue: 0.090) : theme.cardBackground)
     }
 }
 
@@ -1594,6 +1956,7 @@ struct FluidSettingsView: View {
             }
             .padding(.horizontal, 14)
             .frame(height: 44)
+            .background(SpotlightDragHandle())
 
             Divider().overlay(theme.hairlineSubtle)
 

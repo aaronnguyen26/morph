@@ -90,6 +90,7 @@ public final class NotchModel: ObservableObject {
     @Published public var activeMentionQuery: String? = nil
     @Published public var isFullScreenExpanded: Bool = false
     @Published public var customExpandedSize: NSSize? = nil
+    @Published public var preferredHistoryTab: String = "Chats"
 
     public private(set) var runnersByConversationID: [UUID: AgentRunner] = [:]
     private var cancellables = Set<AnyCancellable>()

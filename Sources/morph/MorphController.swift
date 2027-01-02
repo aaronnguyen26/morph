@@ -18,7 +18,7 @@ public final class MorphController: NSObject, NSWindowDelegate {
     public static let agentPopupSignInBannerHeight: CGFloat = 44
     public static let agentPopupExpandedHeight: CGFloat = 416
     public static let agentPopupSheetHeight: CGFloat = 456
-    public static let agentPopupBotSwitcherHeight: CGFloat = 328
+    public static let agentPopupBotSwitcherHeight: CGFloat = 368
     public static let agentPopupBrowserCollapsedHeight: CGFloat = 90
     public static let agentPopupBrowserExpandedHeight: CGFloat = 272
     public static let agentPopupDirectRunningHeight: CGFloat = 38

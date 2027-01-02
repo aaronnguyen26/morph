@@ -64,6 +64,11 @@ public struct AgentPopupView: View {
                             model.switchToConversationRunner(for: conv.id)
                             model.islandMode = .conversation
                             isPromptFocused = true
+                        },
+                        onCreateBot: {
+                            model.preferredHistoryTab = "Bots"
+                            previousModeBeforeSheet = .history
+                            model.islandMode = .createBot
                         }
                     )
                 case .createBot:
@@ -146,7 +151,18 @@ public struct AgentPopupView: View {
                         model.conversationStore.selectBot(bot.id)
                         model.activeMentionQuery = nil
                         isPromptFocused = true
-                    }
+                    },
+                    onCreateBot: model.islandMode == .idle ? {
+                        previousModeBeforeSheet = .idle
+                        model.activeMentionQuery = nil
+                        model.islandMode = .createBot
+                    } : nil,
+                    onManageBots: model.islandMode == .idle ? {
+                        previousModeBeforeSheet = .idle
+                        model.activeMentionQuery = nil
+                        model.preferredHistoryTab = "Bots"
+                        model.islandMode = .history
+                    } : nil
                 )
                 .padding(.top, model.islandMode == .idle ? 48 : 46)
                 .padding(.leading, 14)
@@ -313,6 +329,7 @@ public struct AgentPopupView: View {
                     identifier: "spotlight-history-button"
                 ) {
                     previousModeBeforeSheet = model.islandMode
+                    model.preferredHistoryTab = "Chats"
                     model.isBotSwitcherPresented = false
                     model.activeMentionQuery = nil
                     model.islandMode = .history
@@ -400,6 +417,7 @@ public struct AgentPopupView: View {
                         identifier: "conversation-history-button"
                     ) {
                         previousModeBeforeSheet = .conversation
+                        model.preferredHistoryTab = "Chats"
                         model.isBotSwitcherPresented = false
                         model.islandMode = .history
                     }
