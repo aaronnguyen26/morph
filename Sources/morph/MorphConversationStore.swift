@@ -291,10 +291,10 @@ public final class MorphConversationStore: ObservableObject {
         MorphBot(
             id: "morph",
             name: "Morph",
-            subtitle: "General assistant",
+            subtitle: "Fast everyday assistant across tasks, schedules, and files",
             iconName: "sparkles",
             accent: .pearl,
-            instructions: "",
+            instructions: "Handle everyday questions, quick lookups, and multi-step tasks directly and concisely. Use the user's Second Brain context, local files, browser, or terminal when needed, and verify results before answering. Keep responses short, structured, and free of filler.",
             tools: [.mail, .calendar, .browser, .files, .terminal],
             keepOngoingConversation: true,
             isBuiltIn: true
@@ -302,10 +302,10 @@ public final class MorphConversationStore: ObservableObject {
         MorphBot(
             id: "researcher",
             name: "Researcher",
-            subtitle: "Deep web & file search",
+            subtitle: "Deep web & file search with sourced findings",
             iconName: "magnifyingglass",
             accent: .blue,
-            instructions: "Research thoroughly, cite concrete facts, and organize findings clearly.",
+            instructions: "Investigate topics thoroughly using web search, live pages, and local files. Cross-check claims against primary sources, surface exact numbers, dates, and URLs, and organize findings into a scannable summary with clear takeaways. Flag gaps or unverified claims explicitly instead of guessing.",
             tools: [.browser, .files],
             keepOngoingConversation: true,
             isBuiltIn: true
@@ -313,10 +313,10 @@ public final class MorphConversationStore: ObservableObject {
         MorphBot(
             id: "writer",
             name: "Writer",
-            subtitle: "Emails & docs in your tone",
+            subtitle: "Crisp emails, docs, and rewrites in your voice",
             iconName: "pencil.line",
             accent: .amber,
-            instructions: "Write crisp, natural prose with strong structure and zero filler.",
+            instructions: "Draft and edit emails, docs, and messages in clear, natural prose with zero fluff. Match the user's preferred tone from Second Brain and prior context, lead with the main point, and keep sentences short and active. Offer ready-to-send copy without unnecessary preamble.",
             tools: [.mail, .files],
             keepOngoingConversation: true,
             isBuiltIn: true
@@ -324,10 +324,10 @@ public final class MorphConversationStore: ObservableObject {
         MorphBot(
             id: "coder",
             name: "Coder",
-            subtitle: "Swift & repo helper",
+            subtitle: "Codebase debugging, architecture, and Swift helper",
             iconName: "terminal",
             accent: .cyan,
-            instructions: "Give concise, production-ready code answers grounded in the workspace.",
+            instructions: "Solve coding and debugging tasks grounded in the active repository. Locate relevant symbols and read only what is needed before proposing or editing code. Keep changes minimal, preserve existing conventions, and verify fixes with real build and test output rather than guessing.",
             tools: [.files, .terminal],
             keepOngoingConversation: true,
             isBuiltIn: true
@@ -529,6 +529,40 @@ public final class MorphConversationStore: ObservableObject {
         selectedBotID = bot.id
         saveToDisk()
         return bot
+    }
+
+    public func updateBot(
+        id: String,
+        name: String,
+        subtitle: String,
+        instructions: String,
+        budStyle: PlushBudStyle? = nil
+    ) {
+        guard let index = bots.firstIndex(where: { $0.id == id }) else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedName.isEmpty {
+            bots[index].name = trimmedName
+        }
+        let trimmedSubtitle = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        bots[index].subtitle = trimmedSubtitle.isEmpty ? "Custom bot" : trimmedSubtitle
+        bots[index].instructions = instructions.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let budStyle {
+            bots[index].budStyle = budStyle
+            bots[index].accent = budStyle.defaultAccent
+        }
+        saveToDisk()
+    }
+
+    public func deleteBot(id: String) {
+        guard let index = bots.firstIndex(where: { $0.id == id }),
+              !bots[index].isBuiltIn else {
+            return
+        }
+        bots.remove(at: index)
+        if selectedBotID == id {
+            selectedBotID = "morph"
+        }
+        saveToDisk()
     }
 
     public func mentionQuery(in text: String) -> String? {
